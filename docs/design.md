@@ -165,7 +165,7 @@ Section 10.3 notes that the paper's HKDF info doesn't include the parameter set.
 
 ### Encryption and deduplication
 
-- **Keyed digests.** In an unencrypted archive, blob keys are plain digests, which would let anyone who has a copy of a file confirm that it is in the archive. In an encrypted epoch, blob keys and content digests are HMAC(index key, data) with the archive's hash instead, and the manifest is sealed. Without CK they reveal nothing about the content.
+- **Keyed digests.** In an unencrypted archive, blob keys are plain digests, which would let anyone who has a copy of a file confirm that it is in the archive. In an encrypted epoch, blob keys and content digests are HMAC(index key, data) with the archive's hash instead, named in each `Digest` by the matching HMAC identifier (`id-hmacWithSHA256`, `-384`, `-512` from RFC 8018, or `id-hmacWithSHA3-256`, `-384`, `-512` under `2.16.840.1.101.3.4.2`), and the manifest is sealed. Without CK they reveal nothing about the content.
 - **The trade-off.** The index key belongs to an epoch, so deduplication works within an epoch but not across epochs. The same content written in two epochs is stored twice.
 - **Appending.** With a decapsulation key or password, the writer opens the current epoch, reuses CK and deduplicates against everything in it. With only an encapsulation key (for example a backup client that must never hold the private key), the writer starts a new epoch with a fresh CK and new slots; it can neither read nor deduplicate against older epochs, which is the point.
 - **What still leaks.** The number of blobs and their sizes. Content-defined chunk sizes are a known fingerprinting channel against deduplicating backups, so the chunker is keyed: `fastcdc` 5.0.0's `with_level_and_seed` XORs its gear table with a 64-bit seed, derived from CK. Codec identifiers on blob records also stay visible (authenticated, not hidden), which hints at file types. Padding blob sizes (for example to the Padmé scheme) is a possible later option.
@@ -261,7 +261,8 @@ ArchiveHeader ::= SEQUENCE {
     version          [0] Version DEFAULT v1,  -- v1 archives omit it (DER)
     digestAlgorithm  AlgorithmIdentifier DEFAULT sha256Identifier,
                                          -- chosen by the writer; omitted when SHA-2-256. Every
-                                         -- Digest in the archive uses it, and appends reuse it.
+                                         -- plain Digest in the archive must name this algorithm,
+                                         -- and appends reuse it.
                                          -- SHA-2 and SHA-3: parameters MUST be absent (RFC 5754,
                                          -- RFC 8702); writers never emit NULL, readers reject it
     created          GeneralizedTime,
@@ -273,7 +274,13 @@ sha256Identifier AlgorithmIdentifier ::= { algorithm id-sha256 }  -- parameters 
 
 Version ::= INTEGER { v1(0) }           -- as in X.509: v1 is encoded as 0
 
-Digest ::= OCTET STRING (SIZE (32 | 48 | 64))  -- output of digestAlgorithm
+-- A digest that names its own algorithm, in the style of PKCS #1 DigestInfo.
+-- Plain digests use digestAlgorithm; keyed digests in an encrypted epoch use
+-- the matching HMAC identifier. Parameters absent for SHA-2, SHA-3 and HMAC.
+Digest ::= SEQUENCE {
+    algorithm  AlgorithmIdentifier,
+    digest     OCTET STRING (SIZE (32 | 48 | 64))
+}
 
 -- Compressed bytes. The key is the digest of the decoded (decompressed) bytes,
 -- so identical chunks from different files share one blob.
@@ -347,7 +354,7 @@ KeySlot ::= CHOICE {
 
 RecipientSlot ::= SEQUENCE {
     kem            ProtocolKemParams,
-    recipientId    OCTET STRING,         -- Digest of the recipient's encapsulation key
+    recipientId    Digest,               -- of the recipient's encapsulation key
     salt           OCTET STRING (SIZE (32)),  -- HKDF-Extract salt in Combine
     kemCiphertext  OCTET STRING,         -- PQ ciphertext || traditional ciphertext
     wrappedKey     OCTET STRING (SIZE (40))  -- AES-256 Key Wrap of CK under the KEK
@@ -376,7 +383,7 @@ KekContext ::= SEQUENCE {
     slot     CHOICE {
         recipient [0] SEQUENCE {
             kem          ProtocolKemParams,
-            recipientId  OCTET STRING,
+            recipientId  Digest,
             salt         OCTET STRING (SIZE (32)) },
         password  [1] AlgorithmIdentifier  -- the slot's kdf, salt included
     }
@@ -473,7 +480,8 @@ Notes on the format:
 
 - **Why the payload goes last in a blob.** The rest of the blob record is small; the payload can be many GB and is streamed. Lysis writes the payload's tag and length by hand (the length is known because the candidate already sits in a temp file) and copies the bytes. Each record stays plain definite-length DER.
 - **Fixed-size trailer.** For a given hash, the trailer's DER encoding always has the same length (it holds one digest and an 8-byte offset), so a reader that has read the header finds the trailer by reading that many bytes from the end. An `INTEGER` offset would change length with its value, which is why the offset is an 8-byte `OCTET STRING` here.
-- **Sorted lists.** The manifest's lists are sorted and unique, so the same archive content always encodes to the same bytes and lookups can use binary search. `SEQUENCE OF` with a stated order is used instead of `SET OF`, which would force DER's byte-wise sort.
+- **Digests name their algorithm** (Ronald, 2026-12-19). `Digest` is a `SEQUENCE` of an `AlgorithmIdentifier` and the digest bytes, everywhere a digest appears: blob keys and payload digests, content and restored digests, file entries, the trailer and recipient ids. Within one archive a reader rejects a plain digest whose algorithm isn't the header's `digestAlgorithm`, and a keyed one whose algorithm isn't its HMAC form. For a given hash every `Digest` still has one fixed DER length, so the trailer stays fixed-size.
+- **Sorted lists.** The manifest's lists are sorted and unique (by the digest bytes, as every key in a list has the same algorithm), so the same archive content always encodes to the same bytes and lookups can use binary search. `SEQUENCE OF` with a stated order is used instead of `SET OF`, which would force DER's byte-wise sort.
 - **Reading.** Records are decoded with the `der` crate from bounded buffers; blob payloads are streamed. The `der` crate is strict DER with no BER mode, which suits this layout. No need for rasn.
 - **Format version.** `ArchiveHeader.version` follows the X.509 pattern (Ronald, 2026-12-19): `Version ::= INTEGER { v1(0) }`, so v1 is encoded as 0, and the field is `[0] Version DEFAULT v1`. DER leaves a field out when it holds its default, so a v1 archive has no version field and readers treat a missing one as v1. A later format version adds a named value (v2(1)) and writes the field. A reader that sees a version it doesn't know stops with "needs a newer lysis".
 - **Tool string.** `ArchiveHeader.tool` is optional (Ronald, 2026-12-19). Lysis writes it, because it helps when looking into an odd archive years later. Readers may show it, for example in `lysis list` or an info command, but none changes behaviour because of it, and everything a reader needs is in the version, the algorithm identifiers and the records.
