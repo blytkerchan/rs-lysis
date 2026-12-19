@@ -218,7 +218,7 @@ Section 10.3 notes that the paper's HKDF info doesn't include the parameter set.
 
 ### ASN.1 module
 
-The format identifier sits under Vlinder Software's IANA Private Enterprise Number, 49974: `.1` for general, `.0` for file formats, `.1` for Lysis, so `id-lysis` is `1.3.6.1.4.1.49974.1.0.1`. This identifier is permanent: the format version is carried in `ArchiveHeader.version`, so a new format version never needs a new OID. Algorithms sit under a separate security arc: `.0` for security, `.0.1` for algorithms, so the PQT KEM (`pqt-kem`) is `1.3.6.1.4.1.49974.0.1.1`, Argon2id is `1.3.6.1.4.1.49974.0.1.2` and AES-256-GCM-SIV is `1.3.6.1.4.1.49974.0.1.3` (decided, Ronald, 2026-12-19).
+The format identifier sits under Vlinder Software's IANA Private Enterprise Number, 49974: `.1` for general, `.0` for file formats, `.1` for Lysis, so `id-lysis` is `1.3.6.1.4.1.49974.1.0.1`. This identifier is permanent: the format version is carried in `ArchiveHeader.version` (default 1), so a new format version never needs a new OID. Algorithms sit under a separate security arc: `.0` for security, `.0.1` for algorithms, so the PQT KEM (`pqt-kem`) is `1.3.6.1.4.1.49974.0.1.1`, Argon2id is `1.3.6.1.4.1.49974.0.1.2` and AES-256-GCM-SIV is `1.3.6.1.4.1.49974.0.1.3` (decided, Ronald, 2026-12-19).
 
 ```asn1
 Lysis-Format-1 DEFINITIONS EXPLICIT TAGS ::= BEGIN
@@ -256,7 +256,7 @@ LysisRecord ::= CHOICE {
 
 ArchiveHeader ::= SEQUENCE {
     formatId         OBJECT IDENTIFIER,   -- id-lysis; acts as the magic number
-    version          INTEGER (1),
+    version          INTEGER (1..MAX) DEFAULT 1,  -- format version; v1 omits it
     digestAlgorithm  OBJECT IDENTIFIER,   -- chosen by the writer, default id-sha256; every
                                          -- Digest in the archive uses it, and appends reuse it
     created          GeneralizedTime,
@@ -447,6 +447,7 @@ Notes on the format:
 - **Fixed-size trailer.** For a given hash, the trailer's DER encoding always has the same length (it holds one digest and an 8-byte offset), so a reader that has read the header finds the trailer by reading that many bytes from the end. An `INTEGER` offset would change length with its value, which is why the offset is an 8-byte `OCTET STRING` here.
 - **Sorted lists.** The manifest's lists are sorted and unique, so the same archive content always encodes to the same bytes and lookups can use binary search. `SEQUENCE OF` with a stated order is used instead of `SET OF`, which would force DER's byte-wise sort.
 - **Reading.** Records are decoded with the `der` crate from bounded buffers; blob payloads are streamed. The `der` crate is strict DER with no BER mode, which suits this layout. No need for rasn.
+- **Format version.** `ArchiveHeader.version` defaults to 1 (Ronald, 2026-12-19). DER leaves a field out when it holds its default, so a version 1 archive has no version field and readers treat a missing one as 1. A later format version writes the field. A reader that sees a version it doesn't know stops with "needs a newer lysis".
 - **Unknown values.** A newer codec or prep kind in an older Lysis gives a clear error ("needs a newer lysis"), never a wrong restore.
 - **Exact versions** of preflate-rs and each codec go in the archive, because preflate-rs makes no promise that its corrections format stays stable across versions.
 - **Single files** are just archives with one file entry.
