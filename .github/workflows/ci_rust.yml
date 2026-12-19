@@ -71,3 +71,37 @@ jobs:
           name: lysis-${{ matrix.target }}
           path: target/${{ matrix.target }}/release/${{ matrix.exe }}
           if-no-files-found: error
+
+  coverage:
+    name: coverage of new code (95% lines and branches)
+    if: github.event_name == 'pull_request'
+    needs: lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      # Branch coverage is still unstable in rustc, so this job alone uses
+      # nightly; every build and test above uses the latest stable.
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: llvm-tools-preview
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: coverage
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-llvm-cov
+      - name: Test the coverage script
+        run: python3 -m unittest discover -s scripts/coverage -v
+      - name: Measure coverage (unit and BDD tests)
+        run: cargo llvm-cov --branch --workspace --lcov --output-path lcov.info
+      - name: Check new code against the gate
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: >-
+          python3 scripts/coverage/diff_coverage.py
+          --lcov lcov.info
+          --base "origin/${BASE_REF}"
+          --threshold 95
+          --summary "${GITHUB_STEP_SUMMARY}"

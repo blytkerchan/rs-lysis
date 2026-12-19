@@ -6,6 +6,8 @@
 //! every behaviour lands with a BDD scenario under `tests/features/` and unit
 //! tests written before the code they cover.
 
+#![cfg_attr(coverage_nightly, feature(coverage_attribute))]
+
 /// The library version, set by release-please in the workspace `Cargo.toml`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -16,6 +18,7 @@ pub fn version_line() -> String {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
 

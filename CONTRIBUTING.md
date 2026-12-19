@@ -22,6 +22,31 @@ CI runs both on Linux (static musl) and Windows (static CRT), plus `cargo fmt`
 and `cargo clippy -D warnings`. A pull request without tests for its change
 isn't ready for review.
 
+## Coverage of new code
+
+New code needs at least **95% line coverage and 95% branch coverage**. CI
+measures it on every pull request with `cargo llvm-cov --branch` (on nightly,
+because branch coverage is still unstable in rustc) and checks only the lines
+the pull request adds, with `scripts/coverage/diff_coverage.py`:
+
+```bash
+cargo +nightly llvm-cov --branch --workspace --lcov --output-path lcov.info
+python3 scripts/coverage/diff_coverage.py --lcov lcov.info --base origin/dev
+```
+
+Test modules are marked `#[cfg_attr(coverage_nightly, coverage(off))]` so they
+don't count.
+
+## Reviews
+
+Every pull request gets an adversarial review and a security review before it
+is ready, both run with Opus models (the `adversarial-reviewer` and
+`security-reviewer` agents in `.claude/agents/`). Confirmed findings are fixed
+in the same pull request, each with a test that failed before the fix; the
+rest are listed in the pull request with the reason. Security carries extra
+weight in this project because of the encryption and because every archive is
+untrusted input.
+
 ## Commit messages
 
 Use [Conventional Commits](https://www.conventionalcommits.org/):
