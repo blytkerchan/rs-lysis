@@ -218,7 +218,7 @@ Section 10.3 notes that the paper's HKDF info doesn't include the parameter set.
 
 ### ASN.1 module
 
-The format identifier sits under Vlinder Software's IANA Private Enterprise Number, 49974: `.1` for general, `.0` for file formats, `.1` for Lysis, so `id-lysis` is `1.3.6.1.4.1.49974.1.0.1`. This identifier is permanent: the format version is carried in `ArchiveHeader.version`, so a new format version never needs a new OID.
+The format identifier sits under Vlinder Software's IANA Private Enterprise Number, 49974: `.1` for general, `.0` for file formats, `.1` for Lysis, so `id-lysis` is `1.3.6.1.4.1.49974.1.0.1`. This identifier is permanent: the format version is carried in `ArchiveHeader.version`, so a new format version never needs a new OID. Algorithms sit under a separate security arc: `.0` for security, `.0.1` for algorithms, so the PQT KEM (`pqt-kem`) is `1.3.6.1.4.1.49974.0.1.1`, Argon2id is `1.3.6.1.4.1.49974.0.1.2` and AES-256-GCM-SIV is `1.3.6.1.4.1.49974.0.1.3` (decided, Ronald, 2026-12-19).
 
 ```asn1
 Lysis-Format-1 DEFINITIONS EXPLICIT TAGS ::= BEGIN
@@ -231,9 +231,11 @@ id-vlinder-general     OBJECT IDENTIFIER ::= { id-vlinder 1 }
 id-vlinder-fileformat  OBJECT IDENTIFIER ::= { id-vlinder-general 0 }
 id-lysis               OBJECT IDENTIFIER ::= { id-vlinder-fileformat 1 }
 
--- Proposed, for Ronald to confirm: algorithms without a standard OID
-id-vlinder-algorithm   OBJECT IDENTIFIER ::= { id-vlinder-general 1 }
-id-vlinder-protocolKem OBJECT IDENTIFIER ::= { id-vlinder-algorithm 1 }
+-- Security arc (decided): .0 security, .0.1 algorithms
+id-vlinder-security    OBJECT IDENTIFIER ::= { id-vlinder 0 }
+id-vlinder-algorithm   OBJECT IDENTIFIER ::= { id-vlinder-security 1 }
+-- Decided (Ronald, 2026-12-19)
+id-vlinder-protocolKem OBJECT IDENTIFIER ::= { id-vlinder-algorithm 1 }  -- pqt-kem
 id-vlinder-argon2id    OBJECT IDENTIFIER ::= { id-vlinder-algorithm 2 }
 id-vlinder-aes256GcmSiv OBJECT IDENTIFIER ::= { id-vlinder-algorithm 3 }
 
@@ -437,7 +439,7 @@ Codec ::= ENUMERATED {
 END
 ```
 
-Standard object identifiers used by the encryption records: ML-KEM-768 `2.16.840.1.101.3.4.4.2` and ML-KEM-1024 `2.16.840.1.101.3.4.4.3` (RFC 9935); X25519 `1.3.101.110` and X448 `1.3.101.111` (RFC 8410); P-256 `1.2.840.10045.3.1.7` and P-521 `1.3.132.0.35`; SHA-256/384/512 and SHA3-256/384/512 under `2.16.840.1.101.3.4.2` (`.1`, `.2`, `.3`, `.8`, `.9`, `.10`); AES-256-GCM `2.16.840.1.101.3.4.1.46`; ChaCha20-Poly1305 `1.2.840.113549.1.9.16.3.18` (RFC 8103); PBKDF2 `1.2.840.113549.1.5.12` (RFC 8018). Argon2id and AES-256-GCM-SIV have no standard OID that I could find, hence the proposed Vlinder arcs above. The hybrid construction gets its own OID (`id-vlinder-protocolKem`) so key files and other formats can name it.
+Standard object identifiers used by the encryption records: ML-KEM-768 `2.16.840.1.101.3.4.4.2` and ML-KEM-1024 `2.16.840.1.101.3.4.4.3` (RFC 9935); X25519 `1.3.101.110` and X448 `1.3.101.111` (RFC 8410); P-256 `1.2.840.10045.3.1.7` and P-521 `1.3.132.0.35`; SHA-256/384/512 and SHA3-256/384/512 under `2.16.840.1.101.3.4.2` (`.1`, `.2`, `.3`, `.8`, `.9`, `.10`); AES-256-GCM `2.16.840.1.101.3.4.1.46`; ChaCha20-Poly1305 `1.2.840.113549.1.9.16.3.18` (RFC 8103); PBKDF2 `1.2.840.113549.1.5.12` (RFC 8018). Argon2id and AES-256-GCM-SIV have no standard OID that I could find, hence the Vlinder arcs above (`49974.0.1.2` and `49974.0.1.3`). The hybrid construction gets its own OID (`id-vlinder-protocolKem`) so key files and other formats can name it.
 
 Notes on the format:
 
