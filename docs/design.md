@@ -261,7 +261,7 @@ Section 10.3 notes that the paper's HKDF info doesn't include the parameter set.
 
 ### ASN.1 module
 
-The format identifier sits under Vlinder Software's IANA Private Enterprise Number, 49974: `.1` for general, `.0` for file formats, `.1` for Lysis, so `id-lysis` is `1.3.6.1.4.1.49974.1.0.1`. This identifier is permanent: the format version is carried in `ArchiveHeader.version` (default v1, encoded as 0), so a new format version never needs a new OID. Algorithms sit under a separate security arc: `.0` for security, `.0.1` for algorithms, so the PQT KEM (`pqt-kem`) is `1.3.6.1.4.1.49974.0.1.1`, Argon2id is `1.3.6.1.4.1.49974.0.1.2` and AES-256-GCM-SIV is `1.3.6.1.4.1.49974.0.1.3` (decided, Ronald, 2026-12-19).
+The format identifier sits under Vlinder Software's IANA Private Enterprise Number, 49974: `.1` for general, `.0` for file formats, `.1` for Lysis, so `id-lysis` is `1.3.6.1.4.1.49974.1.0.1`. Under it, `id-lysis-fileFormat` (`.0`) holds the file types (Ronald, 2026-12-19): `.1` the archive (`id-lysis-archive`, `1.3.6.1.4.1.49974.1.0.1.0.1`), `.2` the public key file and `.3` the private key file. The archive's identifier is permanent: the format version is carried in `ArchiveHeader.version` (default v1, encoded as 0), so a new format version never needs a new OID. Algorithms sit under a separate security arc: `.0` for security, `.0.1` for algorithms, so the PQT KEM (`pqt-kem`) is `1.3.6.1.4.1.49974.0.1.1`, Argon2id is `1.3.6.1.4.1.49974.0.1.2` and AES-256-GCM-SIV is `1.3.6.1.4.1.49974.0.1.3` (decided, Ronald, 2026-12-19).
 
 ```asn1
 Lysis-Format-1 DEFINITIONS EXPLICIT TAGS ::= BEGIN
@@ -273,9 +273,11 @@ id-vlinder OBJECT IDENTIFIER ::=
 id-vlinder-general     OBJECT IDENTIFIER ::= { id-vlinder 1 }
 id-vlinder-fileformat  OBJECT IDENTIFIER ::= { id-vlinder-general 0 }
 id-lysis               OBJECT IDENTIFIER ::= { id-vlinder-fileformat 1 }
--- Key files, under the Lysis arc (Ronald, 2026-12-19)
-id-lysis-publicKey     OBJECT IDENTIFIER ::= { id-lysis 1 }  -- .lyspub
-id-lysis-privateKey    OBJECT IDENTIFIER ::= { id-lysis 2 }  -- .lyskey
+-- Lysis file types (Ronald, 2026-12-19)
+id-lysis-fileFormat    OBJECT IDENTIFIER ::= { id-lysis 0 }
+id-lysis-archive       OBJECT IDENTIFIER ::= { id-lysis-fileFormat 1 }  -- .lys
+id-lysis-publicKey     OBJECT IDENTIFIER ::= { id-lysis-fileFormat 2 }  -- .lyspub
+id-lysis-privateKey    OBJECT IDENTIFIER ::= { id-lysis-fileFormat 3 }  -- .lyskey
 
 -- Security arc (decided): .0 security, .0.1 algorithms
 id-vlinder-security    OBJECT IDENTIFIER ::= { id-vlinder 0 }
@@ -301,7 +303,7 @@ LysisRecord ::= CHOICE {
 }
 
 ArchiveHeader ::= SEQUENCE {
-    formatId         OBJECT IDENTIFIER,   -- id-lysis; acts as the magic number
+    formatId         OBJECT IDENTIFIER,   -- id-lysis-archive; acts as the magic number
     version          [0] Version DEFAULT v1,  -- v1 archives omit it (DER)
     digestAlgorithm  AlgorithmIdentifier DEFAULT sha256Identifier,
                                          -- the archive's hash; omitted when SHA-2-256. Plain
@@ -374,7 +376,7 @@ Manifest ::= SEQUENCE {
 -- Always the last record. Its size depends only on the header's digestAlgorithm,
 -- so a reader that has read the header knows how many bytes to read from the end.
 Trailer ::= SEQUENCE {
-    formatId        OBJECT IDENTIFIER,   -- id-lysis again, to confirm the trailer
+    formatId        OBJECT IDENTIFIER,   -- id-lysis-archive again, to confirm the trailer
     manifestOffset  OCTET STRING (SIZE (8)),  -- big-endian u64; fixed size on purpose
     manifestDigest  Digest
 }
@@ -535,7 +537,7 @@ Codec ::= ENUMERATED {
 END
 ```
 
-Standard object identifiers used by the encryption records: ML-KEM-768 `2.16.840.1.101.3.4.4.2` and ML-KEM-1024 `2.16.840.1.101.3.4.4.3` (RFC 9935); X25519 `1.3.101.110` and X448 `1.3.101.111` (RFC 8410); P-256 and P-521 follow RFC 5480 (Ronald, 2026-12-19): the `AlgorithmIdentifier` is `id-ecPublicKey` `1.2.840.10045.2.1` with `ECParameters` `namedCurve` as its parameters, `secp256r1` `1.2.840.10045.3.1.7` or `secp521r1` `1.3.132.0.35`; SHA-256/384/512 and SHA3-256/384/512 under `2.16.840.1.101.3.4.2` (`.1`, `.2`, `.3`, `.8`, `.9`, `.10`); AES-256-GCM `2.16.840.1.101.3.4.1.46`; ChaCha20-Poly1305 `1.2.840.113549.1.9.16.3.18` (RFC 8103); PBKDF2 `1.2.840.113549.1.5.12` (RFC 8018). AES-256 Key Wrap is `2.16.840.1.101.3.4.1.45` (RFC 3565). Argon2id and AES-256-GCM-SIV have no standard OID that I could find, hence the Vlinder arcs above (`49974.0.1.2` and `49974.0.1.3`). The hybrid construction gets its own OID (`id-vlinder-pqtKem`) so key files and other formats can name it. Key files have their own OIDs under the Lysis arc (Ronald, 2026-12-19): `id-lysis-publicKey` `1.3.6.1.4.1.49974.1.0.1.1` and `id-lysis-privateKey` `1.3.6.1.4.1.49974.1.0.1.2`, so a key file can't be mistaken for an archive.
+Standard object identifiers used by the encryption records: ML-KEM-768 `2.16.840.1.101.3.4.4.2` and ML-KEM-1024 `2.16.840.1.101.3.4.4.3` (RFC 9935); X25519 `1.3.101.110` and X448 `1.3.101.111` (RFC 8410); P-256 and P-521 follow RFC 5480 (Ronald, 2026-12-19): the `AlgorithmIdentifier` is `id-ecPublicKey` `1.2.840.10045.2.1` with `ECParameters` `namedCurve` as its parameters, `secp256r1` `1.2.840.10045.3.1.7` or `secp521r1` `1.3.132.0.35`; SHA-256/384/512 and SHA3-256/384/512 under `2.16.840.1.101.3.4.2` (`.1`, `.2`, `.3`, `.8`, `.9`, `.10`); AES-256-GCM `2.16.840.1.101.3.4.1.46`; ChaCha20-Poly1305 `1.2.840.113549.1.9.16.3.18` (RFC 8103); PBKDF2 `1.2.840.113549.1.5.12` (RFC 8018). AES-256 Key Wrap is `2.16.840.1.101.3.4.1.45` (RFC 3565). Argon2id and AES-256-GCM-SIV have no standard OID that I could find, hence the Vlinder arcs above (`49974.0.1.2` and `49974.0.1.3`). The hybrid construction gets its own OID (`id-vlinder-pqtKem`) so key files and other formats can name it. Key files have their own OIDs in the same file-type arc as the archive (Ronald, 2026-12-19): `id-lysis-publicKey` `1.3.6.1.4.1.49974.1.0.1.0.2` and `id-lysis-privateKey` `1.3.6.1.4.1.49974.1.0.1.0.3`, so a key file can't be mistaken for an archive.
 
 Notes on the format:
 
