@@ -8,9 +8,9 @@ or for branches. Lines the tool doesn't instrument (comments, tests excluded
 with `coverage(off)`) don't count.
 
 Usage: diff_coverage.py --lcov lcov.info --base origin/dev [--threshold 95]
-"""
 
-from __future__ import annotations
+Needs Python 3.10 or later.
+"""
 
 import argparse
 import os
