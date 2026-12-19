@@ -23,6 +23,7 @@ Planned library API (shape, not final names):
 - `ArchiveReader::open(source: impl Read + Seek)`, with `entries()`, `extract(entry, sink)`, `extract_all(dir)` and `verify() -> Report`.
 - `Options`:
   - `exclude_codecs: BTreeSet<CodecId>`: codecs never tried. Empty by default.
+  - `hash: HashAlgorithm`: the archive's hash for every digest (dedup keys, content and blob digests, the trailer). SHA-2-256 (default), SHA-2-384, SHA-2-512, SHA-3-256, SHA-3-384 or SHA-3-512, the same set as the KEM. Recorded by OID in the archive header; an append always reuses it.
   - `experimental_margin: Percent`: how much smaller an experimental codec must be to win. Default 10%. See "Picking the winner".
   - `chunking: Chunking { enabled, threshold, min, avg, max }`: block-level deduplication, on by default, see "Deduplication".
   - Window caps, parallelism and the incompressible-media threshold.
@@ -34,14 +35,15 @@ Planned CLI (thin, one flag per option):
 - `lysis create -o out.lys <paths...>`, `lysis list <archive>`, `lysis extract <archive> [-C dir] [paths...]`, `lysis verify <archive>`, `lysis --version`.
 - `--exclude-codec <name>`, repeatable, for example `--exclude-codec openzl`.
 - `--experimental-margin <percent>`, default `10`.
+- `--hash sha2-256|sha2-384|sha2-512|sha3-256|sha3-384|sha3-512`, default `sha2-256`. Only `create` takes it; adding to an existing archive uses the hash in its header.
 - `--no-chunking`, `--chunk-threshold <size>`, `--chunk-min <size>`, `--chunk-avg <size>`, `--chunk-max <size>` (sizes take KiB/MiB suffixes).
 
 ## Pipeline
 
 For each input file:
 
-1. **Read and hash.** Stream the file once, computing SHA-256 and size. Record its relative path and modification time.
-2. **Deduplicate whole files.** If an identical file (same SHA-256) is already in the archive, add only a file entry that points at the existing content and stop here.
+1. **Read and hash.** Stream the file once, computing its digest with the archive's hash (SHA-2-256 by default) and its size. Record its relative path and modification time.
+2. **Deduplicate whole files.** If an identical file (same digest) is already in the archive, add only a file entry that points at the existing content and stop here.
 3. **Classify.** Look at magic bytes and extension: video/audio, JPEG, PNG, ZIP family (docx/xlsx/pptx/odt/zip/epub), PDF, gzip, text-like, other binary.
 4. **Short-circuit incompressible files.** For video, audio and other already-compressed media, run only a quick zstd level 3 on the first few MB. If it saves under 1%, store the file (codec `stored`) and skip the expensive candidates.
 5. **Prep (undo existing compression).**
@@ -55,7 +57,7 @@ For each input file:
    - `openzl` (experimental), only for inputs with a matching format profile (CSV, Parquet, numeric arrays). On anything else OpenZL falls back to zstd internally, so running it there is wasted time.
    - `stored`, always, as the floor. It can't be excluded.
 7. **Pick the winner** (below).
-8. **Chunk and write.** If the file is at least the chunk threshold, cut its prepped stream into content-defined chunks; otherwise it is one chunk. Look up each chunk's SHA-256 in the index, compress only the chunks not already stored with the winning codec, write them as blobs, and record the content for the manifest.
+8. **Chunk and write.** If the file is at least the chunk threshold, cut its prepped stream into content-defined chunks; otherwise it is one chunk. Look up each chunk's digest in the index, compress only the chunks not already stored with the winning codec, write them as blobs, and record the content for the manifest.
 9. **Round-trip check** (below).
 
 ### Picking the winner
@@ -69,8 +71,8 @@ For each input file:
 
 Deduplication happens in the format itself, at two levels, both on by default:
 
-- **Whole files.** Each distinct original is stored once, keyed by its SHA-256. Every path that has that content gets its own file entry pointing at the same content. This costs nothing in compression ratio and skips all the work for a repeated file.
-- **Blocks within files.** The prepped stream of every file at or above the chunk threshold is cut into content-defined chunks with FastCDC (the `fastcdc` crate's `v2020` streaming chunker). Content-defined cut points depend on the bytes around them, so an insertion near the start of a file moves only the nearby boundaries and every later chunk still matches. Files that share long runs (versions of a document, a dataset with appended rows, a trimmed copy of a recording) store the shared chunks once. Each chunk is a blob keyed by the SHA-256 of its bytes.
+- **Whole files.** Each distinct original is stored once, keyed by its digest. Every path that has that content gets its own file entry pointing at the same content. This costs nothing in compression ratio and skips all the work for a repeated file.
+- **Blocks within files.** The prepped stream of every file at or above the chunk threshold is cut into content-defined chunks with FastCDC (the `fastcdc` crate's `v2020` streaming chunker). Content-defined cut points depend on the bytes around them, so an insertion near the start of a file moves only the nearby boundaries and every later chunk still matches. Files that share long runs (versions of a document, a dataset with appended rows, a trimmed copy of a recording) store the shared chunks once. Each chunk is a blob keyed by the digest of its bytes.
 
 Chunking runs after prep, so two Office files or PDFs that differ only in their deflate settings still share chunks of their inflated content.
 
@@ -94,11 +96,11 @@ Smaller chunks find more duplicates but compress a little worse (each chunk is c
 
 ### The dedup index
 
-The manifest is the dictionary. Every key is a SHA-256 digest (the algorithm named once in `ArchiveHeader.digestAlgorithm`):
+The manifest is the dictionary. Every key is a digest made with the archive's hash, named once by OID in `ArchiveHeader.digestAlgorithm`:
 
-- `Manifest.blobs` maps each blob key (SHA-256 of the blob's decoded bytes) to the byte offset of its record in the file. Each key appears once, so each chunk or whole-file stream is stored once.
-- `Manifest.contents` maps each original file's SHA-256 to its `Content`: how to rebuild it (prep steps and the ordered list of blob keys).
-- `Manifest.files` maps each path to the SHA-256 of its original. Many paths can share one `Content`.
+- `Manifest.blobs` maps each blob key (the digest of the blob's decoded bytes) to the byte offset of its record in the file. Each key appears once, so each chunk or whole-file stream is stored once.
+- `Manifest.contents` maps each original file's digest to its `Content`: how to rebuild it (prep steps and the ordered list of blob keys).
+- `Manifest.files` maps each path to the digest of its original. Many paths can share one `Content`.
 
 While writing, the writer keeps the same two maps in memory as hash tables (blob key to offset, original digest to content). Before compressing anything it looks up the original's digest, and before writing a chunk it looks up the chunk's key; a hit means only a reference is added.
 
@@ -121,7 +123,7 @@ Encryption is optional. Without it, archives are exactly as described above. Wit
 - CK is wrapped by one or more **key slots**. Whoever can open any one slot gets CK.
   - **Recipient slot.** The writer encapsulates to the recipient's encapsulation key with the PQ/T hybrid protocol KEM from Ronald's white paper "KEM for AMP and DNP3-SL" (v0.5, section 9), using the Lysis parameterisation below. The KEM's 32-octet output is the key-encryption key (KEK) that wraps CK with the epoch's AEAD.
   - **Password slot.** KEK = Argon2id(password, salt, parameters), 32 octets. It wraps CK the same way.
-- From CK, HKDF-Expand with the epoch's hash derives four subkeys, each with its own info string: the blob key (AEAD), the manifest key (AEAD), the index key (keyed digests for dedup) and the chunker seed (64 bits, for keyed FastCDC).
+- From CK, HKDF-Expand with the archive's hash derives four subkeys, each with its own info string: the blob key (AEAD), the manifest key (AEAD), the index key (keyed digests for dedup) and the chunker seed (64 bits, for keyed FastCDC).
 
 ### The protocol KEM, parameterised for Lysis
 
@@ -132,6 +134,7 @@ Lysis uses the paper's construction unchanged (KeyGen, Encapsulate, Decapsulate,
 - **Transcript.** The paper's transcript (the HKDF-Expand `info`, followed by the label) becomes the DER encoding of the archive's `ArchiveHeader` record followed by the DER encoding of the slot's `ProtocolKemParams`, the AEAD identifier and the salt. That binds every algorithm choice to the key, so changing an OID in the file makes decryption fail instead of silently downgrading.
 - **Parameters**, each named by OID in the slot: PQ KEM (ML-KEM-768, ML-KEM-1024 or none), traditional KEM (X25519, X448, P-256, P-521 or none; not both none) and hash (SHA-2 or SHA-3, 256, 384 or 512). Default: ML-KEM-768, X25519, SHA-2-256, the first recommended set in the paper's Table 9-2.
 - **Small private key.** The decapsulation key is the paper's: the 32-octet random seed followed by the digest of the encapsulation key, 64 octets in all with a 256-bit hash. ExpandKeys extends the seed to N octets (160 for ML-KEM-768 with X25519), and the first 64 of those are ML-KEM's own (d, z) seed from FIPS 203, which the `ml-kem` crate's `DecapsulationKey::from_seed` takes directly. ML-KEM's 64-octet seed is therefore derived, never stored.
+- **Two hashes.** The KEM's hash (in each recipient slot's `ProtocolKemParams`) and the archive's hash (in the header) are chosen separately, both by OID and both SHA-2-256 by default. The archive's hash also keys the HKDF subkeys and the keyed digests.
 - **Recipient identity.** Each recipient slot names its recipient by the digest of their encapsulation key, which is the same digest their decapsulation key already stores, so a reader finds its own slot without trying them all.
 - **Code layout.** The KEM lives in its own crate in the workspace (working name `protocol-kem`), with no Lysis-specific code, so it can later become the open-source KEM for the DNP Users Group.
 
@@ -151,7 +154,7 @@ Section numbers here are from paper v0.5; Ronald's current draft has renumbered 
 
 ### Encryption and deduplication
 
-- **Keyed digests.** In an unencrypted archive, blob keys are plain SHA-256 digests, which would let anyone who has a copy of a file confirm that it is in the archive. In an encrypted epoch, blob keys and content digests are HMAC(index key, data) with the epoch's hash instead, and the manifest is sealed. Without CK they reveal nothing about the content.
+- **Keyed digests.** In an unencrypted archive, blob keys are plain digests, which would let anyone who has a copy of a file confirm that it is in the archive. In an encrypted epoch, blob keys and content digests are HMAC(index key, data) with the archive's hash instead, and the manifest is sealed. Without CK they reveal nothing about the content.
 - **The trade-off.** The index key belongs to an epoch, so deduplication works within an epoch but not across epochs. The same content written in two epochs is stored twice.
 - **Appending.** With a decapsulation key or password, the writer opens the current epoch, reuses CK and deduplicates against everything in it. With only an encapsulation key (for example a backup client that must never hold the private key), the writer starts a new epoch with a fresh CK and new slots; it can neither read nor deduplicate against older epochs, which is the point.
 - **What still leaks.** The number of blobs and their sizes. Content-defined chunk sizes are a known fingerprinting channel against deduplicating backups, so the chunker is keyed: `fastcdc` 5.0.0's `with_level_and_seed` XORs its gear table with a 64-bit seed, derived from CK. Codec identifiers on blob records also stay visible (authenticated, not hidden), which hints at file types. Padding blob sizes (for example to the Padmé scheme) is a possible later option.
@@ -185,7 +188,7 @@ Section numbers here are from paper v0.5; Ronald's current draft has renumbered 
 ## Round-trip check
 
 - After `finish()`, the writer reopens the archive it just wrote, using the same code path as a real extract: parse the records, check each blob's payload digest, decompress, reassemble the chunks, undo prep.
-- Each restored content is streamed through SHA-256 and compared with its original digest. Byte count must match too.
+- Each restored content is streamed through the archive's hash and compared with its original digest. Byte count must match too.
 - In `inflate-only` mode, compare against the `restoredDigest` instead, and also check that inflating the original and the restored file gives identical content.
 - On any mismatch: rewrite that content with the next-best candidate and check again; if all fail, store it as `stored`. Log every fallback, because a mismatch means a codec or prep bug.
 - `lysis verify` runs the same check on any existing archive.
@@ -243,12 +246,13 @@ LysisRecord ::= CHOICE {
 ArchiveHeader ::= SEQUENCE {
     formatId         OBJECT IDENTIFIER,   -- id-lysis; acts as the magic number
     version          INTEGER (1),
-    digestAlgorithm  OBJECT IDENTIFIER,   -- id-sha256; used for every Digest below
+    digestAlgorithm  OBJECT IDENTIFIER,   -- chosen by the writer, default id-sha256; every
+                                         -- Digest in the archive uses it, and appends reuse it
     created          GeneralizedTime,
     tool             UTF8String           -- e.g. "lysis 0.1.0"
 }
 
-Digest ::= OCTET STRING (SIZE (32))      -- SHA-256 output
+Digest ::= OCTET STRING (SIZE (32 | 48 | 64))  -- output of digestAlgorithm
 
 -- Compressed bytes. The key is the digest of the decoded (decompressed) bytes,
 -- so identical chunks from different files share one blob.
@@ -296,8 +300,8 @@ Manifest ::= SEQUENCE {
     files      SEQUENCE OF FileEntry     -- sorted by path, no duplicates
 }
 
--- Always the last record, and always the same size, so a reader can find it
--- by reading a fixed number of bytes from the end of the file.
+-- Always the last record. Its size depends only on digestAlgorithm, so a reader
+-- that has read the header knows how many bytes to read from the end of the file.
 Trailer ::= SEQUENCE {
     formatId        OBJECT IDENTIFIER,   -- id-lysis again, to confirm the trailer
     manifestOffset  OCTET STRING (SIZE (8)),  -- big-endian u64; fixed size on purpose
@@ -309,7 +313,6 @@ Trailer ::= SEQUENCE {
 KeyEpoch ::= SEQUENCE {
     epoch        INTEGER (0..MAX),
     aead         OBJECT IDENTIFIER,      -- id-aes256-GCM, id-alg-AEADChaCha20Poly1305, ...
-    hash         OBJECT IDENTIFIER,      -- for the HKDF subkeys and keyed digests
     slots        SEQUENCE SIZE (1..MAX) OF KeySlot
 }
 
@@ -428,7 +431,7 @@ Standard object identifiers used by the encryption records: ML-KEM-768 `2.16.840
 Notes on the format:
 
 - **Why the payload goes last in a blob.** The rest of the blob record is small; the payload can be many GB and is streamed. Lysis writes the payload's tag and length by hand (the length is known because the candidate already sits in a temp file) and copies the bytes. Each record stays plain definite-length DER.
-- **Fixed-size trailer.** With SHA-256 and an 8-byte offset field, the trailer's DER encoding always has the same length, so a reader finds it by reading that many bytes from the end. An `INTEGER` offset would change length with its value, which is why the offset is an 8-byte `OCTET STRING` here.
+- **Fixed-size trailer.** For a given hash, the trailer's DER encoding always has the same length (it holds one digest and an 8-byte offset), so a reader that has read the header finds the trailer by reading that many bytes from the end. An `INTEGER` offset would change length with its value, which is why the offset is an 8-byte `OCTET STRING` here.
 - **Sorted lists.** The manifest's lists are sorted and unique, so the same archive content always encodes to the same bytes and lookups can use binary search. `SEQUENCE OF` with a stated order is used instead of `SET OF`, which would force DER's byte-wise sort.
 - **Reading.** Records are decoded with the `der` crate from bounded buffers; blob payloads are streamed. The `der` crate is strict DER with no BER mode, which suits this layout. No need for rasn.
 - **Unknown values.** A newer codec or prep kind in an older Lysis gives a clear error ("needs a newer lysis"), never a wrong restore.
