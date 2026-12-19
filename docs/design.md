@@ -273,6 +273,9 @@ id-vlinder OBJECT IDENTIFIER ::=
 id-vlinder-general     OBJECT IDENTIFIER ::= { id-vlinder 1 }
 id-vlinder-fileformat  OBJECT IDENTIFIER ::= { id-vlinder-general 0 }
 id-lysis               OBJECT IDENTIFIER ::= { id-vlinder-fileformat 1 }
+-- Key files, under the Lysis arc (Ronald, 2026-12-19)
+id-lysis-publicKey     OBJECT IDENTIFIER ::= { id-lysis 1 }  -- .lyspub
+id-lysis-privateKey    OBJECT IDENTIFIER ::= { id-lysis 2 }  -- .lyskey
 
 -- Security arc (decided): .0 security, .0.1 algorithms
 id-vlinder-security    OBJECT IDENTIFIER ::= { id-vlinder 0 }
@@ -413,7 +416,9 @@ PqtKemParams ::= SEQUENCE {
 
 KemMode ::= CHOICE {
     pqOnly           [0] AlgorithmIdentifier,  -- id-alg-ml-kem-768 / -1024
-    traditionalOnly  [1] AlgorithmIdentifier,  -- id-X25519, id-X448, secp521r1
+    traditionalOnly  [1] AlgorithmIdentifier,  -- id-X25519 or id-X448 (RFC 8410), or
+                                               -- id-ecPublicKey with namedCurve
+                                               -- secp521r1 (RFC 5480)
     hybrid           [2] HybridKemParams
 }
 
@@ -471,13 +476,13 @@ Sealed ::= SEQUENCE {
 -- Key files (lysis keygen). The private key file holds the paper's
 -- decapsulation key: seed || Digest(encapsulation key).
 LysisPublicKey ::= SEQUENCE {
-    formatId          OBJECT IDENTIFIER,   -- id-lysis
+    formatId          OBJECT IDENTIFIER,   -- id-lysis-publicKey
     kem               PqtKemParams,        -- includes the key pair's hash (sha)
     encapsulationKey  OCTET STRING
 }
 
 LysisPrivateKey ::= SEQUENCE {
-    formatId          OBJECT IDENTIFIER,   -- id-lysis
+    formatId          OBJECT IDENTIFIER,   -- id-lysis-privateKey
     kem               PqtKemParams,
     decapsulationKey  OCTET STRING
 }
@@ -530,7 +535,7 @@ Codec ::= ENUMERATED {
 END
 ```
 
-Standard object identifiers used by the encryption records: ML-KEM-768 `2.16.840.1.101.3.4.4.2` and ML-KEM-1024 `2.16.840.1.101.3.4.4.3` (RFC 9935); X25519 `1.3.101.110` and X448 `1.3.101.111` (RFC 8410); P-256 `1.2.840.10045.3.1.7` and P-521 `1.3.132.0.35`; SHA-256/384/512 and SHA3-256/384/512 under `2.16.840.1.101.3.4.2` (`.1`, `.2`, `.3`, `.8`, `.9`, `.10`); AES-256-GCM `2.16.840.1.101.3.4.1.46`; ChaCha20-Poly1305 `1.2.840.113549.1.9.16.3.18` (RFC 8103); PBKDF2 `1.2.840.113549.1.5.12` (RFC 8018). AES-256 Key Wrap is `2.16.840.1.101.3.4.1.45` (RFC 3565). Argon2id and AES-256-GCM-SIV have no standard OID that I could find, hence the Vlinder arcs above (`49974.0.1.2` and `49974.0.1.3`). The hybrid construction gets its own OID (`id-vlinder-pqtKem`) so key files and other formats can name it.
+Standard object identifiers used by the encryption records: ML-KEM-768 `2.16.840.1.101.3.4.4.2` and ML-KEM-1024 `2.16.840.1.101.3.4.4.3` (RFC 9935); X25519 `1.3.101.110` and X448 `1.3.101.111` (RFC 8410); P-256 and P-521 follow RFC 5480 (Ronald, 2026-12-19): the `AlgorithmIdentifier` is `id-ecPublicKey` `1.2.840.10045.2.1` with `ECParameters` `namedCurve` as its parameters, `secp256r1` `1.2.840.10045.3.1.7` or `secp521r1` `1.3.132.0.35`; SHA-256/384/512 and SHA3-256/384/512 under `2.16.840.1.101.3.4.2` (`.1`, `.2`, `.3`, `.8`, `.9`, `.10`); AES-256-GCM `2.16.840.1.101.3.4.1.46`; ChaCha20-Poly1305 `1.2.840.113549.1.9.16.3.18` (RFC 8103); PBKDF2 `1.2.840.113549.1.5.12` (RFC 8018). AES-256 Key Wrap is `2.16.840.1.101.3.4.1.45` (RFC 3565). Argon2id and AES-256-GCM-SIV have no standard OID that I could find, hence the Vlinder arcs above (`49974.0.1.2` and `49974.0.1.3`). The hybrid construction gets its own OID (`id-vlinder-pqtKem`) so key files and other formats can name it. Key files have their own OIDs under the Lysis arc (Ronald, 2026-12-19): `id-lysis-publicKey` `1.3.6.1.4.1.49974.1.0.1.1` and `id-lysis-privateKey` `1.3.6.1.4.1.49974.1.0.1.2`, so a key file can't be mistaken for an archive.
 
 Notes on the format:
 
@@ -541,7 +546,7 @@ Notes on the format:
 - **Reading.** Records are decoded with the `der` crate from bounded buffers; blob payloads are streamed. The `der` crate is strict DER with no BER mode, which suits this layout. No need for rasn.
 - **Format version.** `ArchiveHeader.version` follows the X.509 pattern (Ronald, 2026-12-19): `Version ::= INTEGER { v1(0) }`, so v1 is encoded as 0, and the field is `[0] Version DEFAULT v1`. DER leaves a field out when it holds its default, so a v1 archive has no version field and readers treat a missing one as v1. A later format version adds a named value (v2(1)) and writes the field. A reader that sees a version it doesn't know stops with "needs a newer lysis".
 - **Tool string.** `ArchiveHeader.tool` is optional (Ronald, 2026-12-19). Lysis writes it, because it helps when looking into an odd archive years later. Readers may show it, for example in `lysis list` or an info command, but none changes behaviour because of it, and everything a reader needs is in the version, the algorithm identifiers and the records.
-- **Algorithm identifiers.** The header's `digestAlgorithm`, every `Digest`, the epoch's `keyWrap` and `hash`, the KEM's `sha` and KEMs, and the password slot's `kdf` use the standard `AlgorithmIdentifier` from RFC 5280 (Ronald, 2026-12-19): an OID plus whatever parameters that algorithm defines. For SHA-2 and SHA-3 the parameters are absent, as RFC 5754 and RFC 8702 say; parameters MUST be absent: writers never emit a NULL and readers reject one (Ronald, 2026-12-19), so each hash has exactly one encoding and comparisons can compare bytes. The header's `digestAlgorithm` defaults to SHA-2-256 with parameters absent (Ronald, 2026-12-19), so a SHA-2-256 archive leaves it out; as DER requires, a writer never encodes the default, and a reader rejects a header that spells it out. The KEM components are `AlgorithmIdentifier`s inside `KemMode`, as in the paper. The AEAD stays a bare OID, because Lysis derives its nonces itself and it takes no parameters here.
+- **Algorithm identifiers.** The header's `digestAlgorithm`, every `Digest`, the epoch's `keyWrap` and `hash`, the KEM's `sha` and KEMs, and the password slot's `kdf` use the standard `AlgorithmIdentifier` from RFC 5280 (Ronald, 2026-12-19): an OID plus whatever parameters that algorithm defines. For SHA-2 and SHA-3 the parameters are absent, as RFC 5754 and RFC 8702 say; parameters MUST be absent: writers never emit a NULL and readers reject one (Ronald, 2026-12-19), so each hash has exactly one encoding and comparisons can compare bytes. The header's `digestAlgorithm` defaults to SHA-2-256 with parameters absent (Ronald, 2026-12-19), so a SHA-2-256 archive leaves it out; as DER requires, a writer never encodes the default, and a reader rejects a header that spells it out. The KEM components are `AlgorithmIdentifier`s inside `KemMode`, as in the paper: ML-KEM, X25519 and X448 with parameters absent, and the NIST curves as `id-ecPublicKey` with the `namedCurve` parameter present, as RFC 5480 requires. The AEAD stays a bare OID, because Lysis derives its nonces itself and it takes no parameters here.
 - **Unknown values.** A newer codec or prep kind in an older Lysis gives a clear error ("needs a newer lysis"), never a wrong restore.
 - **Exact versions** of preflate-rs and each codec go in the archive, because preflate-rs makes no promise that its corrections format stays stable across versions.
 - **Single files** are just archives with one file entry.
