@@ -583,7 +583,7 @@ This follows the vln-devsecops `guidance` repository (compliance scaffold, relea
 - **Releases.** release-please, tag-only variant from the runbook (floating `vX` and `vX.Y` tags), triggered on `dev`, one repo-wide version (`simple` release type, bumping `workspace.package.version`). Commits follow Conventional Commits; format changes are breaking unless they only add a codec or prep kind.
 - **Bootstrap.** `bootstrap` (Bash, sourced), `Bootstrap.ps1` (PowerShell 7) and a `dot-env` template, per the bootstrap standard.
 
-## Prototype plan (waits for Ronald's yes)
+## Prototype plan (go-ahead from Ronald, 2026-12-19)
 
 1. Scaffolding (done, in review): workspace, licence, CI, Dependabot, release-please, SCA, bootstrap.
 2. DER records with `der` derive: writer, reader, trailer lookup, append, plus round-trip unit tests and an `asn1parse` check.
