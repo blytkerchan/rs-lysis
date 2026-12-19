@@ -131,10 +131,10 @@ Lysis uses the paper's construction unchanged (KeyGen, Encapsulate, Decapsulate,
 
 - **Protocol: Lysis.** A new protocol value with its own label and a 32-octet output (HKDF-Expand to 32 octets instead of 64). The label is Ronald's to choose; this design uses `"Lysis"` as a placeholder.
 - **256-bit salt.** In the paper, the HKDF-Extract salt in Combine is the two 16-octet station nonces, concatenated. A file has no stations, so each recipient slot instead carries a fresh random 32-octet (256-bit) salt, stored in the slot. It enters at the same place: it is the `salt` input of HKDF-Extract in Combine. The IKM is as in the paper (PQ shared secret, traditional shared secret, traditional ciphertext, traditional public key).
-- **Transcript.** The paper's transcript (the HKDF-Expand `info`, followed by the label) becomes the DER encoding of the archive's `ArchiveHeader` record followed by the DER encoding of the slot's `ProtocolKemParams`, the AEAD identifier and the salt. That binds every algorithm choice to the key, so changing an OID in the file makes decryption fail instead of silently downgrading.
-- **Parameters**, each named by OID in the slot: PQ KEM (ML-KEM-768, ML-KEM-1024 or none), traditional KEM (X25519, X448, P-256, P-521 or none; not both none) and hash (SHA-2 or SHA-3, 256, 384 or 512). Default: ML-KEM-768, X25519, SHA-2-256, the first recommended set in the paper's Table 9-2.
+- **Transcript.** The paper's transcript (the HKDF-Expand `info`, followed by the label) becomes the DER encoding of the archive's `ArchiveHeader` record (which names the hash) followed by the DER encoding of the slot's `ProtocolKemParams`, the AEAD identifier and the salt. That binds every algorithm choice to the key, so changing an OID in the file makes decryption fail instead of silently downgrading.
+- **Parameters**, named by OID: PQ KEM (ML-KEM-768, ML-KEM-1024 or none) and traditional KEM (X25519, X448, P-256, P-521 or none; not both none), in each slot; the hash is the archive's (see below). Default: ML-KEM-768, X25519, SHA-2-256, the first recommended set in the paper's Table 9-2.
 - **Small private key.** The decapsulation key is the paper's: the 32-octet random seed followed by the digest of the encapsulation key, 64 octets in all with a 256-bit hash. ExpandKeys extends the seed to N octets (160 for ML-KEM-768 with X25519), and the first 64 of those are ML-KEM's own (d, z) seed from FIPS 203, which the `ml-kem` crate's `DecapsulationKey::from_seed` takes directly. ML-KEM's 64-octet seed is therefore derived, never stored.
-- **Two hashes.** The KEM's hash (in each recipient slot's `ProtocolKemParams`) and the archive's hash (in the header) are chosen separately, both by OID and both SHA-2-256 by default. The archive's hash also keys the HKDF subkeys and the keyed digests.
+- **One hash** (decided by Ronald, 2026-12-19). The archive's hash, named once by OID in the header (SHA-2-256 by default), is also the KEM's hash in every recipient slot, and keys the HKDF subkeys and the keyed digests. A key pair is made for one hash, because the decapsulation key stores a digest of the encapsulation key, so the key files record their hash and the writer refuses a recipient key whose hash differs from the archive's.
 - **Recipient identity.** Each recipient slot names its recipient by the digest of their encapsulation key, which is the same digest their decapsulation key already stores, so a reader finds its own slot without trying them all.
 - **Code layout.** The KEM lives in its own crate in the workspace (working name `protocol-kem`), with no Lysis-specific code, so it can later become the open-source KEM for the DNP Users Group.
 
@@ -330,10 +330,10 @@ RecipientSlot ::= SEQUENCE {
     wrappedKey     OCTET STRING          -- AEAD(KEK, CK): 32 octets plus the tag
 }
 
+-- The KEM's hash is the archive's digestAlgorithm, so it isn't repeated here.
 ProtocolKemParams ::= SEQUENCE {
     pqKem       [0] OBJECT IDENTIFIER OPTIONAL,  -- id-alg-ml-kem-768 / -1024; absent = None
     tradKem     [1] OBJECT IDENTIFIER OPTIONAL,  -- id-X25519, id-X448, secp256r1, secp521r1
-    hash        OBJECT IDENTIFIER,               -- SHA-2 or SHA-3, 256/384/512
     seedLength  INTEGER (32..MAX) DEFAULT 32     -- the paper's entropy byte count
 }
 
@@ -369,12 +369,14 @@ Sealed ::= SEQUENCE {
 LysisPublicKey ::= SEQUENCE {
     formatId          OBJECT IDENTIFIER,   -- id-lysis
     kem               ProtocolKemParams,
+    hash              OBJECT IDENTIFIER,   -- must equal an archive's digestAlgorithm to be used
     encapsulationKey  OCTET STRING
 }
 
 LysisPrivateKey ::= SEQUENCE {
     formatId          OBJECT IDENTIFIER,   -- id-lysis
     kem               ProtocolKemParams,
+    hash              OBJECT IDENTIFIER,
     decapsulationKey  OCTET STRING
 }
 
