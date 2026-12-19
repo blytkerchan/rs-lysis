@@ -6,72 +6,137 @@
 //! guidance; these properties run with every `cargo test`.
 
 use std::collections::BTreeMap;
-use std::io::{Cursor, Seek, SeekFrom, sink};
+use std::io::{Cursor, Seek, sink};
 
-use der::asn1::GeneralizedTime;
+use der::asn1::{GeneralizedTime, OctetString};
 use lysis::HashAlgorithm;
 use lysis::container::{ContainerReader, ContainerWriter, read_trailer, walk_records};
-use lysis::format::{ArchiveHeader, Codec, CodecInfo, Content, Digest, FileEntry, VERSION_V1};
+use lysis::format::{
+    ArchiveHeader, ChunkingAlgorithm, ChunkingParams, Codec, CodecInfo, Content, Digest, FileEntry,
+    PrepKind, PrepStep, VERSION_V1,
+};
 use proptest::prelude::*;
 
+/// What a test asks the writer to store for one path.
+#[derive(Clone, Debug)]
+struct FileSpec {
+    data: Vec<u8>,
+    /// Where the data is cut into parts, each its own blob.
+    cuts: Vec<usize>,
+    codec: Codec,
+    prep: Option<(PrepKind, bool)>,
+    modified: Option<u64>,
+    mode: Option<u32>,
+}
+
+type Specs = BTreeMap<String, FileSpec>;
 type Files = BTreeMap<String, Vec<u8>>;
 
 fn header(hash: HashAlgorithm) -> ArchiveHeader {
     ArchiveHeader {
         version: VERSION_V1,
         digest_algorithm: hash,
-        created: GeneralizedTime::from_unix_duration(std::time::Duration::from_secs(1_766_102_400))
-            .expect("valid time"),
+        created: time(1_766_102_400),
         tool: Some(lysis::version_line()),
     }
 }
 
-fn stored() -> CodecInfo {
+fn time(secs: u64) -> GeneralizedTime {
+    GeneralizedTime::from_unix_duration(std::time::Duration::from_secs(secs)).expect("valid time")
+}
+
+fn codec_info(codec: Codec) -> CodecInfo {
     CodecInfo {
-        codec: Codec::Stored,
+        codec,
         implementation: "lysis".into(),
-        params: None,
+        params: (codec != Codec::Stored).then(|| OctetString::new(vec![3, 22]).expect("params")),
     }
 }
 
-/// Store every file as one stored blob, sharing blobs and contents between
-/// files with the same bytes.
-fn add_files<W: std::io::Write + Seek>(w: &mut ContainerWriter<W>, files: &Files) {
-    for (path, data) in files {
-        let key = Digest::of(w.hash(), data);
-        if !w.has_blob(key.bytes()) {
-            w.write_blob(
-                key.clone(),
-                stored(),
-                data.len() as u64,
-                &mut Cursor::new(data.clone()),
-            )
-            .expect("blob");
-        }
-        if !w.has_content(key.bytes()) {
-            w.add_content(Content {
-                original_digest: key.clone(),
-                original_size: data.len() as u64,
-                prep: vec![],
-                parts: vec![key.clone()],
-                restored_digest: None,
+fn parts_of(spec: &FileSpec) -> Vec<&[u8]> {
+    let mut parts = Vec::new();
+    let mut at = 0;
+    for &cut in &spec.cuts {
+        parts.push(&spec.data[at..cut]);
+        at = cut;
+    }
+    parts.push(&spec.data[at..]);
+    parts
+}
+
+/// The content and file entry the writer is given for `spec`.
+fn entries(hash: HashAlgorithm, path: &str, spec: &FileSpec) -> (Content, FileEntry) {
+    let original = Digest::of(hash, &spec.data);
+    let content = Content {
+        original_digest: original.clone(),
+        original_size: spec.data.len() as u64,
+        prep: spec
+            .prep
+            .iter()
+            .map(|&(kind, reversible)| PrepStep {
+                kind,
+                implementation: "preflate-rs 0.0.0".into(),
+                reversible,
+                params: None,
             })
-            .expect("content");
+            .collect(),
+        parts: if spec.data.is_empty() {
+            vec![]
+        } else {
+            parts_of(spec).iter().map(|p| Digest::of(hash, p)).collect()
+        },
+        restored_digest: spec
+            .prep
+            .filter(|&(_, reversible)| !reversible)
+            .map(|_| original.clone()),
+    };
+    let file = FileEntry {
+        path: path.into(),
+        content: original,
+        modified: spec.modified.map(time),
+        mode: spec.mode,
+    };
+    (content, file)
+}
+
+/// Store every file, sharing blobs and contents between files with the same
+/// bytes. The first file to bring a blob or a content decides its fields.
+fn add_files<W: std::io::Write + Seek>(w: &mut ContainerWriter<W>, specs: &Specs) {
+    for (path, spec) in specs {
+        let (content, file) = entries(w.hash(), path, spec);
+        if !spec.data.is_empty() {
+            for part in parts_of(spec) {
+                let key = Digest::of(w.hash(), part);
+                if !w.has_blob(key.bytes()) {
+                    w.write_blob(
+                        key,
+                        codec_info(spec.codec),
+                        part.len() as u64,
+                        &mut Cursor::new(part.to_vec()),
+                    )
+                    .expect("blob");
+                }
+            }
         }
-        w.add_file(FileEntry {
-            path: path.clone(),
-            content: key,
-            modified: None,
-            mode: None,
-        })
-        .expect("file");
+        if !w.has_content(content.original_digest.bytes()) {
+            w.add_content(content).expect("content");
+        }
+        w.add_file(file).expect("file");
     }
 }
 
-fn write_archive(hash: HashAlgorithm, files: &Files) -> Vec<u8> {
+fn write_archive(hash: HashAlgorithm, chunking: Option<&ChunkingParams>, specs: &Specs) -> Vec<u8> {
     let mut w = ContainerWriter::create(Cursor::new(Vec::new()), &header(hash)).expect("create");
-    add_files(&mut w, files);
+    w.set_chunking(chunking.cloned());
+    add_files(&mut w, specs);
     w.finish().expect("finish").into_inner()
+}
+
+fn data_of(specs: &Specs) -> Files {
+    specs
+        .iter()
+        .map(|(p, s)| (p.clone(), s.data.clone()))
+        .collect()
 }
 
 /// Every file in the archive's newest manifest, read back through its
@@ -106,18 +171,76 @@ fn any_hash() -> impl Strategy<Value = HashAlgorithm> {
     ]
 }
 
-/// Up to eight files with safe relative paths. A small pool of payloads
-/// makes duplicate contents likely, so deduplication is exercised too.
-fn any_files() -> impl Strategy<Value = Files> {
+fn any_codec() -> impl Strategy<Value = Codec> {
+    prop_oneof![
+        Just(Codec::Stored),
+        Just(Codec::Zstd),
+        Just(Codec::Xz),
+        Just(Codec::OpenZl),
+        Just(Codec::Cmix),
+    ]
+}
+
+fn any_prep() -> impl Strategy<Value = Option<(PrepKind, bool)>> {
+    let kind = prop_oneof![
+        Just(PrepKind::PreflateContainer),
+        Just(PrepKind::PreflatePdf),
+        Just(PrepKind::InflateOnly),
+    ];
+    prop::option::of((kind, any::<bool>()))
+}
+
+/// Chunking parameters that satisfy `1 <= min <= avg <= max`.
+fn any_chunking() -> impl Strategy<Value = Option<ChunkingParams>> {
+    prop::option::of((1u64..4096, 0u64..4096, 0u64..4096, any::<u64>()).prop_map(
+        |(min, a, b, threshold)| ChunkingParams {
+            algorithm: ChunkingAlgorithm::FastCdc2020,
+            implementation: "fastcdc 3.2.1".into(),
+            threshold,
+            min_size: min,
+            avg_size: min + a,
+            max_size: min + a + b,
+        },
+    ))
+}
+
+/// Up to eight files with safe relative paths and every optional field the
+/// manifest has. A small pool of payloads makes duplicate contents likely,
+/// so deduplication is exercised too.
+fn any_specs() -> impl Strategy<Value = Specs> {
     let payloads = prop::collection::vec(prop::collection::vec(any::<u8>(), 0..512), 1..4);
     payloads.prop_flat_map(|pool| {
         let n = pool.len();
-        prop::collection::btree_map("[a-z]{1,6}(/[a-z0-9._-]{1,6}){0,2}", 0..n, 0..8).prop_map(
+        let spec = (
+            0..n,
+            prop::collection::vec(any::<prop::sample::Index>(), 0..3),
+            any_codec(),
+            any_prep(),
+            prop::option::of(0u64..4_102_444_800),
+            prop::option::of(any::<u32>()),
+        );
+        prop::collection::btree_map("[a-z]{1,6}(/[a-z0-9._-]{1,6}){0,2}", spec, 0..8).prop_map(
             move |picks| {
                 picks
                     .into_iter()
                     .filter(|(p, _)| p.split('/').all(|c| c != "." && c != ".."))
-                    .map(|(p, i)| (p, pool[i].clone()))
+                    .map(|(p, (i, cuts, codec, prep, modified, mode))| {
+                        let data = pool[i].clone();
+                        let mut cuts: Vec<usize> =
+                            cuts.iter().map(|c| c.index(data.len() + 1)).collect();
+                        cuts.sort_unstable();
+                        (
+                            p,
+                            FileSpec {
+                                data,
+                                cuts,
+                                codec,
+                                prep,
+                                modified,
+                                mode,
+                            },
+                        )
+                    })
                     .collect()
             },
         )
@@ -145,47 +268,105 @@ fn exercise_reader(bytes: &[u8]) {
     }
 }
 
+/// What the newest manifest must say after writing `layers` in order, each
+/// later layer an append: its chunking, contents and files.
+fn expected_manifest(
+    hash: HashAlgorithm,
+    layers: &[&Specs],
+) -> (BTreeMap<Vec<u8>, Content>, Vec<FileEntry>) {
+    let mut contents = BTreeMap::new();
+    let mut files = BTreeMap::new();
+    for specs in layers {
+        for (path, spec) in *specs {
+            let (content, file) = entries(hash, path, spec);
+            contents
+                .entry(content.original_digest.bytes().to_vec())
+                .or_insert(content);
+            files.insert(path.clone(), file);
+        }
+    }
+    (contents, files.into_values().collect())
+}
+
+/// A valid header record, so generated bytes get past the first check.
+fn header_record() -> Vec<u8> {
+    let bytes = write_archive(HashAlgorithm::Sha2_256, None, &Specs::new());
+    let spans = walk_records(&mut Cursor::new(&bytes[..])).expect("walk");
+    bytes[..usize::try_from(spans[0].len).expect("small")].to_vec()
+}
+
 proptest! {
     #[test]
-    fn an_archive_reads_back_what_was_written(hash in any_hash(), files in any_files()) {
-        let bytes = write_archive(hash, &files);
-        prop_assert_eq!(read_all(&bytes).expect("read back"), files);
+    fn an_archive_reads_back_what_was_written(
+        hash in any_hash(),
+        chunking in any_chunking(),
+        specs in any_specs(),
+    ) {
+        let bytes = write_archive(hash, chunking.as_ref(), &specs);
+        prop_assert_eq!(read_all(&bytes).expect("read back"), data_of(&specs));
+    }
+
+    #[test]
+    fn the_manifest_reads_back_field_for_field(
+        hash in any_hash(),
+        chunking in any_chunking(),
+        specs in any_specs(),
+    ) {
+        let bytes = write_archive(hash, chunking.as_ref(), &specs);
+        let r = ContainerReader::open(Cursor::new(&bytes[..])).expect("open");
+        let m = r.manifest();
+        let (contents, files) = expected_manifest(hash, &[&specs]);
+        prop_assert_eq!(&m.chunking, &chunking);
+        prop_assert_eq!(m.previous, None);
+        prop_assert_eq!(&m.files, &files);
+        for c in &m.contents {
+            prop_assert_eq!(Some(c), contents.get(c.original_digest.bytes()));
+        }
+        prop_assert_eq!(m.contents.len(), contents.len());
     }
 
     #[test]
     fn an_append_adds_to_what_was_there(
         hash in any_hash(),
-        first in any_files(),
-        second in any_files(),
+        chunking in any_chunking(),
+        first in any_specs(),
+        second in any_specs(),
     ) {
-        let mut cursor = Cursor::new(write_archive(hash, &first));
+        let mut cursor = Cursor::new(write_archive(hash, chunking.as_ref(), &first));
+        let first_manifest = ContainerReader::open(&mut cursor).expect("open").manifest_offset();
         let mut w = ContainerWriter::append(&mut cursor).expect("append");
         add_files(&mut w, &second);
         w.finish().expect("finish");
-        let mut expected = first;
-        expected.extend(second);
+        let mut expected = data_of(&first);
+        expected.extend(data_of(&second));
         prop_assert_eq!(read_all(cursor.get_ref()).expect("read back"), expected);
+        let r = ContainerReader::open(Cursor::new(cursor.get_ref())).expect("open");
+        let (_, files) = expected_manifest(hash, &[&first, &second]);
+        prop_assert_eq!(&r.manifest().files, &files);
+        prop_assert_eq!(r.manifest().previous, Some(first_manifest));
+        prop_assert_eq!(&r.manifest().chunking, &chunking);
     }
 
     #[test]
     fn every_truncation_is_rejected(
         hash in any_hash(),
-        files in any_files(),
+        specs in any_specs(),
         cut in any::<prop::sample::Index>(),
     ) {
-        let bytes = write_archive(hash, &files);
+        let bytes = write_archive(hash, None, &specs);
         let short = &bytes[..cut.index(bytes.len())];
         prop_assert!(ContainerReader::open(Cursor::new(short)).is_err());
+        prop_assert!(ContainerWriter::append(Cursor::new(short.to_vec())).is_err());
         exercise_reader(short);
     }
 
     #[test]
     fn bytes_after_the_trailer_are_rejected(
         hash in any_hash(),
-        files in any_files(),
+        specs in any_specs(),
         junk in prop::collection::vec(any::<u8>(), 1..64),
     ) {
-        let mut bytes = write_archive(hash, &files);
+        let mut bytes = write_archive(hash, None, &specs);
         bytes.extend(&junk);
         prop_assert!(ContainerReader::open(Cursor::new(&bytes[..])).is_err());
         exercise_reader(&bytes);
@@ -193,15 +374,17 @@ proptest! {
 
     /// A changed byte anywhere either makes the archive unreadable or
     /// leaves the manifest and every payload that reads back unchanged:
-    /// damage is never silently passed on.
+    /// accidental damage is never passed on. (The digests are not keyed, so
+    /// this says nothing about a deliberate edit that recomputes them.)
     #[test]
     fn a_changed_byte_never_yields_wrong_data(
         hash in any_hash(),
-        files in any_files(),
+        chunking in any_chunking(),
+        specs in any_specs(),
         at in any::<prop::sample::Index>(),
         mask in 1u8..=255,
     ) {
-        let good = write_archive(hash, &files);
+        let good = write_archive(hash, chunking.as_ref(), &specs);
         let manifest = ContainerReader::open(Cursor::new(&good[..]))
             .expect("open")
             .manifest()
@@ -225,24 +408,44 @@ proptest! {
         }
     }
 
+    /// Bytes after a valid header record, so the reader gets past the first
+    /// tag and length.
+    #[test]
+    fn arbitrary_bytes_after_a_header_never_panic(
+        tail in prop::collection::vec(any::<u8>(), 0..2048),
+    ) {
+        let mut bytes = header_record();
+        bytes.extend(&tail);
+        exercise_reader(&bytes);
+    }
+
     #[test]
     fn arbitrary_bytes_never_panic(bytes in prop::collection::vec(any::<u8>(), 0..2048)) {
         exercise_reader(&bytes);
     }
 
     #[test]
-    fn a_valid_archive_survives_every_reader_entry_point(
+    fn a_valid_archive_is_accepted_by_every_reader_entry_point(
         hash in any_hash(),
-        files in any_files(),
+        chunking in any_chunking(),
+        specs in any_specs(),
     ) {
-        let mut bytes = write_archive(hash, &files);
-        exercise_reader(&bytes);
+        let bytes = write_archive(hash, chunking.as_ref(), &specs);
         let spans = walk_records(&mut Cursor::new(&bytes[..])).expect("walk");
-        // Header, one blob per distinct payload, manifest, trailer.
-        prop_assert!(spans.len() >= 3);
         let trailer = read_trailer(&mut Cursor::new(&bytes[..])).expect("trailer");
-        let mut c = Cursor::new(&mut bytes);
-        c.seek(SeekFrom::End(0)).expect("seek");
-        prop_assert!(trailer.trailer_offset < c.position());
+        prop_assert_eq!(trailer.trailer_offset, spans[spans.len() - 1].offset);
+        prop_assert_eq!(trailer.manifest_offset, spans[spans.len() - 2].offset);
+        let mut r = ContainerReader::open(Cursor::new(&bytes[..])).expect("open");
+        let keys: Vec<Digest> = r.manifest().blobs.iter().map(|b| b.key.clone()).collect();
+        for key in keys {
+            let mut out = Vec::new();
+            let info = r.read_payload(key.bytes(), &mut out).expect("payload");
+            prop_assert_eq!(hash.digest(&out), info.payload_digest.bytes());
+            prop_assert_eq!(Digest::of(hash, &out), key);
+        }
+        let w = ContainerWriter::append(Cursor::new(bytes.clone())).expect("append");
+        let again = w.finish().expect("finish").into_inner();
+        prop_assert!(again.len() > bytes.len());
+        prop_assert_eq!(read_all(&again).expect("read"), data_of(&specs));
     }
 }

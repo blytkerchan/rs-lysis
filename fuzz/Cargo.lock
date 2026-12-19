@@ -178,7 +178,6 @@ dependencies = [
 name = "lysis-fuzz"
 version = "0.0.0"
 dependencies = [
- "der",
  "libfuzzer-sys",
  "lysis",
 ]

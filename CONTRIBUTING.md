@@ -29,29 +29,47 @@ Every archive is untrusted input, so the code that reads one gets two more
 kinds of test:
 
 - **Property tests** in `crates/lysis/tests/properties.rs`
-  ([proptest](https://crates.io/crates/proptest)): generated archives must
-  read back what was written, also after an append; every truncation and any
-  bytes after the trailer must be rejected; a changed byte anywhere must
-  either make the archive unreadable or leave the manifest and every payload
-  that reads back unchanged; arbitrary bytes must never panic. Set
-  `PROPTEST_CASES` to run more than the default 256 cases.
+  ([proptest](https://crates.io/crates/proptest)), over generated archives
+  that use every manifest field (several parts, codecs with parameters, prep
+  steps, restored digests, chunking, times, modes):
+  - they read back what was written, field for field, also after an append;
+  - every entry point accepts them;
+  - every truncation and any bytes after the trailer are rejected;
+  - a changed byte anywhere either makes the archive unreadable or leaves
+    the manifest and every payload that reads back unchanged. This covers
+    accidental damage only: the digests are not keyed, so it says nothing
+    about a deliberate edit that recomputes them;
+  - arbitrary bytes, alone or after a valid header record, never panic.
+
+  Set `PROPTEST_CASES` to run more than the default 256 cases.
 - **Fuzz targets** in `fuzz/` ([cargo-fuzz](https://crates.io/crates/cargo-fuzz),
-  nightly, Linux or macOS): `trailer`, `records`, `der_records` (whatever
-  decodes must encode back to the same bytes) and `open_archive` (open, read
-  every payload, append). The crate is outside the workspace, so stable
-  builds never see it. Seeds are in `fuzz/seeds/`. CI runs each target for
-  60 seconds; run them longer before changing the reader:
+  nightly, Linux or macOS). The crate is outside the workspace, so stable
+  builds never see it. Seeds are in `fuzz/seeds/`.
+  - `trailer` and `records`: the trailer and the record framing, for
+    panics, hangs and unbounded allocation;
+  - `der_records`: whatever decodes must encode back to the same bytes;
+  - `open_archive`: open, read every payload and append; payloads that read
+    back must match their digests;
+  - `sealed_manifest` and `sealed_trailer`: the input becomes the manifest
+    or the trailer of a valid archive with the digest and CRC recomputed, so
+    the checks behind them are fuzzed too, not only the integrity checks;
+  - `paths`: an accepted path must stay under the extraction directory.
+
+  CI runs each target for 60 seconds with overflow checks and debug
+  assertions on (`-a`), keeping its corpus between runs. Run them longer
+  before changing the reader:
 
   ```bash
   cd fuzz
-  cargo +nightly fuzz run -O open_archive corpus/open_archive seeds/archives -- -max_total_time=600
+  cargo +nightly fuzz run -O -a sealed_manifest corpus/sealed_manifest seeds/manifests \
+      -- -max_total_time=600 -timeout=10
   ```
 
   A crash leaves its input in `fuzz/artifacts/<target>/`. Fix it with a
   unit test or property that uses that input and fails before the fix.
 
-New reader code must be reachable from a fuzz target and covered by a
-property.
+New reader code must be exercised by a fuzz target, past the digest and
+CRC checks where it sits behind them, and covered by a property.
 
 ## Coverage
 

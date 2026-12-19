@@ -96,7 +96,11 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-llvm-cov
-      - name: Measure coverage (unit and BDD tests), lines at 95% or more
+      - name: Measure coverage (unit, BDD and property tests), lines at 95% or more
+        # A fixed seed keeps the property tests, and so the coverage figure,
+        # the same from run to run.
+        env:
+          PROPTEST_RNG_SEED: "1"
         run: >-
           cargo llvm-cov --branch --workspace
           --json --output-path coverage.json
@@ -115,6 +119,7 @@ jobs:
     name: fuzz ${{ matrix.target }} (60 s)
     needs: lint
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -127,6 +132,12 @@ jobs:
             seeds: seeds/der
           - target: open_archive
             seeds: seeds/archives
+          - target: sealed_manifest
+            seeds: seeds/manifests
+          - target: sealed_trailer
+            seeds: seeds/trailers
+          - target: paths
+            seeds: seeds/paths
     defaults:
       run:
         working-directory: fuzz
@@ -140,18 +151,27 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: fuzz
-          key: fuzz
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-fuzz
+          key: fuzz-${{ matrix.target }}
+      - name: Install cargo-fuzz (pinned, from source)
+        run: cargo install cargo-fuzz --locked --version 0.13.2
+      - name: Use the committed lock file
+        run: cargo fetch --locked
       - name: fmt and clippy on the fuzz crate
-        run: cargo fmt --check && cargo clippy --all-targets -- -D warnings
-      - name: Fuzz for 60 seconds
+        if: matrix.target == 'trailer'
+        run: cargo fmt --check && cargo clippy --locked --all-targets -- -D warnings
+      # The corpus grows from run to run, so 60 seconds builds on the last
+      # run's work instead of starting from the seeds.
+      - uses: actions/cache@v6
+        with:
+          path: fuzz/corpus/${{ matrix.target }}
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
+          restore-keys: fuzz-corpus-${{ matrix.target }}-
+      - name: Fuzz for 60 seconds, with overflow checks and debug assertions
         run: >-
           mkdir -p corpus/${{ matrix.target }} &&
-          cargo fuzz run -O ${{ matrix.target }}
+          cargo fuzz run -O -a ${{ matrix.target }}
           corpus/${{ matrix.target }} ${{ matrix.seeds }}
-          -- -max_total_time=60 -rss_limit_mb=2048
+          -- -max_total_time=60 -timeout=10 -rss_limit_mb=2048
       - name: Keep the crashing input
         if: failure()
         uses: actions/upload-artifact@v7
@@ -159,3 +179,4 @@ jobs:
           name: fuzz-${{ matrix.target }}-artifacts
           path: fuzz/artifacts/${{ matrix.target }}
           if-no-files-found: ignore
+          retention-days: 7

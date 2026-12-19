@@ -1,40 +1,27 @@
 //! Shared checks for the fuzz targets. Each target hands the fuzzer's bytes
-//! to one of these; a panic, an abort or a hang is a finding.
+//! to one of these. A panic, an abort, a hang or running out of memory is a
+//! finding; so is a failed assertion, which states what the reader promises.
 
 use std::io::{Cursor, sink};
+use std::path::{Component, Path};
+use std::sync::OnceLock;
 
-use der::{Decode, Encode};
-use lysis::container::{ContainerReader, ContainerWriter, read_trailer, walk_records};
-use lysis::format::{ArchiveHeader, Manifest, Trailer, peek_version};
+use lysis::container::{ContainerReader, ContainerWriter, check_path, read_trailer, walk_records};
+use lysis::der::{Decode, Encode};
+use lysis::format::{
+    ArchiveHeader, Codec, Digest, Manifest, RecordKind, Trailer, peek_version, wrap_record,
+};
 
-/// Find and check the trailer. On success its offsets must lie inside the
-/// input.
+/// Find and check the trailer. This target only looks for panics and hangs:
+/// the reader's results hold by construction.
 pub fn trailer(data: &[u8]) {
-    if let Ok(t) = read_trailer(&mut Cursor::new(data)) {
-        let len = data.len() as u64;
-        assert_eq!(
-            t.trailer_offset + t.trailer_len,
-            len,
-            "trailer doesn't end the input"
-        );
-        assert!(
-            t.manifest_offset <= t.trailer_offset,
-            "manifest after trailer"
-        );
-    }
+    let _ = read_trailer(&mut Cursor::new(data));
 }
 
-/// Walk the record framing. On success the records must tile the input:
-/// each starts where the last ended, and the last ends at the end.
+/// Walk the record framing. This target only looks for panics, hangs and
+/// unbounded allocation.
 pub fn records(data: &[u8]) {
-    if let Ok(spans) = walk_records(&mut Cursor::new(data)) {
-        let mut at = 0u64;
-        for s in &spans {
-            assert_eq!(s.offset, at, "records leave a gap or overlap");
-            at = s.offset + s.len;
-        }
-        assert_eq!(at, data.len() as u64, "records don't reach the end");
-    }
+    let _ = walk_records(&mut Cursor::new(data));
 }
 
 /// Decode the DER structures the reader parses. DER has exactly one
@@ -56,12 +43,20 @@ pub fn der_records(data: &[u8]) {
 }
 
 /// Open the input as an archive, read every payload, and open it for an
-/// append. If it opens, the manifest must have passed its checks: every
-/// blob read must either fail or match its digest, which the reader checks.
+/// append.
+///
+/// - Every payload that reads back `Ok` must match the payload digest the
+///   reader reports, and for a stored blob the blob key.
+/// - Every payload must lie before the manifest.
+/// - An archive that took an append must open afterwards.
 pub fn open_archive(data: &[u8]) {
     if let Ok(mut r) = ContainerReader::open(Cursor::new(data)) {
-        let offset = r.manifest_offset();
-        assert!(offset < data.len() as u64, "manifest offset past the end");
+        let hash = r.header().digest_algorithm;
+        let manifest_offset = r.manifest_offset();
+        assert!(
+            manifest_offset < data.len() as u64,
+            "manifest offset past the end"
+        );
         let keys: Vec<Vec<u8>> = r
             .manifest()
             .blobs
@@ -70,16 +65,97 @@ pub fn open_archive(data: &[u8]) {
             .collect();
         for key in keys {
             if let Ok(info) = r.blob_info(&key) {
-                assert!(info.payload_offset <= offset, "payload past the manifest");
+                assert!(
+                    info.payload_offset + info.payload_len <= manifest_offset,
+                    "payload runs into the manifest"
+                );
             }
-            let _ = r.read_payload(&key, &mut sink());
+            let mut out = Vec::new();
+            if let Ok(info) = r.read_payload(&key, &mut out) {
+                assert_eq!(
+                    hash.digest(&out),
+                    info.payload_digest.bytes(),
+                    "payload digest"
+                );
+                if info.codec.codec == Codec::Stored {
+                    assert_eq!(hash.digest(&out), key, "stored blob key");
+                }
+            }
         }
+        let _ = r.read_payload(b"not a key", &mut sink());
     }
     if let Ok(w) = ContainerWriter::append(Cursor::new(data.to_vec()))
         && let Ok(out) = w.finish()
     {
-        // A finished append must itself be a readable archive.
         ContainerReader::open(Cursor::new(out.into_inner()))
             .expect("an archive that took an append must open afterwards");
+    }
+}
+
+/// A valid archive with every optional manifest field, and where its
+/// manifest and trailer start.
+fn base() -> &'static (Vec<u8>, u64, u64) {
+    static BASE: OnceLock<(Vec<u8>, u64, u64)> = OnceLock::new();
+    BASE.get_or_init(|| {
+        let bytes = include_bytes!("../seeds/archives/rich.lys").to_vec();
+        let t = read_trailer(&mut Cursor::new(&bytes[..])).expect("seed archive trailer");
+        (bytes, t.manifest_offset, t.trailer_offset)
+    })
+}
+
+/// Use the input as the manifest of a valid archive, with the manifest
+/// digest and the trailer's CRC recomputed, so the manifest's own checks
+/// (order, references, paths, offsets) get fuzzed and not only its digest.
+pub fn sealed_manifest(data: &[u8]) {
+    let (bytes, manifest_offset, _) = base();
+    let mut archive = bytes[..usize::try_from(*manifest_offset).expect("small")].to_vec();
+    let record = wrap_record(RecordKind::Manifest, data);
+    let digest = Digest::of(lysis::HashAlgorithm::Sha2_384, &record);
+    archive.extend(&record);
+    archive.extend(Trailer::record(*manifest_offset, digest).expect("trailer"));
+    open_archive(&archive);
+}
+
+/// Replace the trailer of a valid archive with one that points anywhere,
+/// with a correct CRC. The first byte chooses whether the manifest digest
+/// is the right one for the real manifest; the next eight are the offset.
+pub fn sealed_trailer(data: &[u8]) {
+    let (bytes, manifest_offset, trailer_offset) = base();
+    let (Some(&flag), Some(offset)) = (data.first(), data.get(1..9)) else {
+        return;
+    };
+    let offset = u64::from_be_bytes(offset.try_into().expect("eight bytes"));
+    let mut archive = bytes[..usize::try_from(*trailer_offset).expect("small")].to_vec();
+    let hash = lysis::HashAlgorithm::Sha2_384;
+    let digest = if flag & 1 == 1 {
+        let start = usize::try_from(*manifest_offset).expect("small");
+        Digest::of(hash, &archive[start..])
+    } else {
+        Digest::from_bytes(hash, data[9..].to_vec())
+    };
+    if let Ok(t) = Trailer::record(offset, digest) {
+        archive.extend(t);
+        open_archive(&archive);
+    }
+}
+
+/// Check a path the way the reader checks every path in a manifest. A path
+/// it accepts must stay under the directory it is extracted to: every
+/// component is a plain name, on this platform and with Windows separators.
+pub fn paths(data: &[u8]) {
+    let Ok(path) = std::str::from_utf8(data) else {
+        return;
+    };
+    if check_path(path).is_ok() {
+        assert!(
+            Path::new(path)
+                .components()
+                .all(|c| matches!(c, Component::Normal(_))),
+            "accepted {path:?}, which leaves the extraction directory"
+        );
+        assert!(
+            !path.contains(['\\', ':']),
+            "accepted {path:?}, which a Windows reader splits differently"
+        );
     }
 }

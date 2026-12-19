@@ -11,7 +11,6 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4.10"
-der = { version = "0.8.3", features = ["derive", "oid", "std"] }
 lysis = { path = "../crates/lysis" }
 
 # Not part of the main workspace: the targets need nightly and libFuzzer,
@@ -42,6 +41,27 @@ bench = false
 [[bin]]
 name = "open_archive"
 path = "fuzz_targets/open_archive.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sealed_manifest"
+path = "fuzz_targets/sealed_manifest.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sealed_trailer"
+path = "fuzz_targets/sealed_trailer.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "paths"
+path = "fuzz_targets/paths.rs"
 test = false
 doc = false
 bench = false
