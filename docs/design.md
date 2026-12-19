@@ -141,7 +141,7 @@ Lysis uses the paper's construction unchanged (KeyGen, Encapsulate, Decapsulate,
   - Encapsulate and Decapsulate take the salt and the transcript as plain byte inputs. The two 16-octet station nonces are just a 32-octet salt to the crate, so DNP3 and AMP callers pass them concatenated and Lysis passes its random salt.
   - Public API: `KemParams`, `KeyGen`, `Encapsulate`, `Decapsulate`, marshaled keys and ciphertexts as byte types, and errors that never reveal why decapsulation fell back to implicit rejection.
   - It has its own README, licence file, changelog, feature flags (one per primitive, so a device can leave out X448 or P-521), BDD and unit tests, and NIST and proof-of-concept vectors.
-  - For now it is a workspace member at `crates/pqt-kem` in rs-lysis, depended on by path. Nothing in it refers to the rest of the repo, so it can move to its own repository (for example for the open-source KEM for the DNP Users Group) by copying the folder and switching Lysis to a version dependency. Whether it gets its own repository now is Ronald's call.
+  - For now it is a workspace member at `crates/pqt-kem` in rs-lysis, depended on by path. Nothing in it refers to the rest of the repo, so it can move to its own repository (for example for the open-source KEM for the DNP Users Group) by copying the folder and switching Lysis to a version dependency. Ronald decided (2026-12-19) to keep it in rs-lysis for now and move it out later.
 
 Section numbers here are from paper v0.5; Ronald's current draft has renumbered them (9.3.x is now 9.4.x) and already uses 56 octets throughout for X448. Points to settle before coding:
 
