@@ -122,10 +122,10 @@ Encryption is optional. Without it, archives are exactly as described above. Wit
 - Each **key epoch** (see "Appending" below) has a random 32-octet **content key** (CK), drawn from the operating system's random generator.
 - CK is wrapped by one or more **key slots**. Whoever can open any one slot gets CK.
   - **Recipient slot.** The writer encapsulates to the recipient's encapsulation key with the PQ/T hybrid protocol KEM from Ronald's white paper "KEM for AMP and DNP3-SL" (v0.6, 18 December 2026, section 9), using the Lysis parameterisation below. The KEM's 32-octet output is the key-encryption key (KEK).
-  - **Password slot.** P = Argon2id(password, salt, parameters), 32 octets. Then KEK = HKDF with the archive's hash: HKDF-Extract with an empty salt and P as the input key, then HKDF-Expand to 32 octets with info = `"Lysis password KEK"` followed by the DER encoding of the slot's `KekContext` (below). PBKDF2, where it is kept, takes Argon2id's place in the same steps.
+  - **Password slot.** P = Argon2id(password, salt, parameters), 32 octets. Then KEK = HKDF with the epoch's hash: HKDF-Extract with an empty salt and P as the input key, then HKDF-Expand to 32 octets with info = `"Lysis password KEK"` followed by the DER encoding of the slot's `KekContext` (below). PBKDF2, where it is kept, takes Argon2id's place in the same steps.
   - **Key wrap** (decided by Ronald, 2026-12-19). Every slot wraps CK with AES-256 Key Wrap (RFC 3394) under its KEK, which gives 40 octets. Key Wrap is made for wrapping keys, needs no nonce and is what CMS uses. The algorithm is named by OID in the epoch record (`keyWrap`, today `id-aes256-wrap`, `2.16.840.1.101.3.4.1.45`, parameters absent as RFC 3565 says), so a later version can choose another wrap. Its 64-bit integrity check is enough here, because forging a wrapped key can only be tried one decryption at a time.
-  - **Binding.** Both kinds of KEK are derived from a `KekContext`: the DER `ArchiveHeader`, the epoch number, the epoch's AEAD and key-wrap identifiers, and the slot's own public parameters (for a recipient slot its `PqtKemParams`, recipient digest and salt; for a password slot its `kdf` identifier with all its parameters, salt included). A slot copied into another archive or another epoch, or one whose OIDs were changed, gives a different KEK, so the unwrap's integrity check fails and nothing is downgraded.
-- From CK, HKDF-Expand with the archive's hash derives four subkeys, each with its own info string: the blob key (AEAD), the manifest key (AEAD), the index key (keyed digests for dedup) and the chunker seed (64 bits, for keyed FastCDC).
+  - **Binding.** Both kinds of KEK are derived from a `KekContext`: the DER `ArchiveHeader`, the epoch number, the epoch's AEAD, key-wrap and hash identifiers, and the slot's own public parameters (for a recipient slot its `PqtKemParams`, recipient digest and salt; for a password slot its `kdf` identifier with all its parameters, salt included). A slot copied into another archive or another epoch, or one whose OIDs were changed, gives a different KEK, so the unwrap's integrity check fails and nothing is downgraded.
+- From CK, HKDF-Expand with the epoch's hash derives four subkeys, each with its own info string: the blob key (AEAD), the manifest key (AEAD), the index key (keyed digests for dedup) and the chunker seed (64 bits, for keyed FastCDC).
 
 ### The protocol KEM, parameterised for Lysis
 
@@ -133,10 +133,10 @@ Lysis uses the paper's construction unchanged (KeyGen, Encapsulate, Decapsulate,
 
 - **Protocol: Lysis.** A new protocol value with its own label and a 32-octet output (HKDF-Expand to 32 octets instead of 64). The label is Ronald's to choose; this design uses `"Lysis"` as a placeholder.
 - **256-bit salt.** In the paper, the HKDF-Extract salt in Combine is the two 16-octet station nonces, concatenated. A file has no stations, so each recipient slot instead carries a fresh random 32-octet (256-bit) salt, stored in the slot. It enters at the same place: it is the `salt` input of HKDF-Extract in Combine. The IKM is as in the paper (PQ shared secret, traditional shared secret, traditional ciphertext, traditional public key).
-- **Transcript.** The paper's transcript (the HKDF-Expand `info`, followed by the label) becomes the DER encoding of the slot's `KekContext`: the archive's `ArchiveHeader`, the epoch number, the epoch's AEAD and key-wrap identifiers, and the slot's `PqtKemParams`, recipient digest and salt. That binds every algorithm choice and the epoch to the KEK, so changing an OID in the file or moving the slot makes the unwrap fail instead of silently downgrading.
+- **Transcript.** The paper's transcript (the HKDF-Expand `info`, followed by the label) becomes the DER encoding of the slot's `KekContext`: the archive's `ArchiveHeader`, the epoch number, the epoch's AEAD, key-wrap and hash identifiers, and the slot's `PqtKemParams`, recipient digest and salt. That binds every algorithm choice and the epoch to the KEK, so changing an OID in the file or moving the slot makes the unwrap fail instead of silently downgrading.
 - **Parameters**, in each slot's `PqtKemParams`, shaped like the paper's `KemAlgorithmIdentifier` (section 8.7; Ronald, 2026-12-19): a `KemMode` that is PQ only (ML-KEM-768 or ML-KEM-1024), traditional only (X25519, X448, P-521, and P-256 once the paper's tables include it) or hybrid (one of each), plus the KEM's hash. The seed length follows from the chosen KEMs, as in the paper, so it is no longer stored. Default (hybrid): ML-KEM-768, X25519, SHA-2-256, the first recommended set in section 9.2 of the paper.
 - **Small private key.** The decapsulation key is the paper's: the 32-octet random seed followed by the digest of the encapsulation key, 64 octets in all with a 256-bit hash. ExpandKeys extends the seed to N octets (160 for ML-KEM-768 with X25519), and the first 64 of those are ML-KEM's own (d, z) seed from FIPS 203, which the `ml-kem` crate's `DecapsulationKey::from_seed` takes directly. ML-KEM's 64-octet seed is therefore derived, never stored.
-- **One hash** (decided by Ronald, 2026-12-19). One hash setting (SHA-2-256 by default) covers the archive's digests, the KEM in every recipient slot, the HKDF subkeys and the keyed digests. With the header's hash field gone (Ronald, 2026-12-19), the KEM's hash is named in each slot's `PqtKemParams` (Ronald, 2026-12-19). **Open:** which record names the hash for the HKDF subkeys, the password KEK and the keyed digests. See "Where the hash lives now" below. A key pair is made for one hash, because the decapsulation key stores a digest of the encapsulation key, so the key files record their hash and the writer refuses a recipient key whose hash differs from the archive's.
+- **One hash** (decided by Ronald, 2026-12-19). One hash setting (SHA-2-256 by default) covers the archive's digests, the KEM in every recipient slot, the HKDF subkeys and the keyed digests. With the header's hash field gone (Ronald, 2026-12-19), the KEM's hash is named in each slot's `PqtKemParams` (Ronald, 2026-12-19). The hash for the HKDF subkeys, the password KEKs and the keyed digests is named per epoch (Ronald, 2026-12-19); see "Where the hash lives now" below. A key pair is made for one hash, because the decapsulation key stores a digest of the encapsulation key, so the key files record their hash and the writer refuses a recipient key whose hash differs from the archive's.
 - **Recipient identity.** Each recipient slot names its recipient by the digest of their encapsulation key, which is the same digest their decapsulation key already stores, so a reader finds its own slot without trying them all.
 - **A separate library** (decided by Ronald, 2026-12-19). The KEM is its own crate, named `pqt-kem` (Ronald, 2026-12-19; not published to crates.io). It has no Lysis dependency and knows nothing about archives:
   - Its parameters are the paper's plus what each protocol fixes: PQ KEM, traditional KEM, hash, seed length, the label and the output length. DNP3 (`"0564"`, 64 octets), AMP (`"TurnItUpTo11"`, 64 octets) and Lysis (its label, 32 octets) are presets of the same type, and a caller can supply its own.
@@ -154,19 +154,13 @@ Section numbers here follow paper v0.6 (18 December 2026): 9.2 parameters, 9.3 t
 
 Section 10.3 notes that the paper's HKDF info doesn't include the parameter set. In Lysis it does, because the transcript is the DER-encoded `KekContext`; DER is self-delimiting, so this adds no length ambiguity (10.1).
 
-### Where the hash lives now (open)
+### Where the hash lives now
 
-Ronald removed `ArchiveHeader.digestAlgorithm` (2026-12-19), because every `Digest` now names its own algorithm, and put the KEM's hash in `PqtKemParams` (2026-12-19), so each recipient slot names it. Unencrypted archives need nothing more. Three things still took their hash from the header field and need a new home:
+Ronald removed `ArchiveHeader.digestAlgorithm` (2026-12-19), because every `Digest` now names its own algorithm, so unencrypted archives need nothing more. In encrypted archives (Ronald, 2026-12-19):
 
-- the HKDF that derives the subkeys from CK,
-- the HKDF that turns a password slot's Argon2id output into its KEK,
-- the keyed digests and their HMAC.
-
-Options:
-
-1. **Per epoch** (my suggestion): a `hash AlgorithmIdentifier` field in `KeyEpoch`, covering the subkeys, the password KEKs and the keyed digests. It works for password-only epochs, and an append that starts a new epoch can move to another hash. The writer sets it to the same hash as its recipient slots, so the one-hash default still holds.
-2. **From the recipient slots**: use the hash in the epoch's first recipient slot. Nothing new to store, but a password-only epoch has no recipient slot, so it doesn't work on its own.
-3. **Fixed at SHA-2-256** for these three uses, whatever the slots use. Simplest, but a SHA-3 or SHA-512 archive would still depend on SHA-2-256.
+- **The KEM's hash** is the `sha` in each recipient slot's `PqtKemParams`.
+- **The epoch's hash** is `KeyEpoch.hash`. It is used for the HKDF that derives the subkeys from CK, the HKDF that turns a password slot's Argon2id output into its KEK, and the keyed digests and their HMAC. It defaults to SHA-2-256 with parameters absent, so an epoch that uses SHA-2-256 leaves the field out (a writer never encodes the default, and a reader rejects an epoch that spells it out). It works for password-only epochs, and an append that starts a new epoch can move to another hash.
+- **One hash by default.** The writer's single `hash` setting fills both, so by default the KEM, the epoch and the plain digests all use the same hash.
 
 ### Encrypting blobs and the manifest
 
@@ -179,7 +173,7 @@ Options:
 
 ### Encryption and deduplication
 
-- **Keyed digests.** In an unencrypted archive, blob keys are plain digests, which would let anyone who has a copy of a file confirm that it is in the archive. In an encrypted epoch, blob keys and content digests are HMAC(index key, data) with the archive's hash instead, named in each `Digest` by the matching HMAC identifier (`id-hmacWithSHA256`, `-384`, `-512` from RFC 8018, or `id-hmacWithSHA3-256`, `-384`, `-512` under `2.16.840.1.101.3.4.2`), and the manifest is sealed. Without CK they reveal nothing about the content.
+- **Keyed digests.** In an unencrypted archive, blob keys are plain digests, which would let anyone who has a copy of a file confirm that it is in the archive. In an encrypted epoch, blob keys and content digests are HMAC(index key, data) with the epoch's hash instead, named in each `Digest` by the matching HMAC identifier (`id-hmacWithSHA256`, `-384`, `-512` from RFC 8018, or `id-hmacWithSHA3-256`, `-384`, `-512` under `2.16.840.1.101.3.4.2`), and the manifest is sealed. Without CK they reveal nothing about the content.
 - **The trade-off.** The index key belongs to an epoch, so deduplication works within an epoch but not across epochs. The same content written in two epochs is stored twice.
 - **Appending.** With a decapsulation key or password, the writer opens the current epoch, reuses CK and deduplicates against everything in it. With only an encapsulation key (for example a backup client that must never hold the private key), the writer starts a new epoch with a fresh CK and new slots; it can neither read nor deduplicate against older epochs, which is the point.
 - **What still leaks.** The number of blobs and their sizes. Content-defined chunk sizes are a known fingerprinting channel against deduplicating backups, so the chunker is keyed: `fastcdc` 5.0.0's `with_level_and_seed` XORs its gear table with a 64-bit seed, derived from CK. Codec identifiers on blob records also stay visible (authenticated, not hidden), which hints at file types. Padding blob sizes (for example to the Padmé scheme) is a possible later option.
@@ -278,6 +272,8 @@ ArchiveHeader ::= SEQUENCE {
                                          -- but never change behaviour on it
 }
 
+sha256Identifier AlgorithmIdentifier ::= { algorithm id-sha256 }  -- parameters absent
+
 Version ::= INTEGER { v1(0) }           -- as in X.509: v1 is encoded as 0
 
 -- A digest that names its own algorithm, in the style of PKCS #1 DigestInfo.
@@ -351,6 +347,9 @@ KeyEpoch ::= SEQUENCE {
                                          -- id-alg-AEADChaCha20Poly1305, id-vlinder-aes256GcmSiv
     keyWrap      AlgorithmIdentifier,    -- how every slot wraps CK: id-aes256-wrap
                                          -- (2.16.840.1.101.3.4.1.45, RFC 3394), parameters absent
+    hash         [0] AlgorithmIdentifier DEFAULT sha256Identifier,
+                                         -- for the CK subkeys, password KEKs and keyed
+                                         -- digests; omitted when SHA-2-256
     slots        SEQUENCE SIZE (1..MAX) OF KeySlot
 }
 
@@ -398,6 +397,7 @@ KekContext ::= SEQUENCE {
     epoch    INTEGER (0..MAX),
     aead     OBJECT IDENTIFIER,          -- the epoch's AEAD
     keyWrap  AlgorithmIdentifier,        -- the epoch's key wrap
+    hash     AlgorithmIdentifier,        -- the epoch's hash, written out even when default
     slot     CHOICE {
         recipient [0] SEQUENCE {
             kem          PqtKemParams,
