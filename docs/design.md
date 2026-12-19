@@ -121,8 +121,10 @@ Encryption is optional. Without it, archives are exactly as described above. Wit
 
 - Each **key epoch** (see "Appending" below) has a random 32-octet **content key** (CK), drawn from the operating system's random generator.
 - CK is wrapped by one or more **key slots**. Whoever can open any one slot gets CK.
-  - **Recipient slot.** The writer encapsulates to the recipient's encapsulation key with the PQ/T hybrid protocol KEM from Ronald's white paper "KEM for AMP and DNP3-SL" (v0.6, 18 December 2026, section 9), using the Lysis parameterisation below. The KEM's 32-octet output is the key-encryption key (KEK) that wraps CK with the epoch's AEAD.
-  - **Password slot.** KEK = Argon2id(password, salt, parameters), 32 octets. It wraps CK the same way.
+  - **Recipient slot.** The writer encapsulates to the recipient's encapsulation key with the PQ/T hybrid protocol KEM from Ronald's white paper "KEM for AMP and DNP3-SL" (v0.6, 18 December 2026, section 9), using the Lysis parameterisation below. The KEM's 32-octet output is the key-encryption key (KEK).
+  - **Password slot.** P = Argon2id(password, salt, parameters), 32 octets. Then KEK = HKDF with the archive's hash: HKDF-Extract with an empty salt and P as the input key, then HKDF-Expand to 32 octets with info = `"Lysis password KEK"` followed by the DER encoding of the slot's `KekContext` (below). PBKDF2, where it is kept, takes Argon2id's place in the same steps.
+  - **Key wrap** (decided by Ronald, 2026-12-19). Every slot wraps CK with AES-256 Key Wrap (RFC 3394) under its KEK, which gives 40 octets. Key Wrap is made for wrapping keys, needs no nonce and is what CMS uses. The algorithm is named by OID in the epoch record (`keyWrap`, today `id-aes256-wrap`, `2.16.840.1.101.3.4.1.45`, parameters absent as RFC 3565 says), so a later version can choose another wrap. Its 64-bit integrity check is enough here, because forging a wrapped key can only be tried one decryption at a time.
+  - **Binding.** Both kinds of KEK are derived from a `KekContext`: the DER `ArchiveHeader`, the epoch number, the epoch's AEAD and key-wrap identifiers, and the slot's own public parameters (for a recipient slot its `ProtocolKemParams`, recipient digest and salt; for a password slot its `kdf` identifier with all its parameters, salt included). A slot copied into another archive or another epoch, or one whose OIDs were changed, gives a different KEK, so the unwrap's integrity check fails and nothing is downgraded.
 - From CK, HKDF-Expand with the archive's hash derives four subkeys, each with its own info string: the blob key (AEAD), the manifest key (AEAD), the index key (keyed digests for dedup) and the chunker seed (64 bits, for keyed FastCDC).
 
 ### The protocol KEM, parameterised for Lysis
@@ -131,7 +133,7 @@ Lysis uses the paper's construction unchanged (KeyGen, Encapsulate, Decapsulate,
 
 - **Protocol: Lysis.** A new protocol value with its own label and a 32-octet output (HKDF-Expand to 32 octets instead of 64). The label is Ronald's to choose; this design uses `"Lysis"` as a placeholder.
 - **256-bit salt.** In the paper, the HKDF-Extract salt in Combine is the two 16-octet station nonces, concatenated. A file has no stations, so each recipient slot instead carries a fresh random 32-octet (256-bit) salt, stored in the slot. It enters at the same place: it is the `salt` input of HKDF-Extract in Combine. The IKM is as in the paper (PQ shared secret, traditional shared secret, traditional ciphertext, traditional public key).
-- **Transcript.** The paper's transcript (the HKDF-Expand `info`, followed by the label) becomes the DER encoding of the archive's `ArchiveHeader` record (which names the hash) followed by the DER encoding of the slot's `ProtocolKemParams`, the AEAD identifier and the salt. That binds every algorithm choice to the key, so changing an OID in the file makes decryption fail instead of silently downgrading.
+- **Transcript.** The paper's transcript (the HKDF-Expand `info`, followed by the label) becomes the DER encoding of the slot's `KekContext`: the archive's `ArchiveHeader` (which names the hash), the epoch number, the epoch's AEAD and key-wrap identifiers, and the slot's `ProtocolKemParams`, recipient digest and salt. That binds every algorithm choice and the epoch to the KEK, so changing an OID in the file or moving the slot makes the unwrap fail instead of silently downgrading.
 - **Parameters**, named by OID: PQ KEM (ML-KEM-768, ML-KEM-1024 or none) and traditional KEM (X25519, X448, P-521 or none, and P-256 once the paper's tables include it; not both none), in each slot; the hash is the archive's (see below). Default: ML-KEM-768, X25519, SHA-2-256, the first recommended set in section 9.2 of the paper.
 - **Small private key.** The decapsulation key is the paper's: the 32-octet random seed followed by the digest of the encapsulation key, 64 octets in all with a 256-bit hash. ExpandKeys extends the seed to N octets (160 for ML-KEM-768 with X25519), and the first 64 of those are ML-KEM's own (d, z) seed from FIPS 203, which the `ml-kem` crate's `DecapsulationKey::from_seed` takes directly. ML-KEM's 64-octet seed is therefore derived, never stored.
 - **One hash** (decided by Ronald, 2026-12-19). The archive's hash, named once in the header as an AlgorithmIdentifier (SHA-2-256 by default), is also the KEM's hash in every recipient slot, and keys the HKDF subkeys and the keyed digests. A key pair is made for one hash, because the decapsulation key stores a digest of the encapsulation key, so the key files record their hash and the writer refuses a recipient key whose hash differs from the archive's.
@@ -150,7 +152,7 @@ Section numbers here follow paper v0.6 (18 December 2026): 9.2 parameters, 9.3 t
 3. **P-256.** It is a permitted traditional KEM in 9.2, and section 10.5 explains its 48-octet (384-bit) seed, but the key and ciphertext size tables and the key expansion values in 9.4.10 have no P-256 rows. Until they do, Lysis leaves P-256 out.
 4. **Test vectors** from the paper's Python proof of concept, to check the Rust KEM against it.
 
-Section 10.3 notes that the paper's HKDF info doesn't include the parameter set. In Lysis it does, because the transcript is the DER-encoded header and slot parameters; DER is self-delimiting, so this adds no length ambiguity (10.1).
+Section 10.3 notes that the paper's HKDF info doesn't include the parameter set. In Lysis it does, because the transcript is the DER-encoded `KekContext`; DER is self-delimiting, so this adds no length ambiguity (10.1).
 
 ### Encrypting blobs and the manifest
 
@@ -331,7 +333,10 @@ Trailer ::= SEQUENCE {
 
 KeyEpoch ::= SEQUENCE {
     epoch        INTEGER (0..MAX),
-    aead         OBJECT IDENTIFIER,      -- id-aes256-GCM, id-alg-AEADChaCha20Poly1305, ...
+    aead         OBJECT IDENTIFIER,      -- for blobs and the manifest: id-aes256-GCM,
+                                         -- id-alg-AEADChaCha20Poly1305, id-vlinder-aes256GcmSiv
+    keyWrap      AlgorithmIdentifier,    -- how every slot wraps CK: id-aes256-wrap
+                                         -- (2.16.840.1.101.3.4.1.45, RFC 3394), parameters absent
     slots        SEQUENCE SIZE (1..MAX) OF KeySlot
 }
 
@@ -345,8 +350,7 @@ RecipientSlot ::= SEQUENCE {
     recipientId    OCTET STRING,         -- Digest of the recipient's encapsulation key
     salt           OCTET STRING (SIZE (32)),  -- HKDF-Extract salt in Combine
     kemCiphertext  OCTET STRING,         -- PQ ciphertext || traditional ciphertext
-    wrapNonce      OCTET STRING (SIZE (12)),
-    wrappedKey     OCTET STRING          -- AEAD(KEK, CK): 32 octets plus the tag
+    wrappedKey     OCTET STRING (SIZE (40))  -- AES-256 Key Wrap of CK under the KEK
 }
 
 -- The KEM's hash is the archive's digestAlgorithm, so it isn't repeated here.
@@ -359,8 +363,23 @@ ProtocolKemParams ::= SEQUENCE {
 PasswordSlot ::= SEQUENCE {
     kdf         AlgorithmIdentifier,     -- id-vlinder-argon2id with Argon2idParams,
                                          -- or id-PBKDF2 with PBKDF2-params (RFC 8018)
-    wrapNonce   OCTET STRING (SIZE (12)),
-    wrappedKey  OCTET STRING
+    wrappedKey  OCTET STRING (SIZE (40))  -- AES-256 Key Wrap of CK under the KEK
+}
+
+-- Never stored: its DER encoding is the KEM transcript (recipient slots) or
+-- follows "Lysis password KEK" in the HKDF info (password slots).
+KekContext ::= SEQUENCE {
+    header   ArchiveHeader,              -- exactly as encoded in the archive
+    epoch    INTEGER (0..MAX),
+    aead     OBJECT IDENTIFIER,          -- the epoch's AEAD
+    keyWrap  AlgorithmIdentifier,        -- the epoch's key wrap
+    slot     CHOICE {
+        recipient [0] SEQUENCE {
+            kem          ProtocolKemParams,
+            recipientId  OCTET STRING,
+            salt         OCTET STRING (SIZE (32)) },
+        password  [1] AlgorithmIdentifier  -- the slot's kdf, salt included
+    }
 }
 
 Argon2idParams ::= SEQUENCE {
@@ -448,7 +467,7 @@ Codec ::= ENUMERATED {
 END
 ```
 
-Standard object identifiers used by the encryption records: ML-KEM-768 `2.16.840.1.101.3.4.4.2` and ML-KEM-1024 `2.16.840.1.101.3.4.4.3` (RFC 9935); X25519 `1.3.101.110` and X448 `1.3.101.111` (RFC 8410); P-256 `1.2.840.10045.3.1.7` and P-521 `1.3.132.0.35`; SHA-256/384/512 and SHA3-256/384/512 under `2.16.840.1.101.3.4.2` (`.1`, `.2`, `.3`, `.8`, `.9`, `.10`); AES-256-GCM `2.16.840.1.101.3.4.1.46`; ChaCha20-Poly1305 `1.2.840.113549.1.9.16.3.18` (RFC 8103); PBKDF2 `1.2.840.113549.1.5.12` (RFC 8018). Argon2id and AES-256-GCM-SIV have no standard OID that I could find, hence the Vlinder arcs above (`49974.0.1.2` and `49974.0.1.3`). The hybrid construction gets its own OID (`id-vlinder-protocolKem`) so key files and other formats can name it.
+Standard object identifiers used by the encryption records: ML-KEM-768 `2.16.840.1.101.3.4.4.2` and ML-KEM-1024 `2.16.840.1.101.3.4.4.3` (RFC 9935); X25519 `1.3.101.110` and X448 `1.3.101.111` (RFC 8410); P-256 `1.2.840.10045.3.1.7` and P-521 `1.3.132.0.35`; SHA-256/384/512 and SHA3-256/384/512 under `2.16.840.1.101.3.4.2` (`.1`, `.2`, `.3`, `.8`, `.9`, `.10`); AES-256-GCM `2.16.840.1.101.3.4.1.46`; ChaCha20-Poly1305 `1.2.840.113549.1.9.16.3.18` (RFC 8103); PBKDF2 `1.2.840.113549.1.5.12` (RFC 8018). AES-256 Key Wrap is `2.16.840.1.101.3.4.1.45` (RFC 3565). Argon2id and AES-256-GCM-SIV have no standard OID that I could find, hence the Vlinder arcs above (`49974.0.1.2` and `49974.0.1.3`). The hybrid construction gets its own OID (`id-vlinder-protocolKem`) so key files and other formats can name it.
 
 Notes on the format:
 
