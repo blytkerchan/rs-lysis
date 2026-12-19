@@ -14,13 +14,44 @@ Every change is covered by both kinds of test, written before the code:
 Run both:
 
 ```bash
-cargo test --lib --bins   # unit tests
-cargo test --test bdd     # acceptance tests
+cargo test --lib --bins          # unit tests
+cargo test --test bdd            # acceptance tests
+cargo test --test properties     # property tests
 ```
 
 CI runs both on Linux (static musl) and Windows (static CRT), plus `cargo fmt`
 and `cargo clippy -D warnings`. A pull request without tests for its change
 isn't ready for review.
+
+## Untrusted input: property tests and fuzzing
+
+Every archive is untrusted input, so the code that reads one gets two more
+kinds of test:
+
+- **Property tests** in `crates/lysis/tests/properties.rs`
+  ([proptest](https://crates.io/crates/proptest)): generated archives must
+  read back what was written, also after an append; every truncation and any
+  bytes after the trailer must be rejected; a changed byte anywhere must
+  either make the archive unreadable or leave the manifest and every payload
+  that reads back unchanged; arbitrary bytes must never panic. Set
+  `PROPTEST_CASES` to run more than the default 256 cases.
+- **Fuzz targets** in `fuzz/` ([cargo-fuzz](https://crates.io/crates/cargo-fuzz),
+  nightly, Linux or macOS): `trailer`, `records`, `der_records` (whatever
+  decodes must encode back to the same bytes) and `open_archive` (open, read
+  every payload, append). The crate is outside the workspace, so stable
+  builds never see it. Seeds are in `fuzz/seeds/`. CI runs each target for
+  60 seconds; run them longer before changing the reader:
+
+  ```bash
+  cd fuzz
+  cargo +nightly fuzz run -O open_archive corpus/open_archive seeds/archives -- -max_total_time=600
+  ```
+
+  A crash leaves its input in `fuzz/artifacts/<target>/`. Fix it with a
+  unit test or property that uses that input and fails before the fix.
+
+New reader code must be reachable from a fuzz target and covered by a
+property.
 
 ## Coverage
 

@@ -65,6 +65,8 @@ jobs:
         run: cargo test --workspace --target ${{ matrix.target }} --lib --bins
       - name: Acceptance tests (BDD)
         run: cargo test --workspace --target ${{ matrix.target }} --test bdd
+      - name: Property tests (proptest)
+        run: cargo test -p lysis --target ${{ matrix.target }} --test properties
       - name: DER cross-check (openssl asn1parse)
         env:
           LYSIS_REQUIRE_OPENSSL: ${{ matrix.require_openssl }}
@@ -108,3 +110,52 @@ jobs:
           --json coverage.json
           --threshold 95
           --summary "${GITHUB_STEP_SUMMARY}"
+
+  fuzz:
+    name: fuzz ${{ matrix.target }} (60 s)
+    needs: lint
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: trailer
+            seeds: seeds/archives
+          - target: records
+            seeds: seeds/archives
+          - target: der_records
+            seeds: seeds/der
+          - target: open_archive
+            seeds: seeds/archives
+    defaults:
+      run:
+        working-directory: fuzz
+    steps:
+      - uses: actions/checkout@v7
+      # libFuzzer needs nightly; the fuzz crate is outside the workspace so
+      # no other job builds it.
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz
+          key: fuzz
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-fuzz
+      - name: fmt and clippy on the fuzz crate
+        run: cargo fmt --check && cargo clippy --all-targets -- -D warnings
+      - name: Fuzz for 60 seconds
+        run: >-
+          mkdir -p corpus/${{ matrix.target }} &&
+          cargo fuzz run -O ${{ matrix.target }}
+          corpus/${{ matrix.target }} ${{ matrix.seeds }}
+          -- -max_total_time=60 -rss_limit_mb=2048
+      - name: Keep the crashing input
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: fuzz-${{ matrix.target }}-artifacts
+          path: fuzz/artifacts/${{ matrix.target }}
+          if-no-files-found: ignore
