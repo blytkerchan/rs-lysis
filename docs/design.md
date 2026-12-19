@@ -134,7 +134,7 @@ Lysis uses the paper's construction unchanged (KeyGen, Encapsulate, Decapsulate,
 - **Protocol: Lysis.** A new protocol value with its own label and a 32-octet output (HKDF-Expand to 32 octets instead of 64). The label is Ronald's to choose; this design uses `"Lysis"` as a placeholder.
 - **256-bit salt.** In the paper, the HKDF-Extract salt in Combine is the two 16-octet station nonces, concatenated. A file has no stations, so each recipient slot instead carries a fresh random 32-octet (256-bit) salt, stored in the slot. It enters at the same place: it is the `salt` input of HKDF-Extract in Combine. The IKM is as in the paper (PQ shared secret, traditional shared secret, traditional ciphertext, traditional public key).
 - **Transcript.** The paper's transcript (the HKDF-Expand `info`, followed by the label) becomes the DER encoding of the slot's `KekContext`: the archive's `ArchiveHeader`, the epoch number, the epoch's AEAD and key-wrap identifiers, and the slot's `PqtKemParams`, recipient digest and salt. That binds every algorithm choice and the epoch to the KEK, so changing an OID in the file or moving the slot makes the unwrap fail instead of silently downgrading.
-- **Parameters**, named by OID: PQ KEM (ML-KEM-768, ML-KEM-1024 or none) and traditional KEM (X25519, X448, P-521 or none, and P-256 once the paper's tables include it; not both none), in each slot; the hash is the archive's (see below). Default: ML-KEM-768, X25519, SHA-2-256, the first recommended set in section 9.2 of the paper.
+- **Parameters**, in each slot's `PqtKemParams`, shaped like the paper's `KemAlgorithmIdentifier` (section 8.7; Ronald, 2026-12-19): a `KemMode` that is PQ only (ML-KEM-768 or ML-KEM-1024), traditional only (X25519, X448, P-521, and P-256 once the paper's tables include it) or hybrid (one of each), plus the KEM's hash. The seed length follows from the chosen KEMs, as in the paper, so it is no longer stored. Default (hybrid): ML-KEM-768, X25519, SHA-2-256, the first recommended set in section 9.2 of the paper.
 - **Small private key.** The decapsulation key is the paper's: the 32-octet random seed followed by the digest of the encapsulation key, 64 octets in all with a 256-bit hash. ExpandKeys extends the seed to N octets (160 for ML-KEM-768 with X25519), and the first 64 of those are ML-KEM's own (d, z) seed from FIPS 203, which the `ml-kem` crate's `DecapsulationKey::from_seed` takes directly. ML-KEM's 64-octet seed is therefore derived, never stored.
 - **One hash** (decided by Ronald, 2026-12-19). One hash setting (SHA-2-256 by default) covers the archive's digests, the KEM in every recipient slot, the HKDF subkeys and the keyed digests. With the header's hash field gone (Ronald, 2026-12-19), the KEM's hash is named in each slot's `PqtKemParams` (Ronald, 2026-12-19). **Open:** which record names the hash for the HKDF subkeys, the password KEK and the keyed digests. See "Where the hash lives now" below. A key pair is made for one hash, because the decapsulation key stores a digest of the encapsulation key, so the key files record their hash and the writer refuses a recipient key whose hash differs from the archive's.
 - **Recipient identity.** Each recipient slot names its recipient by the digest of their encapsulation key, which is the same digest their decapsulation key already stores, so a reader finds its own slot without trying them all.
@@ -367,12 +367,22 @@ RecipientSlot ::= SEQUENCE {
     wrappedKey     OCTET STRING (SIZE (40))  -- AES-256 Key Wrap of CK under the KEK
 }
 
--- Parameters of the PQT KEM (pqt-kem) for one recipient slot.
+-- Parameters of the PQT KEM (pqt-kem) for one recipient slot, shaped like the
+-- KemAlgorithmIdentifier in section 8.7 of the KEM paper (v0.6).
 PqtKemParams ::= SEQUENCE {
-    pqKem       [0] OBJECT IDENTIFIER OPTIONAL,  -- id-alg-ml-kem-768 / -1024; absent = None
-    tradKem     [1] OBJECT IDENTIFIER OPTIONAL,  -- id-X25519, id-X448, secp256r1, secp521r1
-    seedLength  INTEGER (32..MAX) DEFAULT 32,    -- the paper's entropy byte count
-    hash        AlgorithmIdentifier              -- the KEM's hash (Extend, Combine, Digest)
+    kemMode  KemMode,
+    sha      AlgorithmIdentifier         -- the KEM's hash (Extend, Combine, Digest)
+}
+
+KemMode ::= CHOICE {
+    pqOnly           [0] AlgorithmIdentifier,  -- id-alg-ml-kem-768 / -1024
+    traditionalOnly  [1] AlgorithmIdentifier,  -- id-X25519, id-X448, secp521r1
+    hybrid           [2] HybridKemParams
+}
+
+HybridKemParams ::= SEQUENCE {
+    postQuantumKem  AlgorithmIdentifier,
+    traditionalKem  AlgorithmIdentifier
 }
 
 PasswordSlot ::= SEQUENCE {
@@ -495,7 +505,7 @@ Notes on the format:
 - **Reading.** Records are decoded with the `der` crate from bounded buffers; blob payloads are streamed. The `der` crate is strict DER with no BER mode, which suits this layout. No need for rasn.
 - **Format version.** `ArchiveHeader.version` follows the X.509 pattern (Ronald, 2026-12-19): `Version ::= INTEGER { v1(0) }`, so v1 is encoded as 0, and the field is `[0] Version DEFAULT v1`. DER leaves a field out when it holds its default, so a v1 archive has no version field and readers treat a missing one as v1. A later format version adds a named value (v2(1)) and writes the field. A reader that sees a version it doesn't know stops with "needs a newer lysis".
 - **Tool string.** `ArchiveHeader.tool` is optional (Ronald, 2026-12-19). Lysis writes it, because it helps when looking into an odd archive years later. Readers may show it, for example in `lysis list` or an info command, but none changes behaviour because of it, and everything a reader needs is in the version, the algorithm identifiers and the records.
-- **Algorithm identifiers.** Every `Digest`, the epoch's `keyWrap`, the key files' `hash` and the password slot's `kdf` use the standard `AlgorithmIdentifier` from RFC 5280 (Ronald, 2026-12-19): an OID plus whatever parameters that algorithm defines. For SHA-2 and SHA-3 the parameters are absent, as RFC 5754 and RFC 8702 say; parameters MUST be absent: writers never emit a NULL and readers reject one (Ronald, 2026-12-19), so each hash has exactly one encoding and comparisons can compare bytes. The header no longer names a hash (Ronald removed `digestAlgorithm` and its SHA-2-256 default, 2026-12-19). The AEAD and the two KEM components stay bare OIDs, because Lysis derives their nonces and sizes itself and they take no parameters here.
+- **Algorithm identifiers.** Every `Digest`, the epoch's `keyWrap`, the key files' `hash` and the password slot's `kdf` use the standard `AlgorithmIdentifier` from RFC 5280 (Ronald, 2026-12-19): an OID plus whatever parameters that algorithm defines. For SHA-2 and SHA-3 the parameters are absent, as RFC 5754 and RFC 8702 say; parameters MUST be absent: writers never emit a NULL and readers reject one (Ronald, 2026-12-19), so each hash has exactly one encoding and comparisons can compare bytes. The header no longer names a hash (Ronald removed `digestAlgorithm` and its SHA-2-256 default, 2026-12-19). The KEM components are `AlgorithmIdentifier`s inside `KemMode`, as in the paper. The AEAD stays a bare OID, because Lysis derives its nonces itself and it takes no parameters here.
 - **Unknown values.** A newer codec or prep kind in an older Lysis gives a clear error ("needs a newer lysis"), never a wrong restore.
 - **Exact versions** of preflate-rs and each codec go in the archive, because preflate-rs makes no promise that its corrections format stays stable across versions.
 - **Single files** are just archives with one file entry.
