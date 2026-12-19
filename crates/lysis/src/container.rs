@@ -1714,7 +1714,7 @@ mod tests {
         .expect("blob");
         w.finish().expect("finish");
         file.seek(SeekFrom::Start(0)).expect("rewind");
-        let mut w = ContainerWriter::append(&mut file).expect("append");
+        let w = ContainerWriter::append(&mut file).expect("append");
         assert!(w.has_blob(key.bytes()));
         w.finish().expect("finish append");
         let names = walk_records(&mut file).expect("walk");
