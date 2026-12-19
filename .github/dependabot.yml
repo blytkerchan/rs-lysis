@@ -1,0 +1,37 @@
+---
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    labels:
+      - dependencies
+      - github-actions
+
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    labels:
+      - dependencies
+      - rust
+    groups:
+      # Crates that are released together and must move together, so one is
+      # never bumped alone and breaks the build.
+      zstd:
+        patterns: ["zstd", "zstd-safe", "zstd-sys"]
+      rustcrypto-der:
+        patterns: ["der", "der_derive", "const-oid", "spki"]
+      rustcrypto-hashes:
+        patterns: ["sha2", "digest"]
+      preflate:
+        patterns: ["preflate-rs", "preflate-container*"]
+      openzl:
+        patterns: ["openzl-sys", "rust-openzl*"]
+      cucumber:
+        patterns: ["cucumber", "cucumber-*"]
+      tokio:
+        patterns: ["tokio", "tokio-*"]

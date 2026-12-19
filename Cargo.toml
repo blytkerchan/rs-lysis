@@ -1,0 +1,27 @@
+[workspace]
+resolver = "3"
+members = ["crates/lysis", "crates/lysis-cli"]
+
+[workspace.package]
+# Bumped by release-please (see release-please-config.json).
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.89"
+license = "Apache-2.0"
+repository = "https://github.com/blytkerchan/rs-lysis"
+publish = false
+
+[workspace.dependencies]
+lysis = { path = "crates/lysis" }
+cucumber = "0.23"
+tokio = { version = "1.54", features = ["macros", "rt-multi-thread"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[profile.release]
+lto = true
+codegen-units = 1

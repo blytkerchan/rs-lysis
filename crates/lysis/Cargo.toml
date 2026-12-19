@@ -1,0 +1,22 @@
+[package]
+name = "lysis"
+description = "Library: undo existing compression, try several codecs, keep the smallest, verify the round trip, write a DER container."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[dev-dependencies]
+cucumber.workspace = true
+tokio.workspace = true
+
+[[test]]
+name = "bdd"
+harness = false
+
+[lints]
+workspace = true

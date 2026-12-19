@@ -1,0 +1,4 @@
+# Copy to .env and adjust. Bootstrap loads it.
+# Log level for lysis (error, warn, info, debug, trace)
+LYSIS_LOG=info
+RUST_BACKTRACE=1
