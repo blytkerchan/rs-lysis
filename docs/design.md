@@ -363,7 +363,8 @@ KeySlot ::= CHOICE {
 
 RecipientSlot ::= SEQUENCE {
     kem            PqtKemParams,
-    recipientId    Digest,               -- of the recipient's encapsulation key
+    recipientId    Digest,               -- of the recipient's encapsulation key, made with
+                                         -- the slot's PqtKemParams.sha
     salt           OCTET STRING (SIZE (32)),  -- HKDF-Extract salt in Combine
     kemCiphertext  OCTET STRING,         -- PQ ciphertext || traditional ciphertext
     wrappedKey     OCTET STRING (SIZE (40))  -- AES-256 Key Wrap of CK under the KEK
@@ -501,7 +502,7 @@ Notes on the format:
 
 - **Why the payload goes last in a blob.** The rest of the blob record is small; the payload can be many GB and is streamed. Lysis writes the payload's tag and length by hand (the length is known because the candidate already sits in a temp file) and copies the bytes. Each record stays plain definite-length DER.
 - **Fixed-size trailer.** For a given hash, the trailer's DER encoding always has the same length (it holds one digest and an 8-byte offset), so a reader that has read the header, which names the hash, finds the trailer by reading that many bytes from the end. An `INTEGER` offset would change length with its value, which is why the offset is an 8-byte `OCTET STRING` here.
-- **Digests name their algorithm** (Ronald, 2026-12-19). `Digest` is a `SEQUENCE` of an `AlgorithmIdentifier` and the digest bytes, everywhere a digest appears: blob keys and payload digests, content and restored digests, file entries, the trailer and recipient ids. A reader rejects a plain digest whose algorithm isn't the header's `digestAlgorithm`, and a keyed one whose algorithm isn't the HMAC form of its epoch's hash.
+- **Digests name their algorithm** (Ronald, 2026-12-19). `Digest` is a `SEQUENCE` of an `AlgorithmIdentifier` and the digest bytes, everywhere a digest appears: blob keys and payload digests, content and restored digests, file entries, the trailer and recipient ids. A reader rejects a plain digest whose algorithm isn't the header's `digestAlgorithm`, and a keyed one whose algorithm isn't the HMAC form of its epoch's hash. A recipient id is the exception: it is made with the slot's KEM hash (`PqtKemParams.sha`), because it is the same digest the recipient's decapsulation key stores.
 - **Sorted lists.** The manifest's lists are sorted and unique (by the digest bytes, as every key in a list has the same algorithm), so the same archive content always encodes to the same bytes and lookups can use binary search. `SEQUENCE OF` with a stated order is used instead of `SET OF`, which would force DER's byte-wise sort.
 - **Reading.** Records are decoded with the `der` crate from bounded buffers; blob payloads are streamed. The `der` crate is strict DER with no BER mode, which suits this layout. No need for rasn.
 - **Format version.** `ArchiveHeader.version` follows the X.509 pattern (Ronald, 2026-12-19): `Version ::= INTEGER { v1(0) }`, so v1 is encoded as 0, and the field is `[0] Version DEFAULT v1`. DER leaves a field out when it holds its default, so a v1 archive has no version field and readers treat a missing one as v1. A later format version adds a named value (v2(1)) and writes the field. A reader that sees a version it doesn't know stops with "needs a newer lysis".
