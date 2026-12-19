@@ -64,7 +64,7 @@ jobs:
         run: cargo test --workspace --target ${{ matrix.target }} --test bdd
       - name: Release build
         run: cargo build --workspace --release --target ${{ matrix.target }}
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: lysis-${{ matrix.target }}
           path: target/${{ matrix.target }}/release/${{ matrix.exe }}
