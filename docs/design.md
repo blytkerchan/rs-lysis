@@ -8,7 +8,7 @@ Status: design checked against current crate documentation on 2026-12-19. Scaffo
 
 - The design holds up. Every piece exists as a Rust crate, and every licence is compatible with Apache-2.0, except cmix (GPL-3.0), which stays shelved and can only ever be called as a separate program.
 - **OpenZL is the weak point for long-term archives.** It is pre-1.0 (v0.2.0 is the latest release), its own README says the API and compressed format are still subject to change, and the only promise is that release-tagged payloads stay decodable "for at least the next several years". The Rust bindings are third-party. Lysis treats it as experimental: it only wins when it beats the best stable codec by at least 10% (configurable), it can be excluded entirely, and the exact decoder used is kept next to the archive.
-- **Already-compressed media gains almost nothing.** Video, audio and JPEG shrink by a few percent at most; the gains are in text, structured data, PDFs and Office files. Deduplication in the format helps wherever the same content appears more than once.
+- **Already-compressed media gains almost nothing.** Video, audio and JPEG shrink by a few percent at most; the gains are in text, structured data, PDFs and Office files. Deduplication in the format, of whole files and of blocks within files, helps wherever the same content appears more than once.
 - One open question for the prototype: whether preflate-rs's container crate can hand back its uncompressed output (so Lysis can try other compressors on it), or only its own zstd-wrapped output. If only the latter, Lysis uses the lower-level preflate-rs API with its own stream scanner.
 - Format decisions (Ronald, 2026-12-19): the archive is a sequence of DER records, so it streams and can be appended to; and the format version is a field in the header, so the format's object identifier never changes.
 
@@ -23,7 +23,7 @@ Planned library API (shape, not final names):
 - `Options`:
   - `exclude_codecs: BTreeSet<CodecId>`: codecs never tried. Empty by default.
   - `experimental_margin: Percent`: how much smaller an experimental codec must be to win. Default 10%. See "Picking the winner".
-  - `chunking: Chunking`: `WholeFile` (default) or `ContentDefined { min, avg, max }`, see "Deduplication".
+  - `chunking: Chunking { enabled, threshold, min, avg, max }`: block-level deduplication, on by default, see "Deduplication".
   - Window caps, parallelism and the incompressible-media threshold.
 - `Report` holds sizes, the winning codec per file, dedup hits, prep steps and timings.
 - Codecs and prep steps sit behind traits (`Codec`, `Prep`). Each codec declares whether it is stable or experimental. Each also sits behind a Cargo feature, so an embedder can build without OpenZL or add a codec without forking.
@@ -33,7 +33,7 @@ Planned CLI (thin, one flag per option):
 - `lysis create -o out.lys <paths...>`, `lysis list <archive>`, `lysis extract <archive> [-C dir] [paths...]`, `lysis verify <archive>`, `lysis --version`.
 - `--exclude-codec <name>`, repeatable, for example `--exclude-codec openzl`.
 - `--experimental-margin <percent>`, default `10`.
-- `--chunking whole|cdc`.
+- `--no-chunking`, `--chunk-threshold <size>`, `--chunk-min <size>`, `--chunk-avg <size>`, `--chunk-max <size>` (sizes take KiB/MiB suffixes).
 
 ## Pipeline
 
@@ -54,7 +54,7 @@ For each input file:
    - `openzl` (experimental), only for inputs with a matching format profile (CSV, Parquet, numeric arrays). On anything else OpenZL falls back to zstd internally, so running it there is wasted time.
    - `stored`, always, as the floor. It can't be excluded.
 7. **Pick the winner** (below).
-8. **Write** the content's blobs and remember the content for the manifest.
+8. **Chunk and write.** If the file is at least the chunk threshold, cut its prepped stream into content-defined chunks; otherwise it is one chunk. Look up each chunk's SHA-256 in the index, compress only the chunks not already stored with the winning codec, write them as blobs, and record the content for the manifest.
 9. **Round-trip check** (below).
 
 ### Picking the winner
@@ -66,12 +66,30 @@ For each input file:
 
 ## Deduplication
 
-Deduplication happens in the format itself, at two levels:
+Deduplication happens in the format itself, at two levels, both on by default:
 
-- **Whole files (default).** Each distinct original is stored once, keyed by its SHA-256. Every path that has that content gets its own file entry pointing at the same content. This costs nothing in compression ratio.
-- **Content-defined chunks (optional, `--chunking cdc`).** The prepped stream of a large file is cut into chunks with FastCDC, so files that share long runs (versions of a document, a video and its trimmed copy) store the shared chunks once. Each chunk is a blob keyed by its SHA-256 and compressed on its own with the codec that won for that content. Chunks compress a little worse than one stream, so the default stays whole-file, and the writer only chunks files above a size threshold.
+- **Whole files.** Each distinct original is stored once, keyed by its SHA-256. Every path that has that content gets its own file entry pointing at the same content. This costs nothing in compression ratio and skips all the work for a repeated file.
+- **Blocks within files.** The prepped stream of every file at or above the chunk threshold is cut into content-defined chunks with FastCDC (the `fastcdc` crate's `v2020` streaming chunker). Content-defined cut points depend on the bytes around them, so an insertion near the start of a file moves only the nearby boundaries and every later chunk still matches. Files that share long runs (versions of a document, a dataset with appended rows, a trimmed copy of a recording) store the shared chunks once. Each chunk is a blob keyed by the SHA-256 of its bytes.
 
-Blobs are keyed by the digest of their decoded bytes, so two contents that share a chunk point at the same blob even if they were written at different times.
+Chunking runs after prep, so two Office files or PDFs that differ only in their deflate settings still share chunks of their inflated content.
+
+**Chunking parameters** (library `Options::chunking`, CLI flags in brackets):
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| enabled (`--no-chunking`) | on | Off means whole-file dedup only. |
+| threshold (`--chunk-threshold`) | 4 MiB | Files smaller than this are one chunk. |
+| min (`--chunk-min`) | 256 KiB | No chunk is smaller, except the last. |
+| avg (`--chunk-avg`) | 1 MiB | Target average chunk size. |
+| max (`--chunk-max`) | 4 MiB | No chunk is larger. |
+
+Smaller chunks find more duplicates but compress a little worse (each chunk is compressed on its own, without the context of its neighbours) and make the manifest larger. The defaults favour compression; the `lysis stats` run planned for the prototype is where to tune them.
+
+**Codec choice with chunks.** The candidates compete once per content on its whole prepped stream, which is where their relative sizes are measured. The winning codec then compresses each new chunk on its own. A chunk that is already in the archive is reused as stored, whatever codec it was written with.
+
+**Parameters across appends.** The manifest records the chunking parameters that were used. An append adopts them unless the caller overrides them, because different parameters produce different cut points, and the new chunks would stop matching the old ones. Mismatched parameters never break an archive; they only lose dedup.
+
+`fastcdc`'s `v2020` chunker returns the same cut points for the same input and parameters, but the crate notes that its implementations differ from each other, so the algorithm is recorded in the manifest along with the sizes.
 
 ### The dedup index
 
@@ -186,6 +204,7 @@ BlobLocation ::= SEQUENCE {
 
 Manifest ::= SEQUENCE {
     previous   [0] INTEGER (0..MAX) OPTIONAL, -- offset of the manifest this one supersedes
+    chunking   [1] ChunkingParams OPTIONAL,   -- absent if no content was chunked
     blobs      SEQUENCE OF BlobLocation, -- sorted by key, no duplicates
     contents   SEQUENCE OF Content,      -- sorted by originalDigest, no duplicates
     files      SEQUENCE OF FileEntry     -- sorted by path, no duplicates
@@ -197,6 +216,22 @@ Trailer ::= SEQUENCE {
     formatId        OBJECT IDENTIFIER,   -- id-lysis again, to confirm the trailer
     manifestOffset  OCTET STRING (SIZE (8)),  -- big-endian u64; fixed size on purpose
     manifestDigest  Digest
+}
+
+-- How chunk boundaries were found. Readers don't need it; writers that
+-- append use it so new chunks line up with old ones.
+ChunkingParams ::= SEQUENCE {
+    algorithm  ChunkingAlgorithm,
+    impl       UTF8String,               -- crate and exact version, e.g. "fastcdc 5.0.0"
+    threshold  INTEGER (0..MAX),         -- bytes; smaller files are one chunk
+    minSize    INTEGER (1..MAX),
+    avgSize    INTEGER (1..MAX),
+    maxSize    INTEGER (1..MAX)
+}
+
+ChunkingAlgorithm ::= ENUMERATED {
+    fastcdc2020 (1),
+    ...
 }
 
 PrepStep ::= SEQUENCE {
@@ -249,11 +284,13 @@ Notes on the format:
 | zstd | `zstd` 0.14.5 (with `zstd-safe`, `zstd-sys`) | Mature. Bundled C source builds statically by default; `zstdmt` feature for threads; long-distance matching and window log exposed through `zstd-safe` parameters. | Bindings BSD-3-Clause; C library BSD or GPLv2 (use under BSD) | Yes |
 | xz / LZMA2 | `liblzma` 0.4.x (maintained successor to `xz2`) | Exists, can build xz statically. | MIT or Apache-2.0; xz itself 0BSD | Yes |
 | OpenZL | upstream facebook/openzl v0.2.0; Rust: `openzl-sys` (third-party raw FFI, binds 0.3.0), `rust-openzl` 0.1.0 | Pre-1.0. C11/C++17 library with a C header. Upstream says API, format and codec set may change; only release-tagged versions are for real use. Bindings tested on x86_64 glibc only. | Upstream BSD; `openzl-sys` MIT or Apache-2.0 | Yes |
-| Chunking | `fastcdc` 5.0.0 | Exists, pure Rust FastCDC. | MIT | Yes |
+| Chunking | `fastcdc` 5.0.0 (released 2026-08-22, about 1.6 million recent downloads) | Pure Rust FastCDC with `ronomon`, `v2016` and `v2020` chunkers; `v2020` has `StreamCDC` over any `Read`, plus an async variant. Same input gives the same cut points. | MIT | Yes |
 | DER | `der` 0.8.x with `derive` (RustCrypto) | Mature, widely used. Strict DER only, no BER. | MIT or Apache-2.0 | Yes |
 | Hash | `sha2` (RustCrypto) | Mature. | MIT or Apache-2.0 | Yes |
 | Parallelism | `std::thread` or `rayon` | Mature. | MIT or Apache-2.0 | Yes |
 | cmix (shelved) | none in Rust; C++ program | Very slow, research-grade. | GPL-3.0 | **No if linked.** Only as a separate executable that Lysis runs, if ever. |
+
+Reference engines, not dependencies: `rustic-rs` 0.12.0 (Apache-2.0 or MIT, released 2026-11-17), a restic-compatible backup tool with chunk-level dedup, is a good model for the chunk index; `rdedup` 3.2.1 (MPL-2.0) has had no release since 2021 and its licence would need care if any code were borrowed, so it is only worth reading.
 
 The name `lysis` is free on crates.io today.
 
@@ -306,7 +343,7 @@ This follows the vln-devsecops `guidance` repository (compliance scaffold, relea
 2. DER records with `der` derive: writer, reader, trailer lookup, append, plus round-trip unit tests and an `asn1parse` check.
 3. Whole-file dedup, then zstd, xz and stored candidates with the winner rule, the margin, codec exclusion and the round-trip check.
 4. preflate-rs prep for ZIP, PNG and gzip; then the PDF stream scanner.
-5. Content-defined chunking behind `--chunking cdc`.
+5. Block-level dedup with FastCDC, its options and CLI flags, and append that reuses the recorded parameters.
 6. OpenZL behind a feature flag, and the musl C++ build test.
 7. A `lysis stats` report on a sample folder, to replace the rough table above with measured numbers.
 
