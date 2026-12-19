@@ -18,8 +18,6 @@ pub mod hash;
 pub use error::{Error, Result};
 pub use hash::HashAlgorithm;
 
-#![cfg_attr(coverage_nightly, feature(coverage_attribute))]
-
 /// The library version, set by release-please in the workspace `Cargo.toml`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
