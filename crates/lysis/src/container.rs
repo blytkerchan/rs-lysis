@@ -25,6 +25,16 @@ pub const MAX_WALK_RECORDS: usize = 1 << 24;
 /// Copy buffer size.
 const BUF: usize = 64 * 1024;
 
+/// What the archive code reads from. The logic takes it as a trait object,
+/// so it is compiled once and runs the same for every stream type; the
+/// generic public functions are thin wrappers.
+trait ReadSeek: Read + Seek {}
+impl<T: Read + Seek + ?Sized> ReadSeek for T {}
+
+/// What the archive code writes to, as a trait object (see [`ReadSeek`]).
+trait WriteSeek: Write + Seek {}
+impl<T: Write + Seek + ?Sized> WriteSeek for T {}
+
 /// One record's position in the file.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RecordSpan {
@@ -63,6 +73,10 @@ fn no_trailer<T>() -> Result<T> {
 /// `Format` when the end of the file isn't a Lysis trailer (a truncated file
 /// ends up here), `DigestMismatch` when the trailer's checksum is wrong.
 pub fn read_trailer(r: &mut (impl Read + Seek)) -> Result<TrailerInfo> {
+    read_trailer_dyn(r)
+}
+
+fn read_trailer_dyn(r: &mut dyn ReadSeek) -> Result<TrailerInfo> {
     let end = r.seek(SeekFrom::End(0))?;
     if end < 2 {
         return no_trailer();
@@ -124,7 +138,7 @@ pub struct BlobInfo {
 
 /// Read a record's identifier and length octets from a stream.
 /// Returns the kind, the header length and the content length.
-fn read_record_header(r: &mut impl Read) -> Result<Option<(RecordKind, u64, u64)>> {
+fn read_record_header(r: &mut dyn Read) -> Result<Option<(RecordKind, u64, u64)>> {
     let mut tag = [0u8; 1];
     if r.read(&mut tag)? == 0 {
         return Ok(None);
@@ -136,7 +150,7 @@ fn read_record_header(r: &mut impl Read) -> Result<Option<(RecordKind, u64, u64)
 }
 
 /// Read a DER length, rejecting non-minimal forms.
-fn read_length(r: &mut impl Read) -> Result<(u64, u64)> {
+fn read_length(r: &mut dyn Read) -> Result<(u64, u64)> {
     let mut first = [0u8; 1];
     r.read_exact(&mut first)?;
     if first[0] < 0x80 {
@@ -163,7 +177,7 @@ pub fn walk_records(r: &mut (impl Read + Seek)) -> Result<Vec<RecordSpan>> {
     walk_records_up_to(r, MAX_WALK_RECORDS)
 }
 
-fn walk_records_up_to(r: &mut (impl Read + Seek), max: usize) -> Result<Vec<RecordSpan>> {
+fn walk_records_up_to(r: &mut dyn ReadSeek, max: usize) -> Result<Vec<RecordSpan>> {
     let end = r.seek(SeekFrom::End(0))?;
     let mut offset = r.seek(SeekFrom::Start(0))?;
     let mut spans = Vec::new();
@@ -188,11 +202,7 @@ fn walk_records_up_to(r: &mut (impl Read + Seek), max: usize) -> Result<Vec<Reco
 
 /// Read the identifier and length octets of the record of `kind` at
 /// `offset`. Returns the header length and the content length.
-fn read_record_head_at(
-    r: &mut (impl Read + Seek),
-    offset: u64,
-    kind: RecordKind,
-) -> Result<(u64, u64)> {
+fn read_record_head_at(r: &mut dyn ReadSeek, offset: u64, kind: RecordKind) -> Result<(u64, u64)> {
     r.seek(SeekFrom::Start(offset))?;
     let (found, hdr, len) = read_record_header(r)?
         .ok_or_else(|| Error::Format(format!("no record at offset {offset}")))?;
@@ -207,7 +217,7 @@ fn read_record_head_at(
 /// Read `len` content octets from the current position. The caller has
 /// already checked `len` against the file and a size limit, so this only
 /// allocates what the file can hold.
-fn read_value(r: &mut impl Read, len: u64) -> Result<Vec<u8>> {
+fn read_value(r: &mut dyn Read, len: u64) -> Result<Vec<u8>> {
     let mut value =
         vec![0u8; usize::try_from(len).map_err(|_| Error::Format("record too large".into()))?];
     r.read_exact(&mut value)?;
@@ -307,29 +317,27 @@ fn check_manifest(m: &Manifest, hash: HashAlgorithm) -> Result<()> {
 #[derive(Debug)]
 pub struct ContainerReader<R> {
     inner: R,
+    state: ReaderState,
+}
+
+/// What a reader knows once the archive is open. Its methods hold the logic
+/// and take the stream as a trait object.
+#[derive(Debug)]
+struct ReaderState {
     header: ArchiveHeader,
     manifest: Manifest,
     manifest_offset: u64,
     blob_index: BTreeMap<Vec<u8>, u64>,
 }
 
-impl<R: Read + Seek> ContainerReader<R> {
-    /// Open an archive: read the header, find the trailer, check and read
-    /// the newest manifest.
-    ///
-    /// # Errors
-    /// If the file isn't a valid Lysis archive this version can read.
-    pub fn open(inner: R) -> Result<Self> {
-        Self::open_limited(inner, MAX_MANIFEST_RECORD)
-    }
-
-    fn open_limited(mut inner: R, max_manifest: u64) -> Result<Self> {
+impl ReaderState {
+    fn open(inner: &mut dyn ReadSeek, max_manifest: u64) -> Result<Self> {
         let end = inner.seek(SeekFrom::End(0))?;
-        let (hhdr, hlen) = read_record_head_at(&mut inner, 0, RecordKind::ArchiveHeader)?;
+        let (hhdr, hlen) = read_record_head_at(inner, 0, RecordKind::ArchiveHeader)?;
         if hlen > MAX_HEADER_RECORD || hhdr + hlen > end {
             return format_err("the header record is too large or runs past the end");
         }
-        let value = read_value(&mut inner, hlen)?;
+        let value = read_value(inner, hlen)?;
         let header_end = hhdr + hlen;
         let version = crate::format::peek_version(&value)?;
         if version != crate::format::VERSION_V1 {
@@ -342,7 +350,7 @@ impl<R: Read + Seek> ContainerReader<R> {
             _ => Error::Der(e),
         })?;
         let hash = header.digest_algorithm;
-        let trailer = read_trailer(&mut inner)?;
+        let trailer = read_trailer_dyn(inner)?;
         trailer
             .manifest_digest
             .check(hash, "the trailer's manifest digest")?;
@@ -351,14 +359,14 @@ impl<R: Read + Seek> ContainerReader<R> {
         if manifest_offset < header_end {
             return format_err("the trailer points outside the file's records");
         }
-        let (mhdr, mlen) = read_record_head_at(&mut inner, manifest_offset, RecordKind::Manifest)?;
+        let (mhdr, mlen) = read_record_head_at(inner, manifest_offset, RecordKind::Manifest)?;
         if mhdr.checked_add(mlen) != Some(tstart - manifest_offset) {
             return format_err("the manifest doesn't end where the trailer starts");
         }
         if mlen > max_manifest {
             return format_err("the manifest is too large");
         }
-        let mvalue = read_value(&mut inner, mlen)?;
+        let mvalue = read_value(inner, mlen)?;
         let record = wrap_record(RecordKind::Manifest, &mvalue);
         if hash.digest(&record) != trailer.manifest_digest.bytes() {
             return Err(Error::DigestMismatch("manifest".into()));
@@ -373,7 +381,7 @@ impl<R: Read + Seek> ContainerReader<R> {
             if !in_bounds(prev) {
                 return format_err("the previous manifest's offset is out of bounds");
             }
-            read_record_head_at(&mut inner, prev, RecordKind::Manifest)?;
+            read_record_head_at(inner, prev, RecordKind::Manifest)?;
         }
         let blob_index = manifest
             .blobs
@@ -381,7 +389,6 @@ impl<R: Read + Seek> ContainerReader<R> {
             .map(|b| (b.key.bytes().to_vec(), b.offset))
             .collect();
         Ok(Self {
-            inner,
             header,
             manifest,
             manifest_offset,
@@ -389,45 +396,22 @@ impl<R: Read + Seek> ContainerReader<R> {
         })
     }
 
-    /// The archive header.
-    #[must_use]
-    pub fn header(&self) -> &ArchiveHeader {
-        &self.header
-    }
-
-    /// The newest manifest.
-    #[must_use]
-    pub fn manifest(&self) -> &Manifest {
-        &self.manifest
-    }
-
-    /// Offset of the newest manifest record.
-    #[must_use]
-    pub fn manifest_offset(&self) -> u64 {
-        self.manifest_offset
-    }
-
-    /// Give back the underlying reader.
-    pub fn into_inner(self) -> R {
-        self.inner
-    }
-
     /// Read a blob record's fields, up to its payload.
     ///
     /// # Errors
     /// If the key isn't in the manifest or the record is malformed.
-    pub fn blob_info(&mut self, key: &[u8]) -> Result<BlobInfo> {
+    fn blob_info(&self, inner: &mut dyn ReadSeek, key: &[u8]) -> Result<BlobInfo> {
         let offset = *self
             .blob_index
             .get(key)
             .ok_or_else(|| Error::Usage("no blob with that key in the archive".into()))?;
         let hash = self.header.digest_algorithm;
-        let (rhdr, rlen) = read_record_head_at(&mut self.inner, offset, RecordKind::Blob)?;
+        let (rhdr, rlen) = read_record_head_at(inner, offset, RecordKind::Blob)?;
         if offset.saturating_add(rhdr).saturating_add(rlen) > self.manifest_offset {
             return format_err(format!("the blob at {offset} runs into the manifest"));
         }
         let take = rlen.min(MAX_BLOB_PREFIX);
-        let buf = read_value(&mut self.inner, take)?;
+        let buf = read_value(inner, take)?;
         let mut info = parse_blob_prefix(&buf, rlen, hash)?;
         if info.key.bytes() != key {
             return format_err("blob record's key doesn't match the manifest");
@@ -446,15 +430,20 @@ impl<R: Read + Seek> ContainerReader<R> {
     ///
     /// # Errors
     /// If reading fails or the payload digest doesn't match.
-    pub fn read_payload(&mut self, key: &[u8], out: &mut impl Write) -> Result<BlobInfo> {
-        let info = self.blob_info(key)?;
-        self.inner.seek(SeekFrom::Start(info.payload_offset))?;
+    fn read_payload(
+        &self,
+        inner: &mut dyn ReadSeek,
+        key: &[u8],
+        out: &mut dyn Write,
+    ) -> Result<BlobInfo> {
+        let info = self.blob_info(inner, key)?;
+        inner.seek(SeekFrom::Start(info.payload_offset))?;
         let mut hasher = self.header.digest_algorithm.hasher();
         let mut left = info.payload_len;
         let mut buf = vec![0u8; BUF];
         while left > 0 {
             let n = usize::try_from(left.min(BUF as u64)).expect("at most BUF");
-            self.inner.read_exact(&mut buf[..n])?;
+            inner.read_exact(&mut buf[..n])?;
             hasher.update(&buf[..n]);
             out.write_all(&buf[..n])?;
             left -= n as u64;
@@ -466,10 +455,78 @@ impl<R: Read + Seek> ContainerReader<R> {
     }
 }
 
+impl<R: Read + Seek> ContainerReader<R> {
+    /// Open an archive: read the header, find the trailer, check and read
+    /// the newest manifest.
+    ///
+    /// # Errors
+    /// If the file isn't a valid Lysis archive this version can read.
+    pub fn open(inner: R) -> Result<Self> {
+        Self::open_limited(inner, MAX_MANIFEST_RECORD)
+    }
+
+    fn open_limited(mut inner: R, max_manifest: u64) -> Result<Self> {
+        let state = ReaderState::open(&mut inner, max_manifest)?;
+        Ok(Self { inner, state })
+    }
+
+    /// The archive header.
+    #[must_use]
+    pub fn header(&self) -> &ArchiveHeader {
+        &self.state.header
+    }
+
+    /// The newest manifest.
+    #[must_use]
+    pub fn manifest(&self) -> &Manifest {
+        &self.state.manifest
+    }
+
+    /// Offset of the newest manifest record.
+    #[must_use]
+    pub fn manifest_offset(&self) -> u64 {
+        self.state.manifest_offset
+    }
+
+    /// Give back the underlying reader.
+    pub fn into_inner(self) -> R {
+        self.inner
+    }
+
+    /// Read a blob record's fields, up to its payload.
+    ///
+    /// # Errors
+    /// If the key isn't in the manifest or the record is malformed.
+    pub fn blob_info(&mut self, key: &[u8]) -> Result<BlobInfo> {
+        self.state.blob_info(&mut self.inner, key)
+    }
+
+    /// Copy a blob's payload to `out`, checking its payload digest.
+    ///
+    /// The bytes go to `out` as they are read, before the digest is checked:
+    /// treat them as unverified until this returns `Ok`. For a stored blob
+    /// the payload digest is the blob key, so `Ok` ties the bytes to the
+    /// manifest. For other codecs the caller must check the decoded bytes
+    /// against the key.
+    ///
+    /// # Errors
+    /// If reading fails or the payload digest doesn't match.
+    pub fn read_payload(&mut self, key: &[u8], out: &mut impl Write) -> Result<BlobInfo> {
+        self.state.read_payload(&mut self.inner, key, out)
+    }
+}
+
 /// Writes a new archive, or appends to an existing one.
 #[derive(Debug)]
 pub struct ContainerWriter<W> {
     out: W,
+    state: WriterState,
+}
+
+/// What a writer keeps between records. Its methods hold the logic and take
+/// the stream as a trait object.
+#[derive(Debug)]
+struct WriterState {
     pos: u64,
     hash: HashAlgorithm,
     previous: Option<u64>,
@@ -483,7 +540,7 @@ pub struct ContainerWriter<W> {
     max_manifest: u64,
 }
 
-impl<W: Write + Seek> ContainerWriter<W> {
+impl WriterState {
     fn usable(&self) -> Result<()> {
         if self.failed {
             return Err(Error::Usage(
@@ -493,11 +550,7 @@ impl<W: Write + Seek> ContainerWriter<W> {
         Ok(())
     }
 
-    /// Start a new archive at the current position of `out`, which must be 0.
-    ///
-    /// # Errors
-    /// If `out` isn't at its start or writing fails.
-    pub fn create(mut out: W, header: &ArchiveHeader) -> Result<Self> {
+    fn create(out: &mut dyn WriteSeek, header: &ArchiveHeader) -> Result<Self> {
         if out.stream_position()? != 0 {
             return Err(Error::Usage("a new archive must start at offset 0".into()));
         }
@@ -507,7 +560,6 @@ impl<W: Write + Seek> ContainerWriter<W> {
         let rec = encode_record(RecordKind::ArchiveHeader, header)?;
         out.write_all(&rec)?;
         Ok(Self {
-            out,
             pos: rec.len() as u64,
             hash: header.digest_algorithm,
             previous: None,
@@ -520,41 +572,21 @@ impl<W: Write + Seek> ContainerWriter<W> {
         })
     }
 
-    /// The archive's hash.
-    #[must_use]
-    pub fn hash(&self) -> HashAlgorithm {
-        self.hash
-    }
-
-    /// Whether a blob with this key is already in the archive.
-    #[must_use]
-    pub fn has_blob(&self, key: &[u8]) -> bool {
+    fn has_blob(&self, key: &[u8]) -> bool {
         self.blobs.contains_key(key)
     }
 
-    /// Whether a content with this original digest is already in the archive.
-    #[must_use]
-    pub fn has_content(&self, original_digest: &[u8]) -> bool {
+    fn has_content(&self, original_digest: &[u8]) -> bool {
         self.contents.contains_key(original_digest)
     }
 
-    /// Set the chunking parameters recorded in the manifest.
-    pub fn set_chunking(&mut self, chunking: Option<crate::format::ChunkingParams>) {
-        self.manifest.chunking = chunking;
-    }
-
-    /// Write a blob whose payload is read from `payload` (from its current
-    /// position to its end). The payload is read twice: once for its digest,
-    /// which precedes it in the record, and once to copy it.
-    ///
-    /// # Errors
-    /// If the key is already present or uses another hash, or I/O fails.
-    pub fn write_blob<P: Read + Seek>(
+    fn write_blob(
         &mut self,
+        out: &mut dyn Write,
         key: Digest,
         codec: CodecInfo,
         decoded_size: u64,
-        payload: &mut P,
+        payload: &mut dyn ReadSeek,
     ) -> Result<u64> {
         self.usable()?;
         key.check(self.hash, "the blob key")?;
@@ -603,12 +635,12 @@ impl<W: Write + Seek> ContainerWriter<W> {
 
         let offset = self.pos;
         self.failed = true;
-        self.out.write_all(&rec_hdr)?;
-        self.out.write_all(&seq_hdr)?;
-        self.out.write_all(&prefix)?;
+        out.write_all(&rec_hdr)?;
+        out.write_all(&seq_hdr)?;
+        out.write_all(&prefix)?;
         payload.seek(SeekFrom::Start(start))?;
         let mut hasher = self.hash.hasher();
-        let copied = copy_hashed(payload, &mut self.out, &mut hasher, &mut buf)?;
+        let copied = copy_hashed(payload, out, &mut hasher, &mut buf)?;
         if copied != payload_len || hasher.finalize() != payload_digest.bytes() {
             return Err(Error::Io(io::Error::other(
                 "payload changed while it was written",
@@ -621,12 +653,7 @@ impl<W: Write + Seek> ContainerWriter<W> {
         Ok(offset)
     }
 
-    /// Record how to rebuild a content. Every part must already be a blob.
-    ///
-    /// # Errors
-    /// If a part is missing, a digest uses another hash, or the content is
-    /// already present.
-    pub fn add_content(&mut self, content: Content) -> Result<()> {
+    fn add_content(&mut self, content: Content) -> Result<()> {
         self.usable()?;
         if content.parts.is_empty() && content.original_size != 0 {
             return Err(Error::Usage("a non-empty content needs parts".into()));
@@ -655,11 +682,7 @@ impl<W: Write + Seek> ContainerWriter<W> {
         Ok(())
     }
 
-    /// Add or replace the entry for a path. Its content must be present.
-    ///
-    /// # Errors
-    /// If the content isn't in the archive.
-    pub fn add_file(&mut self, entry: FileEntry) -> Result<()> {
+    fn add_file(&mut self, entry: FileEntry) -> Result<()> {
         self.usable()?;
         check_path(&entry.path).map_err(|e| Error::Usage(e.to_string()))?;
         entry
@@ -672,11 +695,7 @@ impl<W: Write + Seek> ContainerWriter<W> {
         Ok(())
     }
 
-    /// Write the manifest and the trailer, and return the writer.
-    ///
-    /// # Errors
-    /// If writing fails.
-    pub fn finish(mut self) -> Result<W> {
+    fn finish(mut self, out: &mut dyn Write) -> Result<()> {
         self.usable()?;
         if self
             .manifest
@@ -700,33 +719,19 @@ impl<W: Write + Seek> ContainerWriter<W> {
             return Err(Error::Usage("the manifest is too large".into()));
         }
         let manifest_offset = self.pos;
-        self.out.write_all(&rec)?;
+        out.write_all(&rec)?;
         let trec = Trailer::record(manifest_offset, Digest::of(self.hash, &rec))?;
-        self.out.write_all(&trec)?;
-        self.out.flush()?;
-        Ok(self.out)
+        out.write_all(&trec)?;
+        out.flush()?;
+        Ok(())
     }
-}
 
-impl<F: Read + Write + Seek> ContainerWriter<F> {
-    /// Open an existing archive for appending. New blobs, a new manifest
-    /// (listing everything, with `previous` set) and a new trailer go after
-    /// the old trailer; nothing already written changes.
-    ///
-    /// # Errors
-    /// If the archive can't be read.
-    pub fn append(file: F) -> Result<Self> {
-        let reader = ContainerReader::open(file)?;
-        let hash = reader.header.digest_algorithm;
-        let previous = Some(reader.manifest_offset);
+    fn for_append(reader: &ReaderState, pos: u64) -> Self {
         let mut m = reader.manifest.clone();
-        let mut out = reader.into_inner();
-        let pos = out.seek(SeekFrom::End(0))?;
-        Ok(Self {
-            out,
+        Self {
             pos,
-            hash,
-            previous,
+            hash: reader.header.digest_algorithm,
+            previous: Some(reader.manifest_offset),
             blobs: m
                 .blobs
                 .drain(..)
@@ -741,7 +746,100 @@ impl<F: Read + Write + Seek> ContainerWriter<F> {
             manifest: m,
             failed: false,
             max_manifest: MAX_MANIFEST_RECORD,
-        })
+        }
+    }
+}
+
+impl<W: Write + Seek> ContainerWriter<W> {
+    /// Start a new archive at the current position of `out`, which must be 0.
+    ///
+    /// # Errors
+    /// If `out` isn't at its start or writing fails.
+    pub fn create(mut out: W, header: &ArchiveHeader) -> Result<Self> {
+        let state = WriterState::create(&mut out, header)?;
+        Ok(Self { out, state })
+    }
+
+    /// The archive's hash.
+    #[must_use]
+    pub fn hash(&self) -> HashAlgorithm {
+        self.state.hash
+    }
+
+    /// Whether a blob with this key is already in the archive.
+    #[must_use]
+    pub fn has_blob(&self, key: &[u8]) -> bool {
+        self.state.has_blob(key)
+    }
+
+    /// Whether a content with this original digest is already in the archive.
+    #[must_use]
+    pub fn has_content(&self, original_digest: &[u8]) -> bool {
+        self.state.has_content(original_digest)
+    }
+
+    /// Set the chunking parameters recorded in the manifest.
+    pub fn set_chunking(&mut self, chunking: Option<crate::format::ChunkingParams>) {
+        self.state.manifest.chunking = chunking;
+    }
+
+    /// Write a blob whose payload is read from `payload` (from its current
+    /// position to its end). The payload is read twice: once for its digest,
+    /// which precedes it in the record, and once to copy it.
+    ///
+    /// # Errors
+    /// If the key is already present or uses another hash, or I/O fails.
+    pub fn write_blob(
+        &mut self,
+        key: Digest,
+        codec: CodecInfo,
+        decoded_size: u64,
+        payload: &mut (impl Read + Seek),
+    ) -> Result<u64> {
+        self.state
+            .write_blob(&mut self.out, key, codec, decoded_size, payload)
+    }
+
+    /// Record how to rebuild a content. Every part must already be a blob.
+    ///
+    /// # Errors
+    /// If a part is missing, a digest uses another hash, or the content is
+    /// already present.
+    pub fn add_content(&mut self, content: Content) -> Result<()> {
+        self.state.add_content(content)
+    }
+
+    /// Add or replace the entry for a path. Its content must be present.
+    ///
+    /// # Errors
+    /// If the content isn't in the archive.
+    pub fn add_file(&mut self, entry: FileEntry) -> Result<()> {
+        self.state.add_file(entry)
+    }
+
+    /// Write the manifest and the trailer, and return the writer.
+    ///
+    /// # Errors
+    /// If writing fails.
+    pub fn finish(self) -> Result<W> {
+        let Self { mut out, state } = self;
+        state.finish(&mut out)?;
+        Ok(out)
+    }
+}
+
+impl<F: Read + Write + Seek> ContainerWriter<F> {
+    /// Open an existing archive for appending. New blobs, a new manifest
+    /// (listing everything, with `previous` set) and a new trailer go after
+    /// the old trailer; nothing already written changes.
+    ///
+    /// # Errors
+    /// If the archive can't be read.
+    pub fn append(mut file: F) -> Result<Self> {
+        let reader = ReaderState::open(&mut file, MAX_MANIFEST_RECORD)?;
+        let pos = file.seek(SeekFrom::End(0))?;
+        let state = WriterState::for_append(&reader, pos);
+        Ok(Self { out: file, state })
     }
 }
 
@@ -804,8 +902,8 @@ fn parse_blob_prefix(buf: &[u8], rlen: u64, hash: HashAlgorithm) -> Result<BlobI
 }
 
 fn copy_hashed(
-    from: &mut impl Read,
-    to: &mut impl Write,
+    from: &mut dyn Read,
+    to: &mut dyn Write,
     hasher: &mut crate::hash::Hasher,
     buf: &mut [u8],
 ) -> Result<u64> {
@@ -1471,7 +1569,7 @@ mod tests {
         let mut w =
             ContainerWriter::create(Cursor::new(Vec::new()), &header(HashAlgorithm::Sha2_256))
                 .expect("create");
-        w.max_manifest = 4;
+        w.state.max_manifest = 4;
         assert!(w.finish().is_err());
     }
 
