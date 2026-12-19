@@ -10,7 +10,7 @@ Status: design checked against current crate documentation on 2026-12-19. Scaffo
 - **OpenZL is the weak point for long-term archives.** It is pre-1.0 (v0.2.0 is the latest release), its own README says the API and compressed format are still subject to change, and the only promise is that release-tagged payloads stay decodable "for at least the next several years". The Rust bindings are third-party. Lysis treats it as experimental: it only wins when it beats the best stable codec by at least 10% (configurable), it can be excluded entirely, and the exact decoder used is kept next to the archive.
 - **Already-compressed media gains almost nothing.** Video, audio and JPEG shrink by a few percent at most; the gains are in text, structured data, PDFs and Office files. Deduplication in the format helps wherever the same content appears more than once.
 - One open question for the prototype: whether preflate-rs's container crate can hand back its uncompressed output (so Lysis can try other compressors on it), or only its own zstd-wrapped output. If only the latter, Lysis uses the lower-level preflate-rs API with its own stream scanner.
-- One decision for Ronald in the file format: whether the archive is a sequence of DER records (recommended, streams and appends) or one single DER value (needs a second pass over the data). See "File format".
+- Format decisions (Ronald, 2026-12-19): the archive is a sequence of DER records, so it streams and can be appended to; and the format version is a field in the header, so the format's object identifier never changes.
 
 ## Library first, thin CLI
 
@@ -73,6 +73,25 @@ Deduplication happens in the format itself, at two levels:
 
 Blobs are keyed by the digest of their decoded bytes, so two contents that share a chunk point at the same blob even if they were written at different times.
 
+### The dedup index
+
+The manifest is the dictionary. Every key is a SHA-256 digest (the algorithm named once in `ArchiveHeader.digestAlgorithm`):
+
+- `Manifest.blobs` maps each blob key (SHA-256 of the blob's decoded bytes) to the byte offset of its record in the file. Each key appears once, so each chunk or whole-file stream is stored once.
+- `Manifest.contents` maps each original file's SHA-256 to its `Content`: how to rebuild it (prep steps and the ordered list of blob keys).
+- `Manifest.files` maps each path to the SHA-256 of its original. Many paths can share one `Content`.
+
+While writing, the writer keeps the same two maps in memory as hash tables (blob key to offset, original digest to content). Before compressing anything it looks up the original's digest, and before writing a chunk it looks up the chunk's key; a hit means only a reference is added.
+
+Appending to an existing archive:
+
+1. Read the trailer from the end of the file, check its digest, and read the newest manifest.
+2. Load its blob and content maps into the writer's hash tables.
+3. Write new blob records after the old trailer, only for keys not already present.
+4. Write a new manifest holding the old entries plus the new ones, with `previous` pointing at the old manifest's offset, then a new trailer.
+
+A path that is added again replaces the old entry for that path in the new manifest; the old content and its blobs stay in the file (an append never rewrites earlier bytes) and are still reachable from the previous manifest. A later `lysis compact` could copy only the live blobs to a new archive.
+
 ## Round-trip check
 
 - After `finish()`, the writer reopens the archive it just wrote, using the same code path as a real extract: parse the records, check each blob's payload digest, decompress, reassemble the chunks, undo prep.
@@ -85,7 +104,7 @@ Blobs are keyed by the digest of their decoded bytes, so two contents that share
 
 ### Layout
 
-**Recommended: a sequence of DER records.** The file is a series of self-contained DER values, each one a `LysisRecord`: one `ArchiveHeader` first, then `Blob` records as they are written, then the `Manifest`, then a fixed-size `Trailer`.
+**Decided: a sequence of DER records.** The file is a series of self-contained DER values, each one a `LysisRecord`: one `ArchiveHeader` first, then `Blob` records as they are written, then the `Manifest`, then a fixed-size `Trailer`.
 
 - Writing streams: each blob's length is known when it is written (it sits in a temp file), but the total size of the archive isn't, so no outer wrapper is needed.
 - Random access: the trailer at the end gives the offset of the manifest, and the manifest gives the offset of every blob.
@@ -93,11 +112,11 @@ Blobs are keyed by the digest of their decoded bytes, so two contents that share
 - Recovery: if the end of the file is lost, a reader can still walk the records from the start and recover every complete blob.
 - Each record parses with `openssl asn1parse` (with `-offset` for the later ones) and `dumpasn1`.
 
-**Alternative: one single DER value.** Wrapping everything in one outer `SEQUENCE` makes the whole file one DER value, but DER needs that outer length before the first byte. The writer would have to write everything to a temp file first and then copy it behind the header, which means twice the disk I/O and twice the temporary space, and appending would mean rewriting the whole archive. A BER indefinite-length outer wrapper avoids the copy, but then the file is BER, not DER.
+**Rejected alternative: one single DER value.** Wrapping everything in one outer `SEQUENCE` makes the whole file one DER value, but DER needs that outer length before the first byte. The writer would have to write everything to a temp file first and then copy it behind the header, which means twice the disk I/O and twice the temporary space, and appending would mean rewriting the whole archive. A BER indefinite-length outer wrapper avoids the copy, but then the file is BER, not DER.
 
 ### ASN.1 module
 
-The format identifier sits under Vlinder Software's IANA Private Enterprise Number, 49974: `.1` for general, `.0` for file formats, `.1` for Lysis, so `id-lysis` is `1.3.6.1.4.1.49974.1.0.1`. The format version is carried in `ArchiveHeader.version`.
+The format identifier sits under Vlinder Software's IANA Private Enterprise Number, 49974: `.1` for general, `.0` for file formats, `.1` for Lysis, so `id-lysis` is `1.3.6.1.4.1.49974.1.0.1`. This identifier is permanent: the format version is carried in `ArchiveHeader.version`, so a new format version never needs a new OID.
 
 ```asn1
 Lysis-Format-1 DEFINITIONS EXPLICIT TAGS ::= BEGIN
