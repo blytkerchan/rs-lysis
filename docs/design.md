@@ -23,7 +23,7 @@ Planned library API (shape, not final names):
 - `ArchiveReader::open(source: impl Read + Seek)`, with `entries()`, `extract(entry, sink)`, `extract_all(dir)` and `verify() -> Report`.
 - `Options`:
   - `exclude_codecs: BTreeSet<CodecId>`: codecs never tried. Empty by default.
-  - `hash: HashAlgorithm`: the archive's hash for every digest (dedup keys, content and blob digests, the trailer). SHA-2-256 (default), SHA-2-384, SHA-2-512, SHA-3-256, SHA-3-384 or SHA-3-512, the same set as the KEM. Recorded by OID in the archive header; an append always reuses it.
+  - `hash: HashAlgorithm`: the archive's hash for every digest (dedup keys, content and blob digests, the trailer). SHA-2-256 (default), SHA-2-384, SHA-2-512, SHA-3-256, SHA-3-384 or SHA-3-512, the same set as the KEM. Recorded as an AlgorithmIdentifier in the archive header; an append always reuses it.
   - `experimental_margin: Percent`: how much smaller an experimental codec must be to win. Default 10%. See "Picking the winner".
   - `chunking: Chunking { enabled, threshold, min, avg, max }`: block-level deduplication, on by default, see "Deduplication".
   - Window caps, parallelism and the incompressible-media threshold.
@@ -96,7 +96,7 @@ Smaller chunks find more duplicates but compress a little worse (each chunk is c
 
 ### The dedup index
 
-The manifest is the dictionary. Every key is a digest made with the archive's hash, named once by OID in `ArchiveHeader.digestAlgorithm`:
+The manifest is the dictionary. Every key is a digest made with the archive's hash, named once, as an AlgorithmIdentifier, in `ArchiveHeader.digestAlgorithm`:
 
 - `Manifest.blobs` maps each blob key (the digest of the blob's decoded bytes) to the byte offset of its record in the file. Each key appears once, so each chunk or whole-file stream is stored once.
 - `Manifest.contents` maps each original file's digest to its `Content`: how to rebuild it (prep steps and the ordered list of blob keys).
@@ -134,7 +134,7 @@ Lysis uses the paper's construction unchanged (KeyGen, Encapsulate, Decapsulate,
 - **Transcript.** The paper's transcript (the HKDF-Expand `info`, followed by the label) becomes the DER encoding of the archive's `ArchiveHeader` record (which names the hash) followed by the DER encoding of the slot's `ProtocolKemParams`, the AEAD identifier and the salt. That binds every algorithm choice to the key, so changing an OID in the file makes decryption fail instead of silently downgrading.
 - **Parameters**, named by OID: PQ KEM (ML-KEM-768, ML-KEM-1024 or none) and traditional KEM (X25519, X448, P-521 or none, and P-256 once the paper's tables include it; not both none), in each slot; the hash is the archive's (see below). Default: ML-KEM-768, X25519, SHA-2-256, the first recommended set in section 9.2 of the paper.
 - **Small private key.** The decapsulation key is the paper's: the 32-octet random seed followed by the digest of the encapsulation key, 64 octets in all with a 256-bit hash. ExpandKeys extends the seed to N octets (160 for ML-KEM-768 with X25519), and the first 64 of those are ML-KEM's own (d, z) seed from FIPS 203, which the `ml-kem` crate's `DecapsulationKey::from_seed` takes directly. ML-KEM's 64-octet seed is therefore derived, never stored.
-- **One hash** (decided by Ronald, 2026-12-19). The archive's hash, named once by OID in the header (SHA-2-256 by default), is also the KEM's hash in every recipient slot, and keys the HKDF subkeys and the keyed digests. A key pair is made for one hash, because the decapsulation key stores a digest of the encapsulation key, so the key files record their hash and the writer refuses a recipient key whose hash differs from the archive's.
+- **One hash** (decided by Ronald, 2026-12-19). The archive's hash, named once in the header as an AlgorithmIdentifier (SHA-2-256 by default), is also the KEM's hash in every recipient slot, and keys the HKDF subkeys and the keyed digests. A key pair is made for one hash, because the decapsulation key stores a digest of the encapsulation key, so the key files record their hash and the writer refuses a recipient key whose hash differs from the archive's.
 - **Recipient identity.** Each recipient slot names its recipient by the digest of their encapsulation key, which is the same digest their decapsulation key already stores, so a reader finds its own slot without trying them all.
 - **A separate library** (decided by Ronald, 2026-12-19). The KEM is its own crate, named `pqt-kem` (Ronald, 2026-12-19; not published to crates.io). It has no Lysis dependency and knows nothing about archives:
   - Its parameters are the paper's plus what each protocol fixes: PQ KEM, traditional KEM, hash, seed length, the label and the output length. DNP3 (`"0564"`, 64 octets), AMP (`"TurnItUpTo11"`, 64 octets) and Lysis (its label, 32 octets) are presets of the same type, and a caller can supply its own.
@@ -257,8 +257,9 @@ LysisRecord ::= CHOICE {
 ArchiveHeader ::= SEQUENCE {
     formatId         OBJECT IDENTIFIER,   -- id-lysis; acts as the magic number
     version          [0] Version DEFAULT v1,  -- v1 archives omit it (DER)
-    digestAlgorithm  OBJECT IDENTIFIER,   -- chosen by the writer, default id-sha256; every
-                                         -- Digest in the archive uses it, and appends reuse it
+    digestAlgorithm  AlgorithmIdentifier, -- chosen by the writer, default id-sha256; every
+                                         -- Digest in the archive uses it, and appends reuse it.
+                                         -- SHA-2 and SHA-3: parameters absent (RFC 5754, RFC 8702)
     created          GeneralizedTime,
     tool             UTF8String           -- e.g. "lysis 0.1.0"
 }
@@ -365,6 +366,7 @@ Argon2idParams ::= SEQUENCE {
     version      INTEGER DEFAULT 19       -- 0x13, Argon2 version 1.3
 }
 
+-- As in RFC 5280, section 4.1.1.2
 AlgorithmIdentifier ::= SEQUENCE {
     algorithm   OBJECT IDENTIFIER,
     parameters  ANY DEFINED BY algorithm OPTIONAL
@@ -382,14 +384,14 @@ Sealed ::= SEQUENCE {
 LysisPublicKey ::= SEQUENCE {
     formatId          OBJECT IDENTIFIER,   -- id-lysis
     kem               ProtocolKemParams,
-    hash              OBJECT IDENTIFIER,   -- must equal an archive's digestAlgorithm to be used
+    hash              AlgorithmIdentifier, -- must equal an archive's digestAlgorithm to be used
     encapsulationKey  OCTET STRING
 }
 
 LysisPrivateKey ::= SEQUENCE {
     formatId          OBJECT IDENTIFIER,   -- id-lysis
     kem               ProtocolKemParams,
-    hash              OBJECT IDENTIFIER,
+    hash              AlgorithmIdentifier,
     decapsulationKey  OCTET STRING
 }
 
@@ -450,6 +452,7 @@ Notes on the format:
 - **Sorted lists.** The manifest's lists are sorted and unique, so the same archive content always encodes to the same bytes and lookups can use binary search. `SEQUENCE OF` with a stated order is used instead of `SET OF`, which would force DER's byte-wise sort.
 - **Reading.** Records are decoded with the `der` crate from bounded buffers; blob payloads are streamed. The `der` crate is strict DER with no BER mode, which suits this layout. No need for rasn.
 - **Format version.** `ArchiveHeader.version` follows the X.509 pattern (Ronald, 2026-12-19): `Version ::= INTEGER { v1(0) }`, so v1 is encoded as 0, and the field is `[0] Version DEFAULT v1`. DER leaves a field out when it holds its default, so a v1 archive has no version field and readers treat a missing one as v1. A later format version adds a named value (v2(1)) and writes the field. A reader that sees a version it doesn't know stops with "needs a newer lysis".
+- **Algorithm identifiers.** The archive's `digestAlgorithm`, the key files' `hash` and the password slot's `kdf` use the standard `AlgorithmIdentifier` from RFC 5280 (Ronald, 2026-12-19): an OID plus whatever parameters that algorithm defines. For SHA-2 and SHA-3 the parameters are absent, as RFC 5754 and RFC 8702 say; Lysis writes them absent and rejects a NULL, so each hash has exactly one encoding and the header and key comparisons can compare bytes. The AEAD and the two KEM components stay bare OIDs, because Lysis derives their nonces and sizes itself and they take no parameters here.
 - **Unknown values.** A newer codec or prep kind in an older Lysis gives a clear error ("needs a newer lysis"), never a wrong restore.
 - **Exact versions** of preflate-rs and each codec go in the archive, because preflate-rs makes no promise that its corrections format stays stable across versions.
 - **Single files** are just archives with one file entry.
