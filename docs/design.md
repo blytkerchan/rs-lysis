@@ -135,11 +135,10 @@ Lysis uses the paper's construction unchanged (KeyGen, Encapsulate, Decapsulate,
 - **Recipient identity.** Each recipient slot names its recipient by the digest of their encapsulation key, which is the same digest their decapsulation key already stores, so a reader finds its own slot without trying them all.
 - **Code layout.** The KEM lives in its own crate in the workspace (working name `protocol-kem`), with no Lysis-specific code, so it can later become the open-source KEM for the DNP Users Group.
 
-Points in paper v0.5 to settle before coding:
+Section numbers here are from paper v0.5; Ronald's current draft has renumbered them (9.3.x is now 9.4.x) and already uses 56 octets throughout for X448. Points to settle before coding:
 
 1. Digest (9.3.12), Extend with SHA-2 (9.3.13, HMAC-SHA256) and Combine (9.3.11) name only the 256-bit hashes, though 9.1 allows 384 and 512. This design assumes all three follow the chosen hash (a 48- or 64-octet digest and HMAC with that hash) unless Ronald wants them pinned to 256 bits.
-2. 9.3.7 gives the X448 public key as a 32-byte encoding; RFC 7748 and Table 9-8 say 56.
-3. Test vectors: the paper mentions a Python proof-of-concept. Vectors from it would let the Rust KEM be checked against it.
+2. Test vectors: the paper mentions a Python proof-of-concept. Vectors from it would let the Rust KEM be checked against it.
 
 ### Encrypting blobs and the manifest
 
