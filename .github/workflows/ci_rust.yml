@@ -97,16 +97,14 @@ jobs:
       - name: Measure coverage (unit and BDD tests), lines at 95% or more
         run: >-
           cargo llvm-cov --branch --workspace
-          --lcov --output-path lcov.info
+          --json --output-path coverage.json
           --fail-under-lines 95
-      - name: Branches at 95% or more
-        # cargo-llvm-cov has no branch threshold, so count the LCOV
-        # branch records (BRDA:line,block,branch,taken) here.
-        run: |
-          awk -F'[:,]' '
-            /^BRDA:/ { t++; if ($5 != "-" && $5 > 0) h++ }
-            END {
-              p = t ? 100 * h / t : 100
-              printf "Branches: %d of %d covered (%.1f%%)\n", h, t, p
-              exit (p < 95)
-            }' lcov.info | tee -a "${GITHUB_STEP_SUMMARY}"
+      - name: Branches at 95% or more, for every instantiation
+        # coverage-gate (crates/coverage-gate) counts each instantiation of a
+        # generic function on its own and merges the copies that separate
+        # test binaries make of the same function.
+        run: >-
+          cargo run --quiet -p coverage-gate --
+          --json coverage.json
+          --threshold 95
+          --summary "${GITHUB_STEP_SUMMARY}"
