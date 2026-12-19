@@ -159,15 +159,27 @@ Points in paper v0.5 to settle before coding:
 
 ### Password slots
 
-- **Argon2id** (RFC 9106). Per slot: a random 32-octet salt, memory in KiB, iterations and parallelism, all stored in the slot. Defaults follow RFC 9106's second recommended option: 64 MiB, 3 iterations, 4 lanes. All are library options with CLI flags.
+- **Argon2id** (RFC 9106). Per slot: a random 32-octet salt, memory in KiB, iterations and parallelism, all stored in the slot. Decryption reads the parameters from the slot and never depends on a profile name.
+- **Profiles** (decided by Ronald, 2026-12-19). The writer either takes a named profile or explicit `memory`, `iterations` and `parallelism`; explicit values override a profile. The default is RFC 9106's high-memory option.
+
+  | Profile (`Argon2Profile`, `--argon2-profile`) | Memory | Iterations | Lanes | Source |
+  | --- | --- | --- | --- | --- |
+  | `rfc9106-high-memory` (default) | 2 GiB (m = 2^21 KiB) | 1 | 4 | RFC 9106 section 4, first recommended option |
+  | `rfc9106-balanced` | 64 MiB (m = 2^16 KiB) | 3 | 4 | RFC 9106 section 4, second recommended option |
+  | `owasp-minimum` | 19 MiB (m = 19456 KiB) | 2 | 1 | OWASP Password Storage Cheat Sheet |
+  | `owasp-46mib` | 46 MiB (m = 47104 KiB) | 1 | 1 | OWASP Password Storage Cheat Sheet |
+  | `owasp-12mib` | 12 MiB (m = 12288 KiB) | 3 | 1 | OWASP Password Storage Cheat Sheet |
+
+  The values match both sources as of 2026-12-19. OWASP presents its configurations as five equal-strength minimums; it also lists 9 MiB with 4 iterations and 7 MiB with 5, which could be added as `owasp-9mib` and `owasp-7mib`. Lysis uses a 32-octet salt where RFC 9106 asks for at least 16.
+- **Memory at decryption.** Opening a password slot needs the memory the writer chose. With the default that is 2 GiB of RAM, so a small machine may fail to open an archive written with it. `lysis list` and `lysis extract` show the slot's memory need before they start, and the CLI help says so.
 - **PBKDF2**, optional. It is worth carrying only for deployments that need FIPS 140-3: NIST SP 800-132 approves PBKDF2, and Argon2id isn't approved. It isn't memory-hard, so it is much weaker against GPU guessing; if used, it should require HMAC-SHA-256 with at least 600,000 iterations. It already has a standard OID, so supporting it costs little. I suggest leaving it out of the defaults and the CLI help, and keeping only the decoder.
 - The CLI reads passwords from the terminal or a file descriptor, never from the command line, where other users could see them.
 
 ### Library and CLI
 
-- `Options::encryption: Option<Encryption>`, holding recipients (encapsulation keys), password specs (password plus Argon2id parameters) and the AEAD.
+- `Options::encryption: Option<Encryption>`, holding recipients (encapsulation keys), password specs (password plus an `Argon2Profile` or explicit Argon2id parameters) and the AEAD.
 - `lysis keygen [--pq ml-kem-768|ml-kem-1024|none] [--trad x25519|x448|p256|p521|none] [--hash sha2-256|...|sha3-512] -o NAME` writes `NAME.lyspub` and `NAME.lyskey`.
-- `lysis create --recipient NAME.lyspub ...` (repeatable), `--password`, `--argon2-memory`, `--argon2-iterations`, `--argon2-parallelism`, `--aead aes-256-gcm|chacha20-poly1305|aes-256-gcm-siv`.
+- `lysis create --recipient NAME.lyspub ...` (repeatable), `--password`, `--argon2-profile rfc9106-high-memory|rfc9106-balanced|owasp-minimum|owasp-46mib|owasp-12mib`, `--argon2-memory`, `--argon2-iterations`, `--argon2-parallelism` (these override the profile), `--aead aes-256-gcm|chacha20-poly1305|aes-256-gcm-siv`.
 - `lysis extract|list|verify --key NAME.lyskey` or `--password`.
 - `lysis add-slot` and `lysis remove-slot` rewrite only the key slots of the current epoch (CK is unchanged, so this doesn't touch the data).
 
@@ -519,4 +531,5 @@ This follows the vln-devsecops `guidance` repository (compliance scaffold, relea
 - fastcdc crate: <https://github.com/nlfiedler/fastcdc-rs>
 - ML-KEM OIDs: RFC 9935, <https://www.rfc-editor.org/rfc/rfc9936>
 - Argon2: RFC 9106, <https://www.rfc-editor.org/rfc/rfc9106>
+- OWASP Password Storage Cheat Sheet: <https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html>
 - RustCrypto crates: <https://github.com/RustCrypto>
