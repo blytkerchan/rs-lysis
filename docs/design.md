@@ -136,7 +136,12 @@ Lysis uses the paper's construction unchanged (KeyGen, Encapsulate, Decapsulate,
 - **Small private key.** The decapsulation key is the paper's: the 32-octet random seed followed by the digest of the encapsulation key, 64 octets in all with a 256-bit hash. ExpandKeys extends the seed to N octets (160 for ML-KEM-768 with X25519), and the first 64 of those are ML-KEM's own (d, z) seed from FIPS 203, which the `ml-kem` crate's `DecapsulationKey::from_seed` takes directly. ML-KEM's 64-octet seed is therefore derived, never stored.
 - **One hash** (decided by Ronald, 2026-12-19). The archive's hash, named once by OID in the header (SHA-2-256 by default), is also the KEM's hash in every recipient slot, and keys the HKDF subkeys and the keyed digests. A key pair is made for one hash, because the decapsulation key stores a digest of the encapsulation key, so the key files record their hash and the writer refuses a recipient key whose hash differs from the archive's.
 - **Recipient identity.** Each recipient slot names its recipient by the digest of their encapsulation key, which is the same digest their decapsulation key already stores, so a reader finds its own slot without trying them all.
-- **Code layout.** The KEM lives in its own crate in the workspace (working name `protocol-kem`), with no Lysis-specific code, so it can later become the open-source KEM for the DNP Users Group.
+- **A separate library** (decided by Ronald, 2026-12-19). The KEM is its own crate, proposed name `pqt-kem` (free on crates.io today; `protocol-kem` and `vlinder-kem` are free too). It has no Lysis dependency and knows nothing about archives:
+  - Its parameters are the paper's plus what each protocol fixes: PQ KEM, traditional KEM, hash, seed length, the label and the output length. DNP3 (`"0564"`, 64 octets), AMP (`"TurnItUpTo11"`) and Lysis (its label, 32 octets) are presets of the same type, and a caller can supply its own.
+  - Encapsulate and Decapsulate take the salt and the transcript as plain byte inputs. The two 16-octet station nonces are just a 32-octet salt to the crate, so DNP3 and AMP callers pass them concatenated and Lysis passes its random salt.
+  - Public API: `KemParams`, `KeyGen`, `Encapsulate`, `Decapsulate`, marshaled keys and ciphertexts as byte types, and errors that never reveal why decapsulation fell back to implicit rejection.
+  - It has its own README, licence file, changelog, feature flags (one per primitive, so a device can leave out X448 or P-521), BDD and unit tests, and NIST and proof-of-concept vectors.
+  - For now it is a workspace member at `crates/pqt-kem` in rs-lysis, depended on by path. Nothing in it refers to the rest of the repo, so it can move to its own repository (for example for the open-source KEM for the DNP Users Group) by copying the folder and switching Lysis to a version dependency. Whether it gets its own repository now is Ronald's call.
 
 Section numbers here are from paper v0.5; Ronald's current draft has renumbered them (9.3.x is now 9.4.x) and already uses 56 octets throughout for X448. Points to settle before coding:
 
@@ -504,7 +509,7 @@ These are typical figures from general experience with these formats, not measur
 
 This follows the vln-devsecops `guidance` repository (compliance scaffold, release-please runbook, SCA runbook, bootstrap standard).
 
-- **Layout.** Cargo workspace: `crates/lysis` (library) and `crates/lysis-cli` (binary named `lysis`). Shared version, edition, licence and lints in the workspace `Cargo.toml`; `unsafe_code` is forbidden workspace-wide. Any OpenZL FFI will need its own small crate with that lint relaxed.
+- **Layout.** Cargo workspace: `crates/lysis` (library), `crates/lysis-cli` (binary named `lysis`) and, with encryption, `crates/pqt-kem` (the hybrid KEM, a separate library). Shared version, edition, licence and lints in the workspace `Cargo.toml`; `unsafe_code` is forbidden workspace-wide. Any OpenZL FFI will need its own small crate with that lint relaxed.
 - **Toolchain.** CI builds and tests on the latest stable Rust. `rust-version` in `Cargo.toml` stays at 1.89, the oldest release Lysis promises to build with (preflate-rs needs 1.89).
 - **Tests first, both kinds.** Every behaviour gets a Gherkin scenario (cucumber-rs, `tests/features/*.feature` in each crate) and unit tests written before the code. Library features cover the round trip, codec selection, the experimental margin and codec exclusion, deduplication, prep reversibility and DER parsing (including corrupt, truncated and appended archives); CLI features cover argument handling and exit codes. Property tests (proptest) for the DER schema and round trip are a likely addition with the prototype.
 - **CI** (`ci_rust`): fmt and clippy (`-D warnings`), then on Linux (`x86_64-unknown-linux-musl`, static) and Windows (`x86_64-pc-windows-msvc`, static CRT): unit tests, BDD tests and a release build, with the binaries uploaded as artifacts. The guidance repo's YAML and Markdown lint workflows are included, with the actions updated to their latest releases.
@@ -520,7 +525,7 @@ This follows the vln-devsecops `guidance` repository (compliance scaffold, relea
 3. Whole-file dedup, then zstd, xz and stored candidates with the winner rule, the margin, codec exclusion and the round-trip check.
 4. preflate-rs prep for ZIP, PNG and gzip; then the PDF stream scanner.
 5. Block-level dedup with FastCDC, its options and CLI flags, and append that reuses the recorded parameters.
-6. The `protocol-kem` crate (KeyGen, Encapsulate, Decapsulate) with vectors from the Python proof of concept, then encryption: key epochs, recipient and password slots, sealed blobs and manifest, keyed digests and keyed chunking.
+6. The `pqt-kem` crate (KeyGen, Encapsulate, Decapsulate) with vectors from the Python proof of concept, then encryption: key epochs, recipient and password slots, sealed blobs and manifest, keyed digests and keyed chunking.
 7. OpenZL behind a feature flag, and the musl C++ build test.
 8. A `lysis stats` report on a sample folder, to replace the rough table above with measured numbers.
 
