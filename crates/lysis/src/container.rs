@@ -1698,4 +1698,30 @@ mod tests {
         buf.extend(&wrong_size);
         assert!(parse_blob_prefix(&buf, buf.len() as u64 + 5, h).is_err());
     }
+
+    #[test]
+    fn a_real_file_writes_appends_and_reads_back() {
+        let mut file = tempfile::tempfile().expect("temp file");
+        let mut w =
+            ContainerWriter::create(&mut file, &header(HashAlgorithm::Sha2_256)).expect("create");
+        let key = Digest::of(HashAlgorithm::Sha2_256, b"on disk");
+        w.write_blob(
+            key.clone(),
+            stored(),
+            7,
+            &mut Cursor::new(b"on disk".to_vec()),
+        )
+        .expect("blob");
+        w.finish().expect("finish");
+        file.seek(SeekFrom::Start(0)).expect("rewind");
+        let mut w = ContainerWriter::append(&mut file).expect("append");
+        assert!(w.has_blob(key.bytes()));
+        w.finish().expect("finish append");
+        let names = walk_records(&mut file).expect("walk");
+        assert_eq!(names.len(), 6);
+        let mut r = ContainerReader::open(&mut file).expect("open");
+        let mut out = Vec::new();
+        r.read_payload(key.bytes(), &mut out).expect("payload");
+        assert_eq!(out, b"on disk");
+    }
 }
