@@ -2,11 +2,21 @@
 //!
 //! All of Lysis's behaviour lives in this library so it can be embedded in
 //! other software; the `lysis` command (crate `lysis-cli`) is a thin wrapper.
-//! See `docs/design.md` for the design. This crate is scaffolding only so far:
-//! every behaviour lands with a BDD scenario under `tests/features/` and unit
-//! tests written before the code they cover.
+//! See `docs/design.md` for the design. Every behaviour lands with a BDD
+//! scenario under `tests/features/` and unit tests.
+//!
+//! So far: the DER record layer ([`container`]) and the ASN.1 types of the
+//! `Lysis-Format-1` module for unencrypted archives ([`format`]).
 
 #![cfg_attr(coverage_nightly, feature(coverage_attribute))]
+
+pub mod container;
+pub mod error;
+pub mod format;
+pub mod hash;
+
+pub use error::{Error, Result};
+pub use hash::HashAlgorithm;
 
 /// The library version, set by release-please in the workspace `Cargo.toml`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
