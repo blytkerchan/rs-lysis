@@ -22,3 +22,4 @@ __pycache__/
 
 # Coverage output (cargo llvm-cov)
 lcov.info
+coverage.json
