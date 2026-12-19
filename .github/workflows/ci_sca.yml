@@ -30,7 +30,11 @@ jobs:
   mainline:
     if: github.event_name == 'schedule'
     uses: vln-devsecops/actions-sca-syft-grype/.github/workflows/sca-mainline.yml@v1
+    # sca-mainline.yml@v1 declares issues: write on its job. GitHub checks every
+    # called job's permissions at startup, even jobs skipped by `if:`, so the
+    # caller must grant it or the whole workflow fails to start.
     permissions:
       contents: read
       checks: write
+      issues: write
       actions: read
