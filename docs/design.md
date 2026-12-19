@@ -140,7 +140,7 @@ While writing, the writer keeps the same two maps in memory as hash tables (blob
 
 Appending to an existing archive:
 
-1. Read the trailer from the end of the file, check its digest, and read the newest manifest.
+1. Read the trailer from the end of the file (its length is in the last two octets), check its CRC-32, and read the newest manifest, checking its digest.
 2. Load its blob and content maps into the writer's hash tables.
 3. Write new blob records after the old trailer, only for keys not already present.
 4. Write a new manifest holding the old entries plus the new ones, with `previous` pointing at the old manifest's offset, then a new trailer.
@@ -373,12 +373,17 @@ Manifest ::= SEQUENCE {
     files      SEQUENCE OF FileEntry     -- sorted by path, no duplicates
 }
 
--- Always the last record. Its size depends only on the header's digestAlgorithm,
--- so a reader that has read the header knows how many bytes to read from the end.
+-- Always the last record. Its last field's content is the file's last two
+-- octets, so a reader reads those, jumps back that far and reads the trailer,
+-- without reading the header or anything in between.
 Trailer ::= SEQUENCE {
-    formatId        OBJECT IDENTIFIER,   -- id-lysis-archive again, to confirm the trailer
+    formatId        OBJECT IDENTIFIER,   -- id-lysis-archive: the trailer's magic number
     manifestOffset  OCTET STRING (SIZE (8)),  -- big-endian u64; fixed size on purpose
-    manifestDigest  Digest
+    manifestDigest  Digest,
+    check           OCTET STRING (SIZE (4)),  -- big-endian CRC-32 (IEEE) of the DER of
+                                              -- formatId, manifestOffset and manifestDigest
+    trailerLength   OCTET STRING (SIZE (2))   -- big-endian u16: the whole trailer record's
+                                              -- length, tag and length octets included
 }
 
 -- Encryption ---------------------------------------------------------
@@ -542,7 +547,7 @@ Standard object identifiers used by the encryption records: ML-KEM-768 `2.16.840
 Notes on the format:
 
 - **Why the payload goes last in a blob.** The rest of the blob record is small; the payload can be many GB and is streamed. Lysis writes the payload's tag and length by hand (the length is known because the candidate already sits in a temp file) and copies the bytes. Each record stays plain definite-length DER.
-- **Fixed-size trailer.** For a given hash, the trailer's DER encoding always has the same length (it holds one digest and an 8-byte offset), so a reader that has read the header, which names the hash, finds the trailer by reading that many bytes from the end. An `INTEGER` offset would change length with its value, which is why the offset is an 8-byte `OCTET STRING` here.
+- **Finding the manifest from the end** (Ronald, 2026-12-19). Like zip's end-of-central-directory record, the trailer lets a reader skip every blob: it reads the file's last two octets (the trailer's length, which is the content of `trailerLength`, the last field), jumps back that far, reads the trailer and jumps to the manifest. The length is fixed-width and at the very end, so it reads correctly backward; the record itself stays plain DER. A truncated or foreign file fails at once: the two octets give a length that doesn't frame a `[3]` record ending at the end of the file, or the record doesn't decode, or `formatId` isn't `id-lysis-archive`. The CRC-32 catches damage to the offset or the digest before the reader jumps anywhere, and the manifest digest then covers the manifest itself. Opening an archive reads the header (for its hash), the trailer and the manifest, whatever the archive's size. The offset is an 8-byte `OCTET STRING` rather than an `INTEGER`, so the trailer's length depends only on the hash.
 - **Digests name their algorithm** (Ronald, 2026-12-19). `Digest` is a `SEQUENCE` of an `AlgorithmIdentifier` and the digest bytes, everywhere a digest appears: blob keys and payload digests, content and restored digests, file entries, the trailer and recipient ids. A reader rejects a plain digest whose algorithm isn't the header's `digestAlgorithm`, and a keyed one whose algorithm isn't the HMAC form of its epoch's hash. A recipient id is the exception: it is made with the slot's KEM hash (`PqtKemParams.sha`), because it is the same digest the recipient's decapsulation key stores.
 - **Sorted lists.** The manifest's lists are sorted and unique (by the digest bytes, as every key in a list has the same algorithm), so the same archive content always encodes to the same bytes and lookups can use binary search. `SEQUENCE OF` with a stated order is used instead of `SET OF`, which would force DER's byte-wise sort.
 - **Reading.** Records are decoded with the `der` crate from bounded buffers; blob payloads are streamed. The `der` crate is strict DER with no BER mode, which suits this layout. No need for rasn.
@@ -573,6 +578,7 @@ Notes on the format:
 | Secret hygiene | `zeroize` 1.9.2, `subtle` 2.6.1 (constant-time compare) | Mature. | Apache-2.0 or MIT; BSD-3-Clause | Yes |
 | DER | `der` 0.8.x with `derive` (RustCrypto) | Mature, widely used. Strict DER only, no BER. | MIT or Apache-2.0 | Yes |
 | Hash | `sha2` (RustCrypto) | Mature. | MIT or Apache-2.0 | Yes |
+| Trailer check | `crc32fast` 1.5.6 | Mature; the CRC-32 that zip and gzip use. | MIT or Apache-2.0 | Yes |
 | Parallelism | `std::thread` or `rayon` | Mature. | MIT or Apache-2.0 | Yes |
 | cmix (shelved) | none in Rust; C++ program | Very slow, research-grade. | GPL-3.0 | **No if linked.** Only as a separate executable that Lysis runs, if ever. |
 

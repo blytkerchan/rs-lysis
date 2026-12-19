@@ -1,12 +1,12 @@
 //! BDD acceptance tests for the library API. Feature files live in
 //! `tests/features/`. Run with `cargo test -p lysis --test bdd`.
 
-use std::io::{Cursor, Seek, SeekFrom};
+use std::io::{Cursor, Read, Seek, SeekFrom};
 
 use cucumber::{World, given, then, when};
 use der::asn1::GeneralizedTime;
 use lysis::HashAlgorithm;
-use lysis::container::{ContainerReader, ContainerWriter};
+use lysis::container::{ContainerReader, ContainerWriter, TrailerInfo, read_trailer};
 use lysis::format::{ArchiveHeader, Codec, CodecInfo, Content, Digest, FileEntry, VERSION_V1};
 
 type Writer = ContainerWriter<Cursor<Vec<u8>>>;
@@ -17,6 +17,28 @@ struct LibWorld {
     writer: Option<Writer>,
     archive: Vec<u8>,
     before_append: Vec<u8>,
+    trailer: Option<TrailerInfo>,
+    bytes_read: u64,
+}
+
+/// A reader that counts the bytes it hands out.
+struct Counting<R> {
+    inner: R,
+    count: u64,
+}
+
+impl<R: Read> Read for Counting<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.count += n as u64;
+        Ok(n)
+    }
+}
+
+impl<R: Seek> Seek for Counting<R> {
+    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+        self.inner.seek(pos)
+    }
 }
 
 fn hash_named(name: &str) -> HashAlgorithm {
@@ -207,6 +229,68 @@ fn fails_digest(world: &mut LibWorld, path: String) {
 fn header_names(world: &mut LibWorld, hash: String) {
     let r = ContainerReader::open(Cursor::new(world.archive.clone())).expect("open");
     assert_eq!(r.header().digest_algorithm, hash_named(&hash));
+}
+
+#[when("I read only the trailer")]
+fn read_only_trailer(world: &mut LibWorld) {
+    let mut r = Counting {
+        inner: Cursor::new(world.archive.clone()),
+        count: 0,
+    };
+    world.trailer = Some(read_trailer(&mut r).expect("trailer"));
+    world.bytes_read = r.count;
+}
+
+#[then("the trailer points at the manifest")]
+fn trailer_points_at_manifest(world: &mut LibWorld) {
+    let t = world.trailer.as_ref().expect("no trailer read");
+    let r = ContainerReader::open(Cursor::new(world.archive.clone())).expect("open");
+    assert_eq!(t.manifest_offset, r.manifest_offset());
+    assert_eq!(t.trailer_offset + t.trailer_len, world.archive.len() as u64);
+}
+
+#[then(expr = "no more than {int} bytes plus the trailer were read")]
+fn bytes_read_bound(world: &mut LibWorld, extra: u64) {
+    let t = world.trailer.as_ref().expect("no trailer read");
+    assert!(
+        world.bytes_read <= extra + t.trailer_len,
+        "read {} bytes for a {}-byte trailer",
+        world.bytes_read,
+        t.trailer_len
+    );
+}
+
+#[when("the last byte of the archive is cut off")]
+fn cut_last_byte(world: &mut LibWorld) {
+    world.archive.pop();
+}
+
+#[then("opening the archive fails because it has no valid trailer")]
+fn fails_no_trailer(world: &mut LibWorld) {
+    let err = ContainerReader::open(Cursor::new(world.archive.clone())).expect_err("must fail");
+    assert!(matches!(err, lysis::Error::Format(_)), "got {err}");
+    assert!(err.to_string().contains("trailer"), "got {err}");
+}
+
+#[when("one byte of the trailer's manifest offset is changed")]
+fn damage_trailer_offset(world: &mut LibWorld) {
+    let t = read_trailer(&mut Cursor::new(world.archive.clone())).expect("trailer");
+    let off = usize::try_from(t.trailer_offset).expect("fits");
+    // The offset is the first 8-octet OCTET STRING in the trailer: 04 08 <8 octets>.
+    let rel = world.archive[off..]
+        .windows(2)
+        .position(|w| w == [0x04, 0x08])
+        .expect("offset field");
+    world.archive[off + rel + 2 + 7] ^= 0x01;
+}
+
+#[then("opening the archive fails with a trailer checksum mismatch")]
+fn fails_trailer_checksum(world: &mut LibWorld) {
+    let err = ContainerReader::open(Cursor::new(world.archive.clone())).expect_err("must fail");
+    assert!(
+        matches!(&err, lysis::Error::DigestMismatch(m) if m.contains("trailer")),
+        "got {err}"
+    );
 }
 
 #[tokio::main]
