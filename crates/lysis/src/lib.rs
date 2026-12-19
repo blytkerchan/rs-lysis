@@ -8,6 +8,8 @@
 //! So far: the DER record layer ([`container`]) and the ASN.1 types of the
 //! `Lysis-Format-1` module for unencrypted archives ([`format`]).
 
+#![cfg_attr(coverage_nightly, feature(coverage_attribute))]
+
 pub mod container;
 pub mod error;
 pub mod format;
@@ -26,6 +28,7 @@ pub fn version_line() -> String {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
 

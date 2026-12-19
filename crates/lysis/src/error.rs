@@ -60,3 +60,34 @@ impl From<der::Error> for Error {
 pub(crate) fn format_err<T>(msg: impl Into<String>) -> Result<T> {
     Err(Error::Format(msg.into()))
 }
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use std::error::Error as _;
+
+    use super::*;
+
+    #[test]
+    fn every_error_says_what_kind_it_is() {
+        let io = Error::from(std::io::Error::other("disk"));
+        assert_eq!(io.to_string(), "I/O error: disk");
+        assert!(io.source().is_some());
+        let d = Error::from(der::Error::from(der::ErrorKind::Overflow));
+        assert!(d.to_string().starts_with("DER error: "));
+        assert!(d.source().is_some());
+        let f = Error::Format("x".into());
+        assert_eq!(f.to_string(), "not a valid Lysis archive: x");
+        assert!(f.source().is_none());
+        assert_eq!(
+            Error::Unsupported("y".into()).to_string(),
+            "needs a newer lysis: y"
+        );
+        assert_eq!(
+            Error::DigestMismatch("z".into()).to_string(),
+            "digest mismatch: z"
+        );
+        assert_eq!(Error::Usage("u".into()).to_string(), "u");
+        assert!(format_err::<()>("m").is_err());
+    }
+}
