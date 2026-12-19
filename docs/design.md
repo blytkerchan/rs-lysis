@@ -38,6 +38,40 @@ Planned CLI (thin, one flag per option):
 - `--hash sha2-256|sha2-384|sha2-512|sha3-256|sha3-384|sha3-512`, default `sha2-256`. Only `create` takes it; adding to an existing archive uses the hash in its header.
 - `--no-chunking`, `--chunk-threshold <size>`, `--chunk-min <size>`, `--chunk-avg <size>`, `--chunk-max <size>` (sizes take KiB/MiB suffixes).
 
+### CLI configuration file
+
+Decided by Ronald (2026-12-19): the CLI takes a YAML config file, and each layer overrides the one before it.
+
+- **Precedence.** Built-in defaults, then the config file, then command-line arguments. Each setting comes from the highest layer that sets it. A list setting (`exclude-codec`, `recipient`) set in a higher layer replaces the lower one instead of adding to it, so the command line can always state exactly what a run uses.
+- **Where the file is.** The first of these that applies:
+  1. `--config <file>`.
+  2. `LYSIS_CONFIG=<file>`.
+  3. `LYSIS_HOME=<dir>`, read as `<dir>/config.yml`. `LYSIS_HOME` is also where later per-user files (such as key files) would go.
+  4. `~/.lysis/config.yml` (on Windows, `%USERPROFILE%\.lysis\config.yml`).
+
+  A file named by `--config` or `LYSIS_CONFIG` must exist. The default file may be missing, in which case only defaults and arguments apply. `--no-config` skips the file entirely, for scripts that must not depend on a user's settings.
+- **Format.** Keys use the long flag names, so the file and the command line read the same:
+
+  ```yaml
+  hash: sha2-256
+  exclude-codec: [openzl]
+  experimental-margin: 10
+  chunking:
+    enabled: true
+    threshold: 4MiB
+    min: 256KiB
+    avg: 1MiB
+    max: 4MiB
+  aead: aes-256-gcm
+  argon2-profile: rfc9106-high-memory
+  recipient: [~/.lysis/backup.lyspub]
+  ```
+
+- **Strict.** An unknown key or a wrong type is an error that names the file and the line, so a typo can't silently fall back to a default. Passwords never go in the file; they come from the terminal or a file descriptor as before.
+- **Seeing the result.** `lysis config` prints the settings a run would use and which layer each one came from.
+- **Only the CLI reads it.** The library still takes `Options`; `lysis-cli` builds them from the three layers. Software that embeds the library is unaffected.
+- **Crates.** `serde-saphyr` 3.1.0 for YAML (MIT or Apache-2.0, `rust-version` 1.89, maintained; `serde_yaml` is deprecated and `serde_yml` is unmaintained), with `serde` derive. The home directory comes from `std::env::home_dir`.
+
 ## Pipeline
 
 For each input file:
@@ -589,7 +623,7 @@ This follows the vln-devsecops `guidance` repository (compliance scaffold, relea
 
 1. Scaffolding (done, in review): workspace, licence, CI, Dependabot, release-please, SCA, bootstrap.
 2. DER records with `der` derive: writer, reader, trailer lookup, append, plus round-trip unit tests and an `asn1parse` check.
-3. Whole-file dedup, then zstd, xz and stored candidates with the winner rule, the margin, codec exclusion and the round-trip check.
+3. Whole-file dedup, then zstd, xz and stored candidates with the winner rule, the margin, codec exclusion and the round-trip check; the `create`, `list`, `extract` and `verify` commands with the config file and its precedence.
 4. preflate-rs prep for ZIP, PNG and gzip; then the PDF stream scanner.
 5. Block-level dedup with FastCDC, its options and CLI flags, and append that reuses the recorded parameters.
 6. The `pqt-kem` crate (KeyGen, Encapsulate, Decapsulate) with vectors from the Python proof of concept, then encryption: key epochs, recipient and password slots, sealed blobs and manifest, keyed digests and keyed chunking.
