@@ -17,10 +17,17 @@ Claude Code session must do.
    Check it locally before pushing:
 
    ```bash
-   cargo +nightly llvm-cov --branch --workspace --fail-under-lines 95
+   cargo +nightly llvm-cov --branch --workspace \
+       --json --output-path coverage.json --fail-under-lines 95
+   cargo run -q -p coverage-gate -- --json coverage.json
    ```
 
-   and read the branch column of the report. Test modules carry
+   Branches count per instantiation: generic code can behave differently
+   with each type, so every instantiation of a generic function must reach
+   95% on its own (copies of one function in separate test binaries are
+   merged). Keep the logic in non-generic code over `&mut dyn Read` and the
+   like, with generic functions as thin wrappers, so each type runs the same
+   tested code. Test modules carry
    `#[cfg_attr(coverage_nightly, coverage(off))]` so they don't count.
    Don't game the number: test behaviour, not lines.
 3. **Two reviews before a PR is ready, both on Opus.** Run the

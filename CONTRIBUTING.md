@@ -30,8 +30,19 @@ push and pull request with `cargo llvm-cov --branch` (on nightly, because
 branch coverage is still unstable in rustc):
 
 ```bash
-cargo +nightly llvm-cov --branch --workspace --fail-under-lines 95
+cargo +nightly llvm-cov --branch --workspace \
+    --json --output-path coverage.json --fail-under-lines 95
+cargo run -q -p coverage-gate -- --json coverage.json
 ```
+
+Branches are counted per instantiation by `coverage-gate`
+(`crates/coverage-gate`): generic code can behave differently with each type,
+so every instantiation of a generic function must reach 95% on its own, and
+the total counts each instantiation separately. Copies of one function that
+separate test binaries make (the unit-test build and the build an integration
+test links) are merged, since they are the same code. Keep the logic in
+non-generic code over trait objects, with generic functions as thin wrappers,
+so each type runs the same tested code.
 
 Test modules are marked `#[cfg_attr(coverage_nightly, coverage(off))]` so they
 don't count.

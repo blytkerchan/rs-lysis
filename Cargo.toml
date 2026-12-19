@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/lysis", "crates/lysis-cli"]
+members = ["crates/lysis", "crates/lysis-cli", "crates/coverage-gate"]
 
 [workspace.package]
 # Bumped by release-please (see release-please-config.json).
@@ -13,6 +13,8 @@ publish = false
 
 [workspace.dependencies]
 lysis = { path = "crates/lysis" }
+rustc-demangle = "0.1.28"
+serde_json = "1.0.157"
 cucumber = "0.23"
 tokio = { version = "1.54", features = ["macros", "rt-multi-thread"] }
 
