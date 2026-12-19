@@ -58,6 +58,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.target }}
+      - name: Show toolchain
+        run: rustc --version && cargo --version
       - name: Unit tests (TDD)
         run: cargo test --workspace --target ${{ matrix.target }} --lib --bins
       - name: Acceptance tests (BDD)

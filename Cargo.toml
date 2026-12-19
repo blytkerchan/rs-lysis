@@ -14,7 +14,7 @@ publish = false
 [workspace.dependencies]
 lysis = { path = "crates/lysis" }
 cucumber = "0.23"
-tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+tokio = { version = "1.54", features = ["macros", "rt-multi-thread"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
