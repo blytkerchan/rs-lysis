@@ -159,7 +159,10 @@ impl<'a> DecodeValue<'a> for ArchiveHeader {
     fn decode_value<R: Reader<'a>>(reader: &mut R, _header: Header) -> der::Result<Self> {
         let format_id = ObjectIdentifier::decode(reader)?;
         if format_id != ID_LYSIS_ARCHIVE {
-            return Err(der::ErrorKind::OidUnknown { oid: format_id }.into());
+            return Err(der::ErrorKind::Value {
+                tag: Tag::ObjectIdentifier,
+            }
+            .into());
         }
         let version = match reader.context_specific::<u32>(TagNumber(0), TagMode::Explicit)? {
             None => VERSION_V1,
@@ -189,6 +192,25 @@ impl<'a> DecodeValue<'a> for ArchiveHeader {
             tool,
         })
     }
+}
+
+/// Read only the format version from the DER of an archive header, so that
+/// a header from a newer version, which may have fields this one doesn't
+/// know, is reported as needing a newer reader.
+///
+/// # Errors
+/// If the DER doesn't start like an archive header.
+pub fn peek_version(der_bytes: &[u8]) -> crate::Result<u32> {
+    let mut reader = der::SliceReader::new(der_bytes)?;
+    let header = Header::decode(&mut reader)?;
+    header.tag().assert_eq(Tag::Sequence)?;
+    let format_id = ObjectIdentifier::decode(&mut reader)?;
+    if format_id != ID_LYSIS_ARCHIVE {
+        return crate::error::format_err("the header doesn't name a Lysis archive");
+    }
+    Ok(reader
+        .context_specific::<u32>(TagNumber(0), TagMode::Explicit)?
+        .unwrap_or(VERSION_V1))
 }
 
 /// Which compressor made a blob's payload.
@@ -308,6 +330,14 @@ pub struct ChunkingParams {
     pub avg_size: u64,
     /// Maximum chunk size.
     pub max_size: u64,
+}
+
+impl ChunkingParams {
+    /// Whether the sizes satisfy `1 <= min <= avg <= max`.
+    #[must_use]
+    pub fn sizes_ok(&self) -> bool {
+        self.min_size >= 1 && self.min_size <= self.avg_size && self.avg_size <= self.max_size
+    }
 }
 
 /// The dictionary: every blob, content and path in the archive.
@@ -440,6 +470,7 @@ pub fn encode_record(kind: RecordKind, value: &impl Encode) -> der::Result<Vec<u
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
 
@@ -601,5 +632,81 @@ mod tests {
         };
         let der = m.to_der().expect("encodes");
         assert_eq!(Manifest::from_der(&der).expect("decodes"), m);
+    }
+
+    #[test]
+    fn a_header_with_a_later_version_decodes_its_version() {
+        let mut h = header(HashAlgorithm::Sha2_256);
+        h.version = 2;
+        let back = ArchiveHeader::from_der(&h.to_der().expect("der")).expect("decode");
+        assert_eq!(back.version, 2);
+        assert_eq!(peek_version(&h.to_der().expect("der")).expect("peek"), 2);
+    }
+
+    #[test]
+    fn unknown_enumerated_values_are_refused() {
+        let unknown = [0x0a, 0x01, 0x63];
+        assert!(Codec::from_der(&unknown).is_err());
+        assert!(PrepKind::from_der(&unknown).is_err());
+        assert!(ChunkingAlgorithm::from_der(&unknown).is_err());
+        assert_eq!(
+            Codec::from_der(&[0x0a, 0x01, 0x01]).expect("zstd"),
+            Codec::Zstd
+        );
+    }
+
+    #[test]
+    fn chunking_sizes_must_be_ordered() {
+        let p = |min, avg, max| ChunkingParams {
+            algorithm: ChunkingAlgorithm::FastCdc2020,
+            implementation: "x".into(),
+            threshold: 1,
+            min_size: min,
+            avg_size: avg,
+            max_size: max,
+        };
+        assert!(p(1, 2, 3).sizes_ok());
+        assert!(!p(0, 2, 3).sizes_ok());
+        assert!(!p(3, 2, 3).sizes_ok());
+        assert!(!p(1, 4, 3).sizes_ok());
+    }
+
+    #[test]
+    fn a_trailer_checks_its_format_id_and_offset_width() {
+        let d = Digest::of(HashAlgorithm::Sha2_256, b"m");
+        let mut t = Trailer::new(7, d);
+        assert_eq!(t.offset().expect("offset"), 7);
+        t.manifest_offset = OctetString::new(vec![0; 4]).expect("octets");
+        assert!(t.offset().is_err());
+        t.format_id = ID_LYSIS_PUBLIC_KEY;
+        assert!(t.offset().is_err());
+    }
+
+    #[test]
+    fn record_kinds_round_trip_through_their_tag_bytes() {
+        for k in [
+            RecordKind::ArchiveHeader,
+            RecordKind::Blob,
+            RecordKind::Manifest,
+            RecordKind::Trailer,
+            RecordKind::KeyEpoch,
+            RecordKind::SealedManifest,
+        ] {
+            assert_eq!(RecordKind::from_tag_byte(k.tag_byte()), Some(k));
+        }
+        assert_eq!(RecordKind::from_tag_byte(0xA6), None);
+    }
+
+    #[test]
+    fn peek_version_wants_an_archive_header() {
+        assert!(peek_version(&[0x04, 0x00]).is_err());
+        let mut der_bytes = header(HashAlgorithm::Sha2_256).to_der().expect("der");
+        let oid = ID_LYSIS_ARCHIVE.as_bytes();
+        let at = der_bytes
+            .windows(oid.len())
+            .position(|w| w == oid)
+            .expect("oid");
+        der_bytes[at + oid.len() - 1] = 0x03;
+        assert!(peek_version(&der_bytes).is_err());
     }
 }

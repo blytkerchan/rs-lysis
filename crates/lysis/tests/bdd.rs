@@ -1,13 +1,16 @@
 //! BDD acceptance tests for the library API. Feature files live in
 //! `tests/features/`. Run with `cargo test -p lysis --test bdd`.
 
-use std::io::{Cursor, Seek, SeekFrom};
+use std::io::{Cursor, Read, Seek, SeekFrom};
 
 use cucumber::{World, given, then, when};
 use der::asn1::GeneralizedTime;
 use lysis::HashAlgorithm;
-use lysis::container::{ContainerReader, ContainerWriter};
-use lysis::format::{ArchiveHeader, Codec, CodecInfo, Content, Digest, FileEntry, VERSION_V1};
+use lysis::container::{ContainerReader, ContainerWriter, walk_records};
+use lysis::format::{
+    ArchiveHeader, Codec, CodecInfo, Content, Digest, FileEntry, Manifest, RecordKind, Trailer,
+    VERSION_V1, encode_record,
+};
 
 type Writer = ContainerWriter<Cursor<Vec<u8>>>;
 
@@ -17,6 +20,7 @@ struct LibWorld {
     writer: Option<Writer>,
     archive: Vec<u8>,
     before_append: Vec<u8>,
+    error: Option<String>,
 }
 
 fn hash_named(name: &str) -> HashAlgorithm {
@@ -41,22 +45,24 @@ fn header(hash: HashAlgorithm) -> ArchiveHeader {
     }
 }
 
+fn stored() -> CodecInfo {
+    CodecInfo {
+        codec: Codec::Stored,
+        implementation: lysis::version_line(),
+        params: None,
+    }
+}
+
 /// Store `data` uncompressed as one blob, until the codec pipeline exists.
-fn add_stored(w: &mut Writer, path: &str, data: &[u8]) {
+fn try_add_stored(w: &mut Writer, path: &str, data: &[u8]) -> lysis::Result<()> {
     let key = Digest::of(w.hash(), data);
     if !w.has_blob(key.bytes()) {
-        let codec = CodecInfo {
-            codec: Codec::Stored,
-            implementation: lysis::version_line(),
-            params: None,
-        };
         w.write_blob(
             key.clone(),
-            codec,
+            stored(),
             data.len() as u64,
             &mut Cursor::new(data),
-        )
-        .expect("blob");
+        )?;
     }
     if !w.has_content(key.bytes()) {
         w.add_content(Content {
@@ -65,8 +71,7 @@ fn add_stored(w: &mut Writer, path: &str, data: &[u8]) {
             prep: vec![],
             parts: vec![key.clone()],
             restored_digest: None,
-        })
-        .expect("content");
+        })?;
     }
     w.add_file(FileEntry {
         path: path.into(),
@@ -74,7 +79,41 @@ fn add_stored(w: &mut Writer, path: &str, data: &[u8]) {
         modified: None,
         mode: None,
     })
-    .expect("file");
+}
+
+fn add_stored(w: &mut Writer, path: &str, data: &[u8]) {
+    try_add_stored(w, path, data).expect("add file");
+}
+
+/// A payload source that gives other bytes after it is rewound.
+struct Changing {
+    first: Cursor<Vec<u8>>,
+    rewound: bool,
+}
+
+impl Read for Changing {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.first.read(buf)?;
+        if self.rewound {
+            for b in &mut buf[..n] {
+                *b ^= 0xff;
+            }
+        }
+        Ok(n)
+    }
+}
+
+impl Seek for Changing {
+    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+        if pos == SeekFrom::Start(0) && self.first.position() > 0 {
+            self.rewound = true;
+        }
+        self.first.seek(pos)
+    }
+}
+
+fn contains(err: &str, want: &str) {
+    assert!(err.contains(want), "error was: {err}");
 }
 
 fn read_back(archive: &[u8], path: &str) -> lysis::Result<Vec<u8>> {
@@ -207,6 +246,114 @@ fn fails_digest(world: &mut LibWorld, path: String) {
 fn header_names(world: &mut LibWorld, hash: String) {
     let r = ContainerReader::open(Cursor::new(world.archive.clone())).expect("open");
     assert_eq!(r.header().digest_algorithm, hash_named(&hash));
+}
+
+#[when("a record claiming almost 2^64 octets is inserted after the header")]
+fn insert_huge_record(world: &mut LibWorld) {
+    let spans = walk_records(&mut Cursor::new(world.archive.clone())).expect("walk");
+    let at = usize::try_from(spans[0].len).expect("small header");
+    let mut rec = vec![0xa1, 0x88];
+    rec.extend((u64::MAX - 20).to_be_bytes());
+    world.archive.splice(at..at, rec);
+}
+
+#[then(expr = "listing the records fails, saying {string}")]
+fn walk_fails(world: &mut LibWorld, want: String) {
+    let err = walk_records(&mut Cursor::new(world.archive.clone())).expect_err("should fail");
+    contains(&err.to_string(), &want);
+}
+
+#[when(expr = "the manifest's length is changed to {int}")]
+fn change_manifest_length(world: &mut LibWorld, len: u32) {
+    let r = ContainerReader::open(Cursor::new(world.archive.clone())).expect("open");
+    let at = usize::try_from(r.manifest_offset()).expect("small") + 1;
+    let first = world.archive[at];
+    let old = if first < 0x80 {
+        1
+    } else {
+        1 + usize::from(first & 0x7f)
+    };
+    let octets: Vec<u8> = len
+        .to_be_bytes()
+        .into_iter()
+        .skip_while(|b| *b == 0)
+        .collect();
+    let mut new = vec![0x80 | u8::try_from(octets.len()).expect("short")];
+    new.extend(octets);
+    world.archive.splice(at..at + old, new);
+}
+
+#[then(expr = "opening the archive fails, saying {string}")]
+fn open_fails(world: &mut LibWorld, want: String) {
+    let err = ContainerReader::open(Cursor::new(world.archive.clone())).expect_err("should fail");
+    contains(&err.to_string(), &want);
+}
+
+#[when(expr = "I try to add the file {string} containing {string}")]
+fn try_add(world: &mut LibWorld, path: String, data: String) {
+    let w = world.writer.as_mut().expect("no archive open");
+    world.error = try_add_stored(w, &path, data.as_bytes())
+        .err()
+        .map(|e| e.to_string());
+}
+
+#[then(expr = "it fails, saying {string}")]
+fn it_fails(world: &mut LibWorld, want: String) {
+    let err = world.error.as_deref().expect("it did not fail");
+    contains(err, &want);
+}
+
+#[given(expr = "an archive whose manifest lists the path {string}")]
+fn archive_with_path(world: &mut LibWorld, path: String) {
+    archive_holding(world, "x.txt".into(), "x".into());
+    let r = ContainerReader::open(Cursor::new(world.archive.clone())).expect("open");
+    let offset = r.manifest_offset();
+    let mut m: Manifest = r.manifest().clone();
+    m.files[0].path = path;
+    let hash = r.header().digest_algorithm;
+    let rec = encode_record(RecordKind::Manifest, &m).expect("manifest");
+    let mut bytes = world.archive[..usize::try_from(offset).expect("small")].to_vec();
+    bytes.extend(&rec);
+    let trailer = Trailer::new(offset, Digest::of(hash, &rec));
+    bytes.extend(encode_record(RecordKind::Trailer, &trailer).expect("trailer"));
+    world.archive = bytes;
+}
+
+#[when("writing a blob fails because its source changes while it is copied")]
+fn changing_blob(world: &mut LibWorld) {
+    let w = world.writer.as_mut().expect("no archive open");
+    let data = b"first pass".to_vec();
+    let key = Digest::of(w.hash(), &data);
+    let mut src = Changing {
+        first: Cursor::new(data.clone()),
+        rewound: false,
+    };
+    let err = w
+        .write_blob(key, stored(), data.len() as u64, &mut src)
+        .expect_err("should fail");
+    contains(&err.to_string(), "changed");
+}
+
+#[then(expr = "finishing the archive fails, saying {string}")]
+fn finish_fails(world: &mut LibWorld, want: String) {
+    let w = world.writer.take().expect("no archive open");
+    let err = w.finish().expect_err("should fail");
+    contains(&err.to_string(), &want);
+}
+
+#[when(expr = "I try to store {string} under the key of {string}")]
+fn store_under_wrong_key(world: &mut LibWorld, data: String, other: String) {
+    let w = world.writer.as_mut().expect("no archive open");
+    let key = Digest::of(w.hash(), other.as_bytes());
+    world.error = w
+        .write_blob(
+            key,
+            stored(),
+            data.len() as u64,
+            &mut Cursor::new(data.into_bytes()),
+        )
+        .err()
+        .map(|e| e.to_string());
 }
 
 #[tokio::main]

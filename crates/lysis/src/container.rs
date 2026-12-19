@@ -5,12 +5,12 @@ use std::collections::BTreeMap;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 
 use der::asn1::OctetString;
-use der::{Decode, Encode, Header, Reader, SliceReader, Tag};
+use der::{Decode, Encode, Reader, SliceReader, Tag};
 
 use crate::error::{Error, Result, format_err};
 use crate::format::{
-    ArchiveHeader, BlobLocation, CodecInfo, Content, Digest, FileEntry, Manifest, RecordKind,
-    Trailer, encode_length, encode_record, wrap_record,
+    ArchiveHeader, BlobLocation, Codec, CodecInfo, Content, Digest, FileEntry, Manifest,
+    RecordKind, Trailer, encode_length, encode_record, wrap_record,
 };
 use crate::hash::HashAlgorithm;
 
@@ -20,6 +20,8 @@ const MAX_HEADER_RECORD: u64 = 64 * 1024;
 const MAX_BLOB_PREFIX: u64 = 64 * 1024;
 /// Largest manifest record a reader accepts (1 GiB).
 const MAX_MANIFEST_RECORD: u64 = 1 << 30;
+/// Most records `walk_records` lists before it gives up.
+pub const MAX_WALK_RECORDS: usize = 1 << 24;
 /// Copy buffer size.
 const BUF: usize = 64 * 1024;
 
@@ -89,13 +91,20 @@ fn read_length(r: &mut impl Read) -> Result<(u64, u64)> {
 /// # Errors
 /// If the file can't be read or a record's framing is broken.
 pub fn walk_records(r: &mut (impl Read + Seek)) -> Result<Vec<RecordSpan>> {
+    walk_records_up_to(r, MAX_WALK_RECORDS)
+}
+
+fn walk_records_up_to(r: &mut (impl Read + Seek), max: usize) -> Result<Vec<RecordSpan>> {
     let end = r.seek(SeekFrom::End(0))?;
     let mut offset = r.seek(SeekFrom::Start(0))?;
     let mut spans = Vec::new();
     while let Some((kind, hdr, len)) = read_record_header(r)? {
+        if spans.len() == max {
+            return format_err(format!("more than {max} records"));
+        }
         let total = hdr
             .checked_add(len)
-            .filter(|t| offset + t <= end)
+            .filter(|t| offset.checked_add(*t).is_some_and(|e| e <= end))
             .ok_or_else(|| Error::Format(format!("record at {offset} runs past the end")))?;
         spans.push(RecordSpan {
             kind,
@@ -114,14 +123,13 @@ fn trailer_len(hash: HashAlgorithm) -> Result<u64> {
     Ok(encode_record(RecordKind::Trailer, &t)?.len() as u64)
 }
 
-/// Read a whole record of `kind` at `offset`, up to `max` bytes, and return
-/// the DER of its value.
-fn read_record_at(
+/// Read the identifier and length octets of the record of `kind` at
+/// `offset`. Returns the header length and the content length.
+fn read_record_head_at(
     r: &mut (impl Read + Seek),
     offset: u64,
     kind: RecordKind,
-    max: u64,
-) -> Result<(Vec<u8>, u64)> {
+) -> Result<(u64, u64)> {
     r.seek(SeekFrom::Start(offset))?;
     let (found, hdr, len) = read_record_header(r)?
         .ok_or_else(|| Error::Format(format!("no record at offset {offset}")))?;
@@ -130,13 +138,48 @@ fn read_record_at(
             "expected {kind:?} at offset {offset}, found {found:?}"
         ));
     }
-    if len > max {
-        return format_err(format!("{kind:?} record at {offset} is too large"));
-    }
+    Ok((hdr, len))
+}
+
+/// Read `len` content octets from the current position. The caller has
+/// already checked `len` against the file and a size limit, so this only
+/// allocates what the file can hold.
+fn read_value(r: &mut impl Read, len: u64) -> Result<Vec<u8>> {
     let mut value =
         vec![0u8; usize::try_from(len).map_err(|_| Error::Format("record too large".into()))?];
     r.read_exact(&mut value)?;
-    Ok((value, hdr + len))
+    Ok(value)
+}
+
+/// Check a path from a manifest or a caller: relative, `/`-separated, no
+/// empty, `.` or `..` component, no backslash, colon or control character,
+/// and in Unicode NFC.
+///
+/// # Errors
+/// [`Error::Format`] naming the path and the reason.
+pub fn check_path(path: &str) -> Result<()> {
+    let why = if path.is_empty() {
+        Some("it is empty")
+    } else if path.starts_with('/') {
+        Some("it is absolute")
+    } else if path
+        .split('/')
+        .any(|c| c.is_empty() || c == "." || c == "..")
+    {
+        Some("it has an empty, '.' or '..' component")
+    } else if path.contains(['\\', ':']) {
+        Some("it has a backslash or a colon")
+    } else if path.chars().any(char::is_control) {
+        Some("it has a control character")
+    } else if !unicode_normalization::is_nfc(path) {
+        Some("it is not in Unicode NFC")
+    } else {
+        None
+    };
+    match why {
+        Some(why) => format_err(format!("unsafe path {path:?}: {why}")),
+        None => Ok(()),
+    }
 }
 
 fn check_manifest(m: &Manifest, hash: HashAlgorithm) -> Result<()> {
@@ -173,14 +216,23 @@ fn check_manifest(m: &Manifest, hash: HashAlgorithm) -> Result<()> {
             r.check(hash, "a restored digest")?;
         }
     }
+    if m.chunking.as_ref().is_some_and(|c| !c.sizes_ok()) {
+        return format_err("chunking sizes must satisfy 1 <= min <= avg <= max");
+    }
+    for c in &m.contents {
+        if c.parts.is_empty() && c.original_size != 0 {
+            return format_err("a non-empty content has no parts");
+        }
+    }
     for f in &m.files {
+        check_path(&f.path)?;
         f.content.check(hash, "a file entry")?;
         if m.contents
             .binary_search_by(|c| c.original_digest.bytes().cmp(f.content.bytes()))
             .is_err()
         {
             return format_err(format!(
-                "file {} refers to a content the manifest doesn't list",
+                "file {:?} refers to a content the manifest doesn't list",
                 f.path
             ));
         }
@@ -204,46 +256,70 @@ impl<R: Read + Seek> ContainerReader<R> {
     ///
     /// # Errors
     /// If the file isn't a valid Lysis archive this version can read.
-    pub fn open(mut inner: R) -> Result<Self> {
-        let (value, _) =
-            read_record_at(&mut inner, 0, RecordKind::ArchiveHeader, MAX_HEADER_RECORD)?;
-        let header = ArchiveHeader::from_der(&value)?;
-        if header.version != crate::format::VERSION_V1 {
-            return Err(Error::Unsupported(format!(
-                "format version {}",
-                header.version
-            )));
-        }
-        let hash = header.digest_algorithm;
+    pub fn open(inner: R) -> Result<Self> {
+        Self::open_limited(inner, MAX_MANIFEST_RECORD)
+    }
+
+    fn open_limited(mut inner: R, max_manifest: u64) -> Result<Self> {
         let end = inner.seek(SeekFrom::End(0))?;
+        let (hhdr, hlen) = read_record_head_at(&mut inner, 0, RecordKind::ArchiveHeader)?;
+        if hlen > MAX_HEADER_RECORD || hhdr + hlen > end {
+            return format_err("the header record is too large or runs past the end");
+        }
+        let value = read_value(&mut inner, hlen)?;
+        let header_end = hhdr + hlen;
+        let version = crate::format::peek_version(&value)?;
+        if version != crate::format::VERSION_V1 {
+            return Err(Error::Unsupported(format!("format version {version}")));
+        }
+        let header = ArchiveHeader::from_der(&value).map_err(|e| match e.kind() {
+            der::ErrorKind::OidUnknown { oid } => {
+                Error::Unsupported(format!("hash algorithm {oid}"))
+            }
+            _ => Error::Der(e),
+        })?;
+        let hash = header.digest_algorithm;
         let tlen = trailer_len(hash)?;
         let tstart = end
             .checked_sub(tlen)
             .ok_or_else(|| Error::Format("file too short for a trailer".into()))?;
-        let (tvalue, _) = read_record_at(&mut inner, tstart, RecordKind::Trailer, tlen)?;
+        let (thdr, tlen_found) = read_record_head_at(&mut inner, tstart, RecordKind::Trailer)?;
+        if thdr + tlen_found != tlen {
+            return format_err("the trailer has the wrong length");
+        }
+        let tvalue = read_value(&mut inner, tlen_found)?;
         let trailer = Trailer::from_der(&tvalue)?;
         trailer
             .manifest_digest
             .check(hash, "the trailer's manifest digest")?;
         let manifest_offset = trailer.offset()?;
-        if manifest_offset >= tstart {
-            return format_err("trailer points past itself");
+        if manifest_offset < header_end || manifest_offset >= tstart {
+            return format_err("the trailer points outside the file's records");
         }
-        let (mvalue, mlen) = read_record_at(
-            &mut inner,
-            manifest_offset,
-            RecordKind::Manifest,
-            MAX_MANIFEST_RECORD,
-        )?;
-        if manifest_offset + mlen != tstart {
+        let (mhdr, mlen) = read_record_head_at(&mut inner, manifest_offset, RecordKind::Manifest)?;
+        if mhdr.checked_add(mlen) != Some(tstart - manifest_offset) {
             return format_err("the manifest doesn't end where the trailer starts");
         }
+        if mlen > max_manifest {
+            return format_err("the manifest is too large");
+        }
+        let mvalue = read_value(&mut inner, mlen)?;
         let record = wrap_record(RecordKind::Manifest, &mvalue);
         if hash.digest(&record) != trailer.manifest_digest.bytes() {
             return Err(Error::DigestMismatch("manifest".into()));
         }
         let manifest = Manifest::from_der(&mvalue)?;
         check_manifest(&manifest, hash)?;
+        let in_bounds = |o: u64| o >= header_end && o < manifest_offset;
+        if manifest.blobs.iter().any(|b| !in_bounds(b.offset)) {
+            return format_err("a blob offset points outside the records before the manifest");
+        }
+        if let Some(prev) = manifest.previous {
+            if !in_bounds(prev) {
+                return format_err("the previous manifest's offset is out of bounds");
+            }
+            read_record_head_at(&mut inner, prev, RecordKind::Manifest)?;
+        }
         let blob_index = manifest
             .blobs
             .iter()
@@ -291,54 +367,27 @@ impl<R: Read + Seek> ContainerReader<R> {
             .get(key)
             .ok_or_else(|| Error::Usage("no blob with that key in the archive".into()))?;
         let hash = self.header.digest_algorithm;
-        self.inner.seek(SeekFrom::Start(offset))?;
-        let (kind, rhdr, rlen) = read_record_header(&mut self.inner)?
-            .ok_or_else(|| Error::Format(format!("no record at offset {offset}")))?;
-        if kind != RecordKind::Blob {
-            return format_err(format!("expected a blob at offset {offset}"));
+        let (rhdr, rlen) = read_record_head_at(&mut self.inner, offset, RecordKind::Blob)?;
+        if offset.saturating_add(rhdr).saturating_add(rlen) > self.manifest_offset {
+            return format_err(format!("the blob at {offset} runs into the manifest"));
         }
         let take = rlen.min(MAX_BLOB_PREFIX);
-        let mut buf =
-            vec![0u8; usize::try_from(take).map_err(|_| Error::Format("blob too large".into()))?];
-        self.inner.read_exact(&mut buf)?;
-        let mut rd = SliceReader::new(&buf)?;
-        let seq = Header::decode(&mut rd)?;
-        seq.tag().assert_eq(Tag::Sequence)?;
-        let seq_start = u64::from(u32::from(rd.position()));
-        let seq_len = u64::from(u32::from(seq.length()));
-        if seq_start + seq_len != rlen {
-            return format_err("blob SEQUENCE length doesn't match its record");
-        }
-        let blob_key = Digest::decode(&mut rd)?;
-        if Tag::peek(&rd)? == der::TagNumber(0).context_specific(true) {
-            return Err(Error::Unsupported("encrypted blobs".into()));
-        }
-        let codec = CodecInfo::decode(&mut rd)?;
-        let decoded_size = u64::decode(&mut rd)?;
-        let payload_digest = Digest::decode(&mut rd)?;
-        let os = Header::decode(&mut rd)?;
-        os.tag().assert_eq(Tag::OctetString)?;
-        let payload_rel = u64::from(u32::from(rd.position()));
-        let payload_len = u64::from(u32::from(os.length()));
-        if payload_rel + payload_len != rlen {
-            return format_err("blob payload is not the last field of its record");
-        }
-        blob_key.check(hash, "a blob key")?;
-        payload_digest.check(hash, "a payload digest")?;
-        if blob_key.bytes() != key {
+        let buf = read_value(&mut self.inner, take)?;
+        let mut info = parse_blob_prefix(&buf, rlen, hash)?;
+        if info.key.bytes() != key {
             return format_err("blob record's key doesn't match the manifest");
         }
-        Ok(BlobInfo {
-            key: blob_key,
-            codec,
-            decoded_size,
-            payload_digest,
-            payload_offset: offset + rhdr + payload_rel,
-            payload_len,
-        })
+        info.payload_offset += offset + rhdr;
+        Ok(info)
     }
 
     /// Copy a blob's payload to `out`, checking its payload digest.
+    ///
+    /// The bytes go to `out` as they are read, before the digest is checked:
+    /// treat them as unverified until this returns `Ok`. For a stored blob
+    /// the payload digest is the blob key, so `Ok` ties the bytes to the
+    /// manifest. For other codecs the caller must check the decoded bytes
+    /// against the key.
     ///
     /// # Errors
     /// If reading fails or the payload digest doesn't match.
@@ -373,9 +422,22 @@ pub struct ContainerWriter<W> {
     blobs: BTreeMap<Vec<u8>, BlobLocation>,
     contents: BTreeMap<Vec<u8>, Content>,
     files: BTreeMap<String, FileEntry>,
+    /// Set while a record is half written; a failure leaves it set.
+    failed: bool,
+    /// Largest manifest record this writer produces.
+    max_manifest: u64,
 }
 
 impl<W: Write + Seek> ContainerWriter<W> {
+    fn usable(&self) -> Result<()> {
+        if self.failed {
+            return Err(Error::Usage(
+                "the writer failed earlier; the archive is incomplete".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Start a new archive at the current position of `out`, which must be 0.
     ///
     /// # Errors
@@ -398,6 +460,8 @@ impl<W: Write + Seek> ContainerWriter<W> {
             blobs: BTreeMap::new(),
             contents: BTreeMap::new(),
             files: BTreeMap::new(),
+            failed: false,
+            max_manifest: MAX_MANIFEST_RECORD,
         })
     }
 
@@ -437,6 +501,7 @@ impl<W: Write + Seek> ContainerWriter<W> {
         decoded_size: u64,
         payload: &mut P,
     ) -> Result<u64> {
+        self.usable()?;
         key.check(self.hash, "the blob key")?;
         if self.has_blob(key.bytes()) {
             return Err(Error::Usage(
@@ -456,6 +521,11 @@ impl<W: Write + Seek> ContainerWriter<W> {
             payload_len += n as u64;
         }
         let payload_digest = Digest::from_bytes(self.hash, hasher.finalize());
+        if codec.codec == Codec::Stored && (payload_digest != key || decoded_size != payload_len) {
+            return Err(Error::Usage(
+                "the key doesn't match the stored payload".into(),
+            ));
+        }
 
         let mut prefix = Vec::new();
         key.encode_to_vec(&mut prefix)?;
@@ -468,10 +538,16 @@ impl<W: Write + Seek> ContainerWriter<W> {
         let mut seq_hdr = vec![0x30];
         seq_hdr.extend(encode_length(seq_len));
         let rec_len = seq_hdr.len() as u64 + seq_len;
+        if (seq_hdr.len() + prefix.len()) as u64 > MAX_BLOB_PREFIX {
+            return Err(Error::Usage(
+                "the blob's fields before its payload are too large".into(),
+            ));
+        }
         let mut rec_hdr = vec![RecordKind::Blob.tag_byte()];
         rec_hdr.extend(encode_length(rec_len));
 
         let offset = self.pos;
+        self.failed = true;
         self.out.write_all(&rec_hdr)?;
         self.out.write_all(&seq_hdr)?;
         self.out.write_all(&prefix)?;
@@ -484,6 +560,7 @@ impl<W: Write + Seek> ContainerWriter<W> {
             )));
         }
         self.pos += rec_hdr.len() as u64 + rec_len;
+        self.failed = false;
         self.blobs
             .insert(key.bytes().to_vec(), BlobLocation { key, offset });
         Ok(offset)
@@ -495,6 +572,10 @@ impl<W: Write + Seek> ContainerWriter<W> {
     /// If a part is missing, a digest uses another hash, or the content is
     /// already present.
     pub fn add_content(&mut self, content: Content) -> Result<()> {
+        self.usable()?;
+        if content.parts.is_empty() && content.original_size != 0 {
+            return Err(Error::Usage("a non-empty content needs parts".into()));
+        }
         content
             .original_digest
             .check(self.hash, "the content digest")?;
@@ -524,11 +605,13 @@ impl<W: Write + Seek> ContainerWriter<W> {
     /// # Errors
     /// If the content isn't in the archive.
     pub fn add_file(&mut self, entry: FileEntry) -> Result<()> {
+        self.usable()?;
+        check_path(&entry.path).map_err(|e| Error::Usage(e.to_string()))?;
         entry
             .content
             .check(self.hash, "the file's content digest")?;
         if !self.has_content(entry.content.bytes()) {
-            return Err(Error::Usage(format!("no content for {}", entry.path)));
+            return Err(Error::Usage(format!("no content for {:?}", entry.path)));
         }
         self.files.insert(entry.path.clone(), entry);
         Ok(())
@@ -539,6 +622,17 @@ impl<W: Write + Seek> ContainerWriter<W> {
     /// # Errors
     /// If writing fails.
     pub fn finish(mut self) -> Result<W> {
+        self.usable()?;
+        if self
+            .manifest
+            .chunking
+            .as_ref()
+            .is_some_and(|c| !c.sizes_ok())
+        {
+            return Err(Error::Usage(
+                "chunking sizes must satisfy 1 <= min <= avg <= max".into(),
+            ));
+        }
         let manifest = Manifest {
             previous: self.previous,
             chunking: self.manifest.chunking.take(),
@@ -547,6 +641,9 @@ impl<W: Write + Seek> ContainerWriter<W> {
             files: self.files.into_values().collect(),
         };
         let rec = encode_record(RecordKind::Manifest, &manifest)?;
+        if rec.len() as u64 > self.max_manifest {
+            return Err(Error::Usage("the manifest is too large".into()));
+        }
         let manifest_offset = self.pos;
         self.out.write_all(&rec)?;
         let trailer = Trailer::new(manifest_offset, Digest::of(self.hash, &rec));
@@ -588,8 +685,68 @@ impl<F: Read + Write + Seek> ContainerWriter<F> {
                 .collect(),
             files: m.files.drain(..).map(|f| (f.path.clone(), f)).collect(),
             manifest: m,
+            failed: false,
+            max_manifest: MAX_MANIFEST_RECORD,
         })
     }
+}
+
+/// Read a DER identifier octet and length from `buf` at `pos`, allowing
+/// lengths beyond what `der` handles (blob payloads can exceed 4 GiB).
+/// Returns the tag octet, the header length and the content length.
+fn tlv_header(buf: &[u8], pos: usize) -> Result<(u8, u64, u64)> {
+    let mut rd = buf
+        .get(pos..)
+        .filter(|b| !b.is_empty())
+        .ok_or_else(|| Error::Format("blob record is cut short".into()))?;
+    let tag = rd[0];
+    rd = &rd[1..];
+    let (len, n) = read_length(&mut rd)?;
+    Ok((tag, 1 + n, len))
+}
+
+/// Parse a blob record's value up to its payload. `buf` holds the first
+/// octets of the value (at most [`MAX_BLOB_PREFIX`]); `rlen` is the whole
+/// value's length. The returned `payload_offset` is relative to the value.
+fn parse_blob_prefix(buf: &[u8], rlen: u64, hash: HashAlgorithm) -> Result<BlobInfo> {
+    let (tag, seq_hdr, seq_len) = tlv_header(buf, 0)?;
+    if tag != 0x30 {
+        return format_err("a blob record must hold a SEQUENCE");
+    }
+    if seq_hdr.checked_add(seq_len) != Some(rlen) {
+        return format_err("blob SEQUENCE length doesn't match its record");
+    }
+    let start = usize::try_from(seq_hdr).expect("at most 9");
+    let mut rd = SliceReader::new(&buf[start..])?;
+    let key = Digest::decode(&mut rd)?;
+    if Tag::peek(&rd)? == der::TagNumber(0).context_specific(true) {
+        return Err(Error::Unsupported("encrypted blobs".into()));
+    }
+    let codec = CodecInfo::decode(&mut rd)?;
+    let decoded_size = u64::decode(&mut rd)?;
+    let payload_digest = Digest::decode(&mut rd)?;
+    let at = start + usize::try_from(u32::from(rd.position())).expect("fits");
+    let (tag, os_hdr, payload_len) = tlv_header(buf, at)?;
+    if tag != 0x04 {
+        return format_err("a blob's payload must be an OCTET STRING");
+    }
+    let payload_rel = at as u64 + os_hdr;
+    if payload_rel.checked_add(payload_len) != Some(rlen) {
+        return format_err("blob payload is not the last field of its record");
+    }
+    key.check(hash, "a blob key")?;
+    payload_digest.check(hash, "a payload digest")?;
+    if codec.codec == Codec::Stored && (payload_digest != key || decoded_size != payload_len) {
+        return format_err("a stored blob's payload doesn't match its key");
+    }
+    Ok(BlobInfo {
+        key,
+        codec,
+        decoded_size,
+        payload_digest,
+        payload_offset: payload_rel,
+        payload_len,
+    })
 }
 
 fn copy_hashed(
@@ -619,6 +776,7 @@ pub fn octets(bytes: Vec<u8>) -> Result<OctetString> {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use std::io::Cursor;
 
@@ -882,5 +1040,568 @@ mod tests {
         let bytes = w.finish().expect("finish").into_inner();
         let r = ContainerReader::open(Cursor::new(bytes)).expect("open");
         assert!(r.manifest().files.is_empty());
+    }
+
+    /// Replace the newest manifest of `bytes` by `f(manifest)`, with a new
+    /// trailer, as a hostile writer could.
+    fn with_manifest(bytes: &[u8], f: impl FnOnce(&mut Manifest)) -> Vec<u8> {
+        let r = ContainerReader::open(Cursor::new(bytes.to_vec())).expect("open");
+        let offset = r.manifest_offset();
+        let hash = r.header().digest_algorithm;
+        let mut m = r.manifest().clone();
+        f(&mut m);
+        let rec = encode_record(RecordKind::Manifest, &m).expect("manifest");
+        let mut out = bytes[..usize::try_from(offset).expect("small")].to_vec();
+        out.extend(&rec);
+        let t = Trailer::new(offset, Digest::of(hash, &rec));
+        out.extend(encode_record(RecordKind::Trailer, &t).expect("trailer"));
+        out
+    }
+
+    fn open_err(bytes: Vec<u8>) -> String {
+        ContainerReader::open(Cursor::new(bytes))
+            .expect_err("should be refused")
+            .to_string()
+    }
+
+    #[test]
+    fn paths_are_checked() {
+        for ok in ["a", "a/b.txt", "\u{e9}t\u{e9}/x", ".hidden", "a..b"] {
+            check_path(ok).expect(ok);
+        }
+        for bad in [
+            "", "/a", "a//b", "a/", "./a", "a/./b", "..", "a/../b", "a\\b", "c:/x", "a:b",
+            "a\u{7}b", "a\u{0}b", "e\u{301}",
+        ] {
+            let err = check_path(bad).expect_err(bad).to_string();
+            assert!(err.contains("unsafe path"), "{err}");
+        }
+    }
+
+    #[test]
+    fn a_manifest_with_an_unsafe_path_is_refused() {
+        let bytes = with_manifest(&sample(HashAlgorithm::Sha2_256), |m| {
+            m.files[0].path = "a\u{1b}[31m".into();
+        });
+        let err = open_err(bytes);
+        assert!(err.contains("unsafe path \"a\\u{1b}[31m\""), "{err}");
+    }
+
+    #[test]
+    fn manifest_pointers_must_stay_inside_the_file() {
+        let base = sample(HashAlgorithm::Sha2_256);
+        let moffset = ContainerReader::open(Cursor::new(base.clone()))
+            .expect("open")
+            .manifest_offset();
+        type Mutation = Box<dyn FnOnce(&mut Manifest)>;
+        let cases: Vec<(Mutation, &str)> = vec![
+            (Box::new(|m| m.blobs[0].offset = 0), "blob offset"),
+            (
+                Box::new(move |m| m.blobs[0].offset = moffset),
+                "blob offset",
+            ),
+            (Box::new(|m| m.previous = Some(u64::MAX)), "previous"),
+            (
+                Box::new(|m| m.previous = Some(m.blobs[0].offset)),
+                "expected Manifest",
+            ),
+            (
+                Box::new(|m| {
+                    m.chunking = Some(crate::format::ChunkingParams {
+                        algorithm: crate::format::ChunkingAlgorithm::FastCdc2020,
+                        implementation: "x".into(),
+                        threshold: 1,
+                        min_size: 0,
+                        avg_size: 1,
+                        max_size: 2,
+                    });
+                }),
+                "chunking",
+            ),
+            (Box::new(|m| m.contents[0].parts.clear()), "no parts"),
+        ];
+        for (f, want) in cases {
+            let err = open_err(with_manifest(&base, f));
+            assert!(err.contains(want), "wanted {want:?}, got {err}");
+        }
+    }
+
+    #[test]
+    fn a_trailer_pointing_into_the_header_is_refused() {
+        let bytes = sample(HashAlgorithm::Sha2_256);
+        let r = ContainerReader::open(Cursor::new(bytes.clone())).expect("open");
+        let moffset = usize::try_from(r.manifest_offset()).expect("small");
+        let tlen = usize::try_from(trailer_len(HashAlgorithm::Sha2_256).expect("len")).expect("s");
+        let mut out = bytes[..bytes.len() - tlen].to_vec();
+        let t = Trailer::new(1, Digest::of(HashAlgorithm::Sha2_256, &bytes[moffset..]));
+        out.extend(encode_record(RecordKind::Trailer, &t).expect("trailer"));
+        assert!(open_err(out).contains("outside"));
+    }
+
+    /// The DER of `h`'s SEQUENCE with `extra` appended inside it, as a
+    /// record.
+    fn header_record_with(h: &ArchiveHeader, extra: &[u8]) -> Vec<u8> {
+        let der_bytes = h.to_der().expect("der");
+        let (_, hdr, _) = tlv_header(&der_bytes, 0).expect("tlv");
+        let mut body = der_bytes[usize::try_from(hdr).expect("s")..].to_vec();
+        body.extend(extra);
+        let mut seq = vec![0x30];
+        seq.extend(encode_length(body.len() as u64));
+        seq.extend(body);
+        wrap_record(RecordKind::ArchiveHeader, &seq)
+    }
+
+    #[test]
+    fn a_newer_header_needs_a_newer_reader() {
+        let mut h = header(HashAlgorithm::Sha2_256);
+        h.version = 1;
+        let rec = header_record_with(&h, &[0x02, 0x01, 0x05]);
+        assert!(matches!(
+            ContainerReader::open(Cursor::new(rec)),
+            Err(Error::Unsupported(m)) if m.contains("version 1")
+        ));
+    }
+
+    #[test]
+    fn an_unknown_hash_needs_a_newer_reader() {
+        let rec = header_record_with(&header(HashAlgorithm::Sha2_384), &[]);
+        let sha384 = [
+            0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02,
+        ];
+        let at = rec
+            .windows(sha384.len())
+            .position(|w| w == sha384)
+            .expect("oid present");
+        let mut rec = rec;
+        rec[at + sha384.len() - 1] = 0x63;
+        assert!(matches!(
+            ContainerReader::open(Cursor::new(rec)),
+            Err(Error::Unsupported(m)) if m.contains("hash algorithm")
+        ));
+    }
+
+    #[test]
+    fn a_header_for_another_file_type_is_refused() {
+        let mut rec = header_record_with(&header(HashAlgorithm::Sha2_256), &[]);
+        let oid = crate::format::ID_LYSIS_ARCHIVE.as_bytes();
+        let at = rec
+            .windows(oid.len())
+            .position(|w| w == oid)
+            .expect("oid present");
+        rec[at + oid.len() - 1] = 0x02;
+        assert!(open_err(rec).contains("doesn't name a Lysis archive"));
+    }
+
+    fn blob_prefix(codec: CodecInfo, key: &Digest, pd: &Digest, payload_len: u64) -> Vec<u8> {
+        let mut prefix = Vec::new();
+        key.encode_to_vec(&mut prefix).expect("key");
+        codec.encode_to_vec(&mut prefix).expect("codec");
+        5u64.encode_to_vec(&mut prefix).expect("size");
+        pd.encode_to_vec(&mut prefix).expect("digest");
+        prefix.push(0x04);
+        prefix.extend(encode_length(payload_len));
+        let mut buf = vec![0x30];
+        buf.extend(encode_length(prefix.len() as u64 + payload_len));
+        buf.extend(prefix);
+        buf
+    }
+
+    #[test]
+    fn a_blob_beyond_4_gib_parses() {
+        let h = HashAlgorithm::Sha2_256;
+        let key = Digest::of(h, b"k");
+        let zstd = CodecInfo {
+            codec: Codec::Zstd,
+            implementation: "zstd".into(),
+            params: None,
+        };
+        let len = 5u64 << 30;
+        let buf = blob_prefix(zstd, &key, &key, len);
+        let rlen = buf.len() as u64 + len;
+        let info = parse_blob_prefix(&buf, rlen, h).expect("parse");
+        assert_eq!(info.payload_len, len);
+        assert_eq!(info.payload_offset, buf.len() as u64);
+        assert!(parse_blob_prefix(&buf, rlen + 1, h).is_err());
+    }
+
+    #[test]
+    fn malformed_blob_prefixes_are_refused() {
+        let h = HashAlgorithm::Sha2_256;
+        let key = Digest::of(h, b"hello");
+        let other = Digest::of(h, b"other");
+        let good = blob_prefix(stored(), &key, &key, 5);
+        let rlen = good.len() as u64 + 5;
+        parse_blob_prefix(&good, rlen, h).expect("a well-formed stored blob parses");
+        let mut not_seq = good.clone();
+        not_seq[0] = 0x31;
+        assert!(parse_blob_prefix(&not_seq, rlen, h).is_err());
+        assert!(parse_blob_prefix(&[], rlen, h).is_err());
+        let wrong = blob_prefix(stored(), &key, &other, 5);
+        let err = parse_blob_prefix(&wrong, wrong.len() as u64 + 5, h)
+            .expect_err("mismatch")
+            .to_string();
+        assert!(err.contains("doesn't match its key"), "{err}");
+        let mut not_os = good.clone();
+        let at = not_os.len() - 2;
+        not_os[at] = 0x03;
+        assert!(parse_blob_prefix(&not_os, rlen, h).is_err());
+    }
+
+    #[test]
+    fn oversized_blob_fields_are_refused_before_writing() {
+        let mut w =
+            ContainerWriter::create(Cursor::new(Vec::new()), &header(HashAlgorithm::Sha2_256))
+                .expect("create");
+        let codec = CodecInfo {
+            codec: Codec::Zstd,
+            implementation: "zstd".into(),
+            params: Some(octets(vec![0; 70_000]).expect("octets")),
+        };
+        let key = Digest::of(HashAlgorithm::Sha2_256, b"x");
+        let err = w
+            .write_blob(key, codec, 1, &mut Cursor::new(b"y"))
+            .expect_err("too large")
+            .to_string();
+        assert!(err.contains("too large"), "{err}");
+        add_stored(&mut w, "still-usable", b"ok");
+    }
+
+    #[test]
+    fn the_writer_checks_chunking_and_empty_contents() {
+        let mut w =
+            ContainerWriter::create(Cursor::new(Vec::new()), &header(HashAlgorithm::Sha2_256))
+                .expect("create");
+        let key = Digest::of(HashAlgorithm::Sha2_256, b"");
+        assert!(
+            w.add_content(Content {
+                original_digest: key,
+                original_size: 3,
+                prep: vec![],
+                parts: vec![],
+                restored_digest: None,
+            })
+            .is_err()
+        );
+        w.set_chunking(Some(crate::format::ChunkingParams {
+            algorithm: crate::format::ChunkingAlgorithm::FastCdc2020,
+            implementation: "x".into(),
+            threshold: 1,
+            min_size: 4,
+            avg_size: 2,
+            max_size: 8,
+        }));
+        assert!(w.finish().is_err());
+    }
+
+    #[test]
+    fn walking_stops_at_the_record_limit() {
+        let bytes = sample(HashAlgorithm::Sha2_256);
+        let n = walk_records(&mut Cursor::new(bytes.clone()))
+            .expect("walk")
+            .len();
+        assert!(walk_records_up_to(&mut Cursor::new(bytes.clone()), n).is_ok());
+        let err = walk_records_up_to(&mut Cursor::new(bytes), n - 1).expect_err("limit");
+        assert!(err.to_string().contains("more than"));
+    }
+
+    #[test]
+    fn lengths_longer_than_eight_octets_are_refused() {
+        assert!(read_length(&mut Cursor::new([0x89, 1, 1, 1, 1, 1, 1, 1, 1, 1])).is_err());
+    }
+
+    #[test]
+    fn an_empty_file_is_refused() {
+        assert!(open_err(Vec::new()).contains("no record at offset 0"));
+    }
+
+    #[test]
+    fn manifest_lists_must_be_sorted_and_consistent() {
+        let base = sample(HashAlgorithm::Sha2_256);
+        let h = HashAlgorithm::Sha2_256;
+        type Mutation = Box<dyn FnOnce(&mut Manifest)>;
+        let cases: Vec<(Mutation, &str)> = vec![
+            (Box::new(|m| m.blobs.swap(0, 1)), "blobs are not sorted"),
+            (
+                Box::new(|m| m.contents.swap(0, 1)),
+                "contents are not sorted",
+            ),
+            (Box::new(|m| m.files.swap(0, 1)), "files are not sorted"),
+            (
+                Box::new(move |m| m.contents[0].parts[0] = Digest::of(h, b"nowhere")),
+                "refers to a blob",
+            ),
+            (
+                Box::new(move |m| m.files[0].content = Digest::of(h, b"nothing")),
+                "refers to a content",
+            ),
+            (
+                Box::new(move |m| {
+                    m.contents[0].restored_digest = Some(Digest::from_bytes(h, vec![0; 3]));
+                }),
+                "wrong length",
+            ),
+        ];
+        for (f, want) in cases {
+            let err = open_err(with_manifest(&base, f));
+            assert!(err.contains(want), "wanted {want:?}, got {err}");
+        }
+        let ok = with_manifest(&base, move |m| {
+            m.contents[0].restored_digest = Some(Digest::of(h, b"restored"));
+        });
+        ContainerReader::open(Cursor::new(ok)).expect("a restored digest is fine");
+    }
+
+    #[test]
+    fn a_header_that_runs_past_the_end_or_is_too_large_is_refused() {
+        let rec = header_record_with(&header(HashAlgorithm::Sha2_256), &[]);
+        let mut past = rec.clone();
+        past[1] += 1;
+        assert!(open_err(past).contains("header record"));
+        let mut huge = vec![0xa0, 0x83, 0x10, 0x00, 0x00];
+        huge.extend(&rec[2..]);
+        assert!(open_err(huge).contains("header record"));
+    }
+
+    #[test]
+    fn a_malformed_header_is_a_der_error() {
+        let mut rec = header_record_with(&header(HashAlgorithm::Sha2_256), &[]);
+        let at = rec
+            .iter()
+            .position(|b| *b == 0x18)
+            .expect("GeneralizedTime");
+        rec[at] = 0x17;
+        assert!(matches!(
+            ContainerReader::open(Cursor::new(rec)),
+            Err(Error::Der(_))
+        ));
+    }
+
+    #[test]
+    fn a_file_with_only_a_header_is_refused() {
+        let mut h = header(HashAlgorithm::Sha3_512);
+        h.tool = None;
+        let rec = encode_record(RecordKind::ArchiveHeader, &h).expect("header");
+        assert!(open_err(rec).contains("too short"));
+    }
+
+    #[test]
+    fn a_trailer_with_the_wrong_length_is_refused() {
+        let mut bytes = sample(HashAlgorithm::Sha2_256);
+        let tlen = usize::try_from(trailer_len(HashAlgorithm::Sha2_256).expect("len")).expect("s");
+        let at = bytes.len() - tlen + 1;
+        bytes[at] -= 1;
+        assert!(open_err(bytes).contains("wrong length"));
+    }
+
+    #[test]
+    fn a_trailer_pointing_at_itself_is_refused() {
+        let bytes = sample(HashAlgorithm::Sha2_256);
+        let tlen = usize::try_from(trailer_len(HashAlgorithm::Sha2_256).expect("len")).expect("s");
+        let tstart = bytes.len() - tlen;
+        let mut out = bytes[..tstart].to_vec();
+        let t = Trailer::new(tstart as u64, Digest::of(HashAlgorithm::Sha2_256, b"x"));
+        out.extend(encode_record(RecordKind::Trailer, &t).expect("trailer"));
+        assert!(open_err(out).contains("outside"));
+    }
+
+    #[test]
+    fn a_manifest_over_the_limit_is_refused_by_reader_and_writer() {
+        let bytes = sample(HashAlgorithm::Sha2_256);
+        let err = ContainerReader::open_limited(Cursor::new(bytes), 10)
+            .expect_err("limit")
+            .to_string();
+        assert!(err.contains("too large"), "{err}");
+        let mut w =
+            ContainerWriter::create(Cursor::new(Vec::new()), &header(HashAlgorithm::Sha2_256))
+                .expect("create");
+        w.max_manifest = 4;
+        assert!(w.finish().is_err());
+    }
+
+    #[test]
+    fn blob_lookups_check_the_key_and_the_record() {
+        let base = sample(HashAlgorithm::Sha2_256);
+        let mut r = ContainerReader::open(Cursor::new(base.clone())).expect("open");
+        assert!(matches!(r.blob_info(b"nope"), Err(Error::Usage(_))));
+        let swapped = with_manifest(&base, |m| {
+            let o = m.blobs[0].offset;
+            m.blobs[0].offset = m.blobs[1].offset;
+            m.blobs[1].offset = o;
+        });
+        let mut r = ContainerReader::open(Cursor::new(swapped)).expect("open");
+        let key = r.manifest().blobs[0].key.bytes().to_vec();
+        let err = r.blob_info(&key).expect_err("mismatch").to_string();
+        assert!(err.contains("doesn't match the manifest"), "{err}");
+    }
+
+    #[test]
+    fn a_blob_that_runs_into_the_manifest_is_refused() {
+        let mut bytes = sample(HashAlgorithm::Sha2_256);
+        let spans = walk_records(&mut Cursor::new(bytes.clone())).expect("walk");
+        let last = spans
+            .iter()
+            .rev()
+            .find(|s| s.kind == RecordKind::Blob)
+            .expect("a blob");
+        let at = usize::try_from(last.offset).expect("small");
+        if bytes[at + 1] < 0x80 {
+            bytes[at + 1] = 0x7f;
+        } else {
+            assert_eq!(bytes[at + 1], 0x81, "test expects at most one length octet");
+            bytes[at + 2] = 0xff;
+        }
+        let mut r = ContainerReader::open(Cursor::new(bytes)).expect("open");
+        let key = r
+            .manifest()
+            .blobs
+            .iter()
+            .find(|b| b.offset == last.offset)
+            .expect("listed")
+            .key
+            .bytes()
+            .to_vec();
+        let err = r.blob_info(&key).expect_err("runs over").to_string();
+        assert!(err.contains("runs into the manifest"), "{err}");
+    }
+
+    #[test]
+    fn the_writer_refuses_bad_starts_and_duplicates() {
+        let mut cur = Cursor::new(vec![0u8; 5]);
+        cur.set_position(5);
+        assert!(ContainerWriter::create(cur, &header(HashAlgorithm::Sha2_256)).is_err());
+        let mut h = header(HashAlgorithm::Sha2_256);
+        h.version = 1;
+        assert!(ContainerWriter::create(Cursor::new(Vec::new()), &h).is_err());
+
+        let mut w =
+            ContainerWriter::create(Cursor::new(Vec::new()), &header(HashAlgorithm::Sha2_256))
+                .expect("create");
+        add_stored(&mut w, "a", b"one");
+        let key = Digest::of(HashAlgorithm::Sha2_256, b"one");
+        assert!(
+            w.write_blob(key.clone(), stored(), 3, &mut Cursor::new(b"one"))
+                .is_err()
+        );
+        assert!(
+            w.add_content(Content {
+                original_digest: key.clone(),
+                original_size: 3,
+                prep: vec![],
+                parts: vec![key.clone()],
+                restored_digest: None,
+            })
+            .is_err()
+        );
+        let two = Digest::of(HashAlgorithm::Sha2_256, b"two");
+        let err = w
+            .write_blob(two, stored(), 4, &mut Cursor::new(b"two"))
+            .expect_err("size mismatch")
+            .to_string();
+        assert!(err.contains("key doesn't match"), "{err}");
+    }
+
+    /// Gives fewer bytes once it has been rewound.
+    struct Shrinking(Cursor<Vec<u8>>, bool);
+
+    impl Read for Shrinking {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.1 {
+                return Ok(0);
+            }
+            self.0.read(buf)
+        }
+    }
+
+    impl Seek for Shrinking {
+        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+            if self.0.position() > 0 {
+                self.1 = true;
+            }
+            self.0.seek(pos)
+        }
+    }
+
+    #[test]
+    fn a_payload_that_shrinks_while_written_poisons_the_writer() {
+        let mut w =
+            ContainerWriter::create(Cursor::new(Vec::new()), &header(HashAlgorithm::Sha2_256))
+                .expect("create");
+        let key = Digest::of(HashAlgorithm::Sha2_256, b"data");
+        let mut src = Shrinking(Cursor::new(b"data".to_vec()), false);
+        assert!(w.write_blob(key.clone(), stored(), 4, &mut src).is_err());
+        assert!(
+            w.write_blob(key, stored(), 4, &mut Cursor::new(b"data"))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn empty_contents_and_restored_digests_are_written() {
+        let h = HashAlgorithm::Sha2_256;
+        let mut w = ContainerWriter::create(Cursor::new(Vec::new()), &header(h)).expect("create");
+        let empty = Digest::of(h, b"");
+        w.add_content(Content {
+            original_digest: empty.clone(),
+            original_size: 0,
+            prep: vec![],
+            parts: vec![],
+            restored_digest: Some(Digest::of(h, b"r")),
+        })
+        .expect("empty content");
+        w.add_file(FileEntry {
+            path: "empty".into(),
+            content: empty,
+            modified: None,
+            mode: None,
+        })
+        .expect("file");
+        let bytes = w.finish().expect("finish").into_inner();
+        let r = ContainerReader::open(Cursor::new(bytes)).expect("open");
+        assert_eq!(r.manifest().files.len(), 1);
+        let mut w = ContainerWriter::create(Cursor::new(Vec::new()), &header(h)).expect("create");
+        assert!(
+            w.add_content(Content {
+                original_digest: Digest::of(h, b""),
+                original_size: 0,
+                prep: vec![],
+                parts: vec![],
+                restored_digest: Some(Digest::from_bytes(h, vec![1])),
+            })
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn blob_prefixes_that_are_encrypted_or_misframed_are_refused() {
+        let h = HashAlgorithm::Sha2_256;
+        let key = Digest::of(h, b"hello");
+        let mut enc = Vec::new();
+        key.encode_to_vec(&mut enc).expect("key");
+        enc.extend([0xa0, 0x00]);
+        let mut buf = vec![0x30];
+        buf.extend(encode_length(enc.len() as u64));
+        buf.extend(&enc);
+        assert!(matches!(
+            parse_blob_prefix(&buf, buf.len() as u64, h),
+            Err(Error::Unsupported(_))
+        ));
+        let mut short = blob_prefix(stored(), &key, &key, 5);
+        let n = short.len();
+        short[n - 1] = 4;
+        let rlen = n as u64 + 5;
+        let err = parse_blob_prefix(&short, rlen, h)
+            .expect_err("short")
+            .to_string();
+        assert!(err.contains("not the last field"), "{err}");
+        let mut wrong_size = Vec::new();
+        key.encode_to_vec(&mut wrong_size).expect("key");
+        stored().encode_to_vec(&mut wrong_size).expect("codec");
+        4u64.encode_to_vec(&mut wrong_size).expect("size");
+        key.encode_to_vec(&mut wrong_size).expect("digest");
+        wrong_size.extend([0x04, 0x05]);
+        let mut buf = vec![0x30];
+        buf.extend(encode_length(wrong_size.len() as u64 + 5));
+        buf.extend(&wrong_size);
+        assert!(parse_blob_prefix(&buf, buf.len() as u64 + 5, h).is_err());
     }
 }
