@@ -22,16 +22,15 @@ CI runs both on Linux (static musl) and Windows (static CRT), plus `cargo fmt`
 and `cargo clippy -D warnings`. A pull request without tests for its change
 isn't ready for review.
 
-## Coverage of new code
+## Coverage
 
-New code needs at least **95% line coverage and 95% branch coverage**. CI
-measures it on every pull request with `cargo llvm-cov --branch` (on nightly,
-because branch coverage is still unstable in rustc) and checks only the lines
-the pull request adds, with `scripts/coverage/diff_coverage.py`:
+The workspace needs at least **95% line coverage and 95% branch coverage**,
+measured over all of it, since all of it is new code. CI measures it on every
+push and pull request with `cargo llvm-cov --branch` (on nightly, because
+branch coverage is still unstable in rustc):
 
 ```bash
-cargo +nightly llvm-cov --branch --workspace --lcov --output-path lcov.info
-python3 scripts/coverage/diff_coverage.py --lcov lcov.info --base origin/dev
+cargo +nightly llvm-cov --branch --workspace --fail-under-lines 95
 ```
 
 Test modules are marked `#[cfg_attr(coverage_nightly, coverage(off))]` so they

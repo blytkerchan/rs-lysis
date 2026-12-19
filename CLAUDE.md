@@ -11,17 +11,17 @@ Claude Code session must do.
 1. **Scenarios first.** Write the Gherkin scenario (`tests/features/*.feature`)
    and the unit tests for the change, run them, and see them fail for the
    right reason before writing the code. Say in the PR that you did.
-2. **Coverage of new code: at least 95% of lines and 95% of branches.** CI
-   enforces this on every pull request (job "coverage of new code"). Check it
-   locally before pushing:
+2. **Coverage: at least 95% of lines and 95% of branches, for the whole
+   workspace.** Everything here is new code, so the gate applies to all of
+   it. CI enforces it on every push and pull request (job "coverage").
+   Check it locally before pushing:
 
    ```bash
-   cargo +nightly llvm-cov --branch --workspace --lcov --output-path lcov.info
-   python3 scripts/coverage/diff_coverage.py --lcov lcov.info --base origin/dev
+   cargo +nightly llvm-cov --branch --workspace --fail-under-lines 95
    ```
 
-   Use the PR's base branch for `--base` when the PR is stacked. Test modules
-   carry `#[cfg_attr(coverage_nightly, coverage(off))]` so they don't count.
+   and read the branch column of the report. Test modules carry
+   `#[cfg_attr(coverage_nightly, coverage(off))]` so they don't count.
    Don't game the number: test behaviour, not lines.
 3. **Two reviews before a PR is ready, both on Opus.** Run the
    `adversarial-reviewer` and `security-reviewer` subagents
