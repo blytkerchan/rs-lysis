@@ -263,8 +263,8 @@ ArchiveHeader ::= SEQUENCE {
                                          -- SHA-2 and SHA-3: parameters MUST be absent (RFC 5754,
                                          -- RFC 8702); writers never emit NULL, readers reject it
     created          GeneralizedTime,
-    tool             UTF8String OPTIONAL  -- e.g. "lysis 0.1.0"; informational only,
-                                         -- readers never change behaviour on it
+    tool             UTF8String OPTIONAL  -- e.g. "lysis 0.1.0"; readers may show it
+                                         -- but never change behaviour on it
 }
 
 sha256Identifier AlgorithmIdentifier ::= { algorithm id-sha256 }  -- parameters absent
@@ -457,7 +457,7 @@ Notes on the format:
 - **Sorted lists.** The manifest's lists are sorted and unique, so the same archive content always encodes to the same bytes and lookups can use binary search. `SEQUENCE OF` with a stated order is used instead of `SET OF`, which would force DER's byte-wise sort.
 - **Reading.** Records are decoded with the `der` crate from bounded buffers; blob payloads are streamed. The `der` crate is strict DER with no BER mode, which suits this layout. No need for rasn.
 - **Format version.** `ArchiveHeader.version` follows the X.509 pattern (Ronald, 2026-12-19): `Version ::= INTEGER { v1(0) }`, so v1 is encoded as 0, and the field is `[0] Version DEFAULT v1`. DER leaves a field out when it holds its default, so a v1 archive has no version field and readers treat a missing one as v1. A later format version adds a named value (v2(1)) and writes the field. A reader that sees a version it doesn't know stops with "needs a newer lysis".
-- **Tool string.** `ArchiveHeader.tool` is optional (Ronald, 2026-12-19). Lysis writes it, because it helps when looking into an odd archive years later, but it is informational only: no reader changes behaviour because of it, and everything a reader needs is in the version, the algorithm identifiers and the records.
+- **Tool string.** `ArchiveHeader.tool` is optional (Ronald, 2026-12-19). Lysis writes it, because it helps when looking into an odd archive years later. Readers may show it, for example in `lysis list` or an info command, but none changes behaviour because of it, and everything a reader needs is in the version, the algorithm identifiers and the records.
 - **Algorithm identifiers.** The archive's `digestAlgorithm`, the key files' `hash` and the password slot's `kdf` use the standard `AlgorithmIdentifier` from RFC 5280 (Ronald, 2026-12-19): an OID plus whatever parameters that algorithm defines. For SHA-2 and SHA-3 the parameters are absent, as RFC 5754 and RFC 8702 say; parameters MUST be absent: writers never emit a NULL and readers reject one (Ronald, 2026-12-19), so each hash has exactly one encoding and the header and key comparisons can compare bytes. `digestAlgorithm` defaults to SHA-2-256 with parameters absent (Ronald, 2026-12-19), so a SHA-2-256 archive leaves the field out. As DER requires, a writer never encodes the default, and a reader rejects a header that spells out SHA-2-256. The AEAD and the two KEM components stay bare OIDs, because Lysis derives their nonces and sizes itself and they take no parameters here.
 - **Unknown values.** A newer codec or prep kind in an older Lysis gives a clear error ("needs a newer lysis"), never a wrong restore.
 - **Exact versions** of preflate-rs and each codec go in the archive, because preflate-rs makes no promise that its corrections format stays stable across versions.
