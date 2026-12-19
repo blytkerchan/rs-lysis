@@ -14,8 +14,20 @@ use crate::hash::HashAlgorithm;
 
 /// Vlinder Software's IANA Private Enterprise Number arc.
 pub const ID_VLINDER: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.6.1.4.1.49974");
-/// The Lysis file format: `id-vlinder` .1 (general) .0 (file formats) .1.
+/// The Lysis arc: `id-vlinder` .1 (general) .0 (file formats) .1.
 pub const ID_LYSIS: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.6.1.4.1.49974.1.0.1");
+/// Lysis file types: `id-lysis` .0.
+pub const ID_LYSIS_FILE_FORMAT: ObjectIdentifier =
+    ObjectIdentifier::new_unwrap("1.3.6.1.4.1.49974.1.0.1.0");
+/// The archive format, in the header and the trailer: `id-lysis-fileFormat` .1.
+pub const ID_LYSIS_ARCHIVE: ObjectIdentifier =
+    ObjectIdentifier::new_unwrap("1.3.6.1.4.1.49974.1.0.1.0.1");
+/// Public key files (`.lyspub`): `id-lysis-fileFormat` .2.
+pub const ID_LYSIS_PUBLIC_KEY: ObjectIdentifier =
+    ObjectIdentifier::new_unwrap("1.3.6.1.4.1.49974.1.0.1.0.2");
+/// Private key files (`.lyskey`): `id-lysis-fileFormat` .3.
+pub const ID_LYSIS_PRIVATE_KEY: ObjectIdentifier =
+    ObjectIdentifier::new_unwrap("1.3.6.1.4.1.49974.1.0.1.0.3");
 /// The PQT KEM: `id-vlinder` .0 (security) .1 (algorithms) .1.
 pub const ID_VLINDER_PQT_KEM: ObjectIdentifier =
     ObjectIdentifier::new_unwrap("1.3.6.1.4.1.49974.0.1.1");
@@ -125,7 +137,7 @@ impl ArchiveHeader {
 
 impl EncodeValue for ArchiveHeader {
     fn value_len(&self) -> der::Result<Length> {
-        ID_LYSIS.encoded_len()?
+        ID_LYSIS_ARCHIVE.encoded_len()?
             + self.version_field().encoded_len()?
             + self.digest_field().encoded_len()?
             + self.created.encoded_len()?
@@ -133,7 +145,7 @@ impl EncodeValue for ArchiveHeader {
     }
 
     fn encode_value(&self, writer: &mut impl Writer) -> der::Result<()> {
-        ID_LYSIS.encode(writer)?;
+        ID_LYSIS_ARCHIVE.encode(writer)?;
         self.version_field().encode(writer)?;
         self.digest_field().encode(writer)?;
         self.created.encode(writer)?;
@@ -146,7 +158,7 @@ impl<'a> DecodeValue<'a> for ArchiveHeader {
 
     fn decode_value<R: Reader<'a>>(reader: &mut R, _header: Header) -> der::Result<Self> {
         let format_id = ObjectIdentifier::decode(reader)?;
-        if format_id != ID_LYSIS {
+        if format_id != ID_LYSIS_ARCHIVE {
             return Err(der::ErrorKind::OidUnknown { oid: format_id }.into());
         }
         let version = match reader.context_specific::<u32>(TagNumber(0), TagMode::Explicit)? {
@@ -318,7 +330,7 @@ pub struct Manifest {
 /// The last record: where the newest manifest is.
 #[derive(Clone, Debug, Eq, PartialEq, Sequence)]
 pub struct Trailer {
-    /// `id-lysis` again.
+    /// `id-lysis-archive` again.
     pub format_id: ObjectIdentifier,
     /// Big-endian u64 offset of the manifest record.
     pub manifest_offset: OctetString,
@@ -334,7 +346,7 @@ impl Trailer {
     #[must_use]
     pub fn new(offset: u64, manifest_digest: Digest) -> Self {
         Self {
-            format_id: ID_LYSIS,
+            format_id: ID_LYSIS_ARCHIVE,
             manifest_offset: OctetString::new(offset.to_be_bytes().to_vec())
                 .expect("eight octets fit"),
             manifest_digest,
@@ -346,8 +358,8 @@ impl Trailer {
     /// # Errors
     /// `Format` when the offset isn't eight octets or the format id is wrong.
     pub fn offset(&self) -> crate::Result<u64> {
-        if self.format_id != ID_LYSIS {
-            return crate::error::format_err("trailer does not carry id-lysis");
+        if self.format_id != ID_LYSIS_ARCHIVE {
+            return crate::error::format_err("trailer does not carry id-lysis-archive");
         }
         let bytes: [u8; 8] = self
             .manifest_offset
@@ -448,6 +460,17 @@ mod tests {
     #[test]
     fn the_oids_sit_under_the_vlinder_arc() {
         assert_eq!(ID_LYSIS.to_string(), "1.3.6.1.4.1.49974.1.0.1");
+        assert_eq!(ID_LYSIS_ARCHIVE.to_string(), "1.3.6.1.4.1.49974.1.0.1.0.1");
+        assert_eq!(
+            ID_LYSIS_PUBLIC_KEY.to_string(),
+            "1.3.6.1.4.1.49974.1.0.1.0.2"
+        );
+        assert_eq!(
+            ID_LYSIS_PRIVATE_KEY.to_string(),
+            "1.3.6.1.4.1.49974.1.0.1.0.3"
+        );
+        assert!(ID_LYSIS_ARCHIVE.starts_with(ID_LYSIS_FILE_FORMAT));
+        assert!(ID_LYSIS_FILE_FORMAT.starts_with(ID_LYSIS));
         assert_eq!(ID_VLINDER_PQT_KEM.to_string(), "1.3.6.1.4.1.49974.0.1.1");
         assert_eq!(ID_VLINDER_ARGON2ID.to_string(), "1.3.6.1.4.1.49974.0.1.2");
         assert_eq!(
@@ -481,7 +504,7 @@ mod tests {
     #[test]
     fn a_spelled_out_default_hash_is_rejected() {
         let mut v = Vec::new();
-        ID_LYSIS.encode_to_vec(&mut v).expect("oid");
+        ID_LYSIS_ARCHIVE.encode_to_vec(&mut v).expect("oid");
         HashAlgorithm::Sha2_256
             .identifier()
             .encode_to_vec(&mut v)
@@ -496,7 +519,7 @@ mod tests {
     #[test]
     fn a_spelled_out_v1_is_rejected() {
         let mut v = Vec::new();
-        ID_LYSIS.encode_to_vec(&mut v).expect("oid");
+        ID_LYSIS_ARCHIVE.encode_to_vec(&mut v).expect("oid");
         ContextSpecificRef {
             tag_number: TagNumber(0),
             tag_mode: TagMode::Explicit,
@@ -514,8 +537,8 @@ mod tests {
     #[test]
     fn a_header_with_another_format_id_is_rejected() {
         let mut der = header(HashAlgorithm::Sha2_256).to_der().expect("encodes");
-        // Change the last arc of id-lysis (…49974.1.0.1) to …49974.1.0.2.
-        let oid = ID_LYSIS.as_bytes();
+        // Change the last arc of id-lysis-archive (…0.1) to …0.2, the public key file.
+        let oid = ID_LYSIS_ARCHIVE.as_bytes();
         let pos = der
             .windows(oid.len())
             .position(|w| w == oid)
