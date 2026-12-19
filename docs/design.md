@@ -159,8 +159,9 @@ Encryption is optional. Without it, archives are exactly as described above. Wit
   - **Password slot.** P = Argon2id(password, salt, parameters), 32 octets. Then KEK = HKDF with the epoch's hash: HKDF-Extract with an empty salt and P as the input key, then HKDF-Expand to 32 octets with info = `"Lysis password KEK"` followed by the DER encoding of the slot's `KekContext` (below). PBKDF2, where it is kept, takes Argon2id's place in the same steps.
   - **Key wrap** (decided by Ronald, 2026-12-19). Every slot wraps CK with AES-256 Key Wrap (RFC 3394) under its KEK, which gives 40 octets. Key Wrap is made for wrapping keys, needs no nonce and is what CMS uses. The algorithm is named by OID in the epoch record (`keyWrap`, today `id-aes256-wrap`, `2.16.840.1.101.3.4.1.45`, parameters absent as RFC 3565 says), so a later version can choose another wrap. Its 64-bit integrity check is enough here, because forging a wrapped key can only be tried one decryption at a time.
   - **Binding.** Both kinds of KEK are derived from a `KekContext`: the DER `ArchiveHeader`, the epoch number, the epoch's AEAD, key-wrap and hash identifiers, and the slot's own public parameters (for a recipient slot its `PqtKemParams`, recipient digest and salt; for a password slot its `kdf` identifier with all its parameters, salt included). A slot copied into another archive or another epoch, or one whose OIDs were changed, gives a different KEK, so the unwrap's integrity check fails and nothing is downgraded.
-- **Key commitment** (security review, Ronald, 2026-12-19). The epoch record carries `ckCommitment`, 32 octets: HKDF-Expand with the epoch's hash, CK as the key, info = `"Lysis CK commitment"` followed by the DER `ArchiveHeader` and the epoch number. After unwrapping CK from any slot, a reader recomputes it and compares in constant time; a mismatch means the archive is refused. The slots' key-wrap checks only show that each slot holds *some* key, so without this a writer could give different recipients different keys and so different contents.
-- From CK, HKDF-Expand with the epoch's hash derives four subkeys, each with its own info string: the blob master key, the manifest master key, the index key (keyed digests for dedup) and the chunker seed (64 bits, for keyed FastCDC). The two master keys never encrypt anything themselves; every sealed record gets its own key from them (see "Encrypting blobs and the manifest").
+- **CK goes through HKDF-Extract first.** Everything derived from CK starts from PRK = HKDF-Extract(empty salt, CK) with the epoch's hash, because RFC 5869 wants a PRK at least as long as the hash's output, and CK is 32 octets while SHA-384 and SHA-512 give 48 and 64.
+- **Key commitment** (security review, Ronald, 2026-12-19). The epoch record carries `ckCommitment`, 32 octets: HKDF-Expand(PRK, info = `"Lysis CK commitment"` followed by the DER of a `CommitmentContext`, which holds the DER `ArchiveHeader` and the epoch number). After a slot unwraps CK (the key-wrap check passed), a reader recomputes the commitment and compares in constant time; a mismatch means the archive is refused, not that the next slot is tried. A slot whose unwrap fails (a wrong password, or a slot for someone else) is simply skipped. The key-wrap checks only show that each slot holds *some* key, so without the commitment a writer could give different recipients different keys and so different contents.
+- From the PRK, HKDF-Expand with the epoch's hash derives four subkeys, each with its own info string: the blob master key, the manifest master key, the index key (keyed digests for dedup) and the chunker seed (64 bits, for keyed FastCDC). The two master keys never encrypt anything themselves; every sealed record gets its own key from them (see "Encrypting blobs and the manifest").
 
 ### The protocol KEM, parameterised for Lysis
 
@@ -200,13 +201,14 @@ Section 10.3 notes that the paper's HKDF info doesn't include the parameter set.
 
 - **Compress, then encrypt.** Encrypted data doesn't compress, so the codec runs on the plaintext and the AEAD on the codec output.
 - **AEAD**, named by OID per epoch: AES-256-GCM-SIV (default, misuse-resistant; Ronald, 2026-12-19), AES-256-GCM or ChaCha20-Poly1305.
-- **A fresh key for every sealed record** (security review, Ronald, 2026-12-19). Appends reuse CK, so a counter of nonces under one key would repeat as soon as an archive is copied and both copies are appended to, an old trailer is restored, or a write crashes after sealing blobs but before its manifest records the counter. Instead, each sealed record (every blob and every sealed manifest) stores a random 32-octet `salt`, and its key and nonce prefix come from HKDF with the epoch's hash: HKDF-Extract with that salt and the blob or manifest master key, then HKDF-Expand to 32 + 7 octets with info = `"Lysis blob"` or `"Lysis manifest"` followed by the DER of the record's associated data (below). Two records share a key only if two random 256-bit salts collide, so no counter is kept, no state has to survive a crash, and copies of an archive can both be appended to safely. AES-256-GCM-SIV as the default adds a second line of defence if a random generator ever fails. The file lock stays, but only to keep two writers from interleaving records, not for key safety.
-- **Segments** (security review, Ronald, 2026-12-19). A payload is sealed in segments of `segmentSize` plaintext octets (default 1 MiB), using the STREAM construction (Hoang, Reyhanitabar, Rogaway and Vizár, 2015) as age and Tink do: segment *i*'s nonce is the record's 7-octet nonce prefix, a 4-octet big-endian segment counter and one octet that is 1 for the last segment and 0 otherwise. Each segment carries its own 16-octet tag, so a reader checks each segment before it releases a byte of it, never buffers a whole blob, and can't be fed a truncated, reordered or spliced payload. An empty payload is one empty last segment. With 2^32 segments a record can hold 4 PiB, far beyond any single AEAD invocation's limit. `payloadDigest` still covers the stored ciphertext, to catch storage damage before decryption.
+- **A fresh key for every sealed record** (security review, Ronald, 2026-12-19). Appends reuse CK, so a counter of nonces under one key would repeat as soon as an archive is copied and both copies are appended to, an old trailer is restored, or a write crashes after sealing blobs but before its manifest records the counter. Instead, each sealed record (every blob and every sealed manifest) stores a random 32-octet `salt`, and its key and nonce prefix come from HKDF with the epoch's hash: HKDF-Extract with that salt and the blob or manifest master key, then HKDF-Expand to 39 octets with info = `"Lysis blob"` or `"Lysis manifest"` followed by the DER of the record's associated data (below); the first 32 octets are the record's key and the last 7 its nonce prefix. Two records share a key only if two random 256-bit salts collide, so no counter is kept, no state has to survive a crash, and copies of an archive can both be appended to safely. AES-256-GCM-SIV as the default adds a second line of defence if a random generator ever fails. The file lock stays, but only to keep two writers from interleaving records, not for key safety.
+- **Segments** (security review, Ronald, 2026-12-19). A payload is sealed in segments of `segmentSize` plaintext octets (default 1 MiB, allowed from 4 KiB to 16 MiB, so a reader never holds more than 16 MiB of one segment and every AEAD call stays far below its limit), using the STREAM construction (Hoang, Reyhanitabar, Rogaway and Vizár, 2015) as age and Tink do: segment *i*'s nonce is the record's 7-octet nonce prefix, a 4-octet big-endian segment counter and one octet that is 1 for the last segment and 0 otherwise. Each segment carries its own 16-octet tag, so a reader checks each segment before it releases a byte of it, never buffers a whole blob, and can't be fed a truncated, reordered or spliced payload. The framing is canonical: every segment but the last holds exactly `segmentSize` plaintext octets, and the last holds 1 to `segmentSize` octets, or 0 when the payload is empty (then it is the only segment). A reader works out the segment count from the ciphertext length and refuses a length that doesn't fit this, including one that leaves 1 to 15 stray octets, and refuses more than 2^32 segments (at 1 MiB that is 4 PiB). `segmentSize` is in the associated data. `payloadDigest` still covers the stored ciphertext; `lysis verify` checks it, but an extracting reader may skip it for a sealed blob, because each segment's tag already catches damage and checking it would mean a second pass.
 - **Associated data.** Every segment of a sealed record authenticates the DER encoding of a context that is never stored, rebuilt by the reader:
-  - for a blob (`BlobAad`): the record type, the digest of the DER `ArchiveHeader`, the epoch number, the blob key, the codec and the decoded size, so a blob can't be swapped, relabelled or moved into another archive;
-  - for a sealed manifest (`ManifestAad`): the record type, the digest of the DER `ArchiveHeader`, the digest of the epoch's `KeyEpoch` record, the epoch number, the sealed record's own offset, and the offset and record digest of the previous manifest when there is one. That ties the manifest to its header, its epoch's slots, its place in the file and the chain of earlier manifests.
+  - for a blob (`BlobAad`): the record type, the digest of the DER `ArchiveHeader`, the epoch number, the blob key, the codec, the decoded size and the segment size, so a blob can't be swapped, relabelled or moved into another archive;
+  - for a sealed manifest (`ManifestAad`): the record type, the digest of the DER `ArchiveHeader`, the offset and digest of the epoch's `KeyEpoch` record, the epoch number, the segment size, the sealed record's own offset, and the offset and record digest of the previous manifest when there is one. That ties the manifest to its header, its epoch's slots, its place in the file and the chain of earlier manifests.
+  - Digests here use the header's `digestAlgorithm`, and a record's digest covers the whole record, tag and length included, as the trailer's manifest digest does. The sealed manifest names its `KeyEpoch` record's offset, so a reader finds the slots without scanning; there is exactly one `KeyEpoch` per epoch number, and a reader refuses a second.
 - **Manifest.** The whole DER `Manifest` is sealed as one `sealedManifest` record, in segments like a blob. Paths, sizes, times, the dedup index and the chunking parameters are all encrypted.
-- **No silent downgrade to plaintext.** Once a file holds a `KeyEpoch` record, or the reader was given a key or password, a reader refuses a plain `[2] Manifest` as the newest manifest, so an attacker can't strip the encryption by appending an unencrypted manifest. Rolling the whole file back to an older trailer by truncating it can't be detected from the file alone; a caller that needs that guarantee keeps the newest manifest digest elsewhere.
+- **No silent downgrade to plaintext.** A reader that was given a key or password refuses a plain `[2] Manifest` as the newest manifest, so an attacker can't strip the encryption by appending an unencrypted manifest. A reader with no key that finds a plain newest manifest has `lysis verify` walk the records and warn if any `KeyEpoch` came before it. Pointing a new trailer at an older sealed manifest doesn't work either: the newest manifest must end where the trailer starts, and its offset is authenticated, so an old manifest can't be moved there. Truncating the whole file back to an older trailer can't be detected from the file alone; a caller that needs that guarantee keeps the newest manifest digest elsewhere.
 - **Open question: who wrote an append.** Encryption doesn't say who wrote an epoch: anyone with a recipient's encapsulation key can append an epoch, blobs and a sealed manifest that decrypt correctly for that recipient. Signing manifests (for example with ML-DSA and Ed25519) or a reader rule for which epochs to trust is Ronald's decision and isn't designed here yet.
 - **Trailer.** Stays in the clear (the manifest's offset and the digest of the sealed bytes), so a reader can still find the manifest before it has the key.
 
@@ -231,7 +233,7 @@ Section 10.3 notes that the paper's HKDF info doesn't include the parameter set.
   | `owasp-12mib` | 12 MiB (m = 12288 KiB) | 3 | 1 | OWASP Password Storage Cheat Sheet |
 
   The values match both sources as of 2026-12-19. OWASP presents its configurations as five equal-strength minimums; it also lists 9 MiB with 4 iterations and 7 MiB with 5, which could be added as `owasp-9mib` and `owasp-7mib`. Lysis uses a 32-octet salt where RFC 9106 asks for at least 16.
-- **Limits before any work** (security review, Ronald, 2026-12-19). The slot's parameters come from the file, so a reader checks them against limits before deriving anything, and refuses the archive with an error that names the limit: Argon2id memory at most 4 GiB, iterations at most 16 and parallelism at most 64; PBKDF2 iterations at most 10,000,000; at most 256 slots in an epoch and at most 16 password slots; and a KEM ciphertext exactly as long as the slot's KEMs require. The memory limit can be raised for a big machine (`--argon2-max-memory`, `argon2-max-memory` in the config file), never lowered below the default profile's 2 GiB. A reader tries password slots in order and stops at the first that unwraps a CK matching `ckCommitment`. The writer refuses settings beyond the same limits.
+- **Limits before any work** (security review, Ronald, 2026-12-19). The slot's parameters come from the file, so a reader checks them against limits before deriving anything, and refuses the archive with an error that names the limit: Argon2id memory at most 4 GiB, iterations at most 16 and parallelism at most 64; PBKDF2 iterations at most 10,000,000; at most 256 slots in an epoch and at most 16 password slots; a KEM ciphertext exactly as long as the slot's KEMs require; and a total Argon2id budget per open of 64 GiB-iterations (the sum of memory times iterations over the slots it tries), so one file can't make a reader run sixteen maximal derivations. The memory limit and the budget can be raised for a big machine (`--argon2-max-memory`, `--argon2-budget`, and the same keys in the config file), never lowered below what the default profile needs. A reader tries password slots in order and stops at the first that unwraps; `--slot N` tries only that slot. A service that opens untrusted archives with a fixed password should pass `--slot`, because each extra slot gives an attacker one more guess at which password it holds. The writer refuses settings beyond the same limits.
 - **Memory at decryption.** Opening a password slot needs the memory the writer chose. With the default that is 2 GiB of RAM, so a small machine may fail to open an archive written with it. `lysis list` and `lysis extract` show the slot's memory need before they start, and the CLI help says so.
 - **PBKDF2**, optional. It is worth carrying only for deployments that need FIPS 140-3: NIST SP 800-132 approves PBKDF2, and Argon2id isn't approved. It isn't memory-hard, so it is much weaker against GPU guessing; if used, it should require HMAC-SHA-256 with at least 600,000 iterations. It already has a standard OID, so supporting it costs little. I suggest leaving it out of the defaults and the CLI help, and keeping only the decoder.
 - The CLI reads passwords from the terminal or a file descriptor, never from the command line, where other users could see them.
@@ -240,9 +242,9 @@ Section 10.3 notes that the paper's HKDF info doesn't include the parameter set.
 
 - `Options::encryption: Option<Encryption>`, holding recipients (encapsulation keys), password specs (password plus an `Argon2Profile` or explicit Argon2id parameters) and the AEAD.
 - `lysis keygen [--pq ml-kem-768|ml-kem-1024|none] [--trad x25519|x448|p256|p521|none] [--hash sha2-256|...|sha3-512] -o NAME` writes `NAME.lyspub` and `NAME.lyskey`.
-- `lysis create --recipient NAME.lyspub ...` (repeatable), `--password`, `--argon2-profile rfc9106-high-memory|rfc9106-balanced|owasp-minimum|owasp-46mib|owasp-12mib`, `--argon2-memory`, `--argon2-iterations`, `--argon2-parallelism` (these override the profile), `--aead aes-256-gcm-siv|aes-256-gcm|chacha20-poly1305` (GCM-SIV by default).
+- `lysis create --recipient NAME.lyspub ...` (repeatable), `--password`, `--argon2-profile rfc9106-high-memory|rfc9106-balanced|owasp-minimum|owasp-46mib|owasp-12mib`, `--argon2-memory`, `--argon2-iterations`, `--argon2-parallelism` (these override the profile), `--aead aes-256-gcm-siv|aes-256-gcm|chacha20-poly1305` (GCM-SIV by default; with AES-256-GCM or ChaCha20-Poly1305, a machine whose random generator repeats, such as a cloned virtual machine, can reuse a nonce, which GCM-SIV makes harmless).
 - `lysis extract|list|verify --key NAME.lyskey` or `--password`.
-- `lysis add-slot` and `lysis remove-slot` rewrite only the key slots of the current epoch (CK is unchanged, so this doesn't touch the data).
+- `lysis add-slot` and `lysis remove-slot`: still to be decided. The file is append-only, so they can't rewrite an epoch's slots in place, there is one `KeyEpoch` per epoch number, and a removed recipient who kept CK can still read that epoch. The likely shape is that a slot change starts a new epoch with a fresh CK; that is Ronald's call.
 
 ## Round-trip check
 
@@ -350,7 +352,8 @@ Sealing ::= SEQUENCE {
     epoch        INTEGER (0..MAX),
     salt         OCTET STRING (SIZE (32)),   -- random per record; with the blob master key
                                              -- it gives the record's key and nonce prefix
-    segmentSize  [0] INTEGER (1..MAX) DEFAULT 1048576  -- plaintext octets per segment
+    segmentSize  [0] INTEGER (4096..16777216) DEFAULT 1048576  -- plaintext octets
+                                             -- per segment
 }
 
 -- How to rebuild one distinct original file.
@@ -407,8 +410,8 @@ KeyEpoch ::= SEQUENCE {
     hash         [0] AlgorithmIdentifier OPTIONAL,
                                          -- for the CK subkeys, password KEKs and keyed
                                          -- digests; absent = the header's digestAlgorithm
-    ckCommitment OCTET STRING (SIZE (32)),  -- HKDF-Expand(CK, "Lysis CK commitment" ||
-                                         -- DER(header) || epoch); checked after unwrapping
+    ckCommitment OCTET STRING (SIZE (32)),  -- HKDF-Expand(PRK, "Lysis CK commitment" ||
+                                         -- DER(CommitmentContext)); checked after unwrapping
     slots        SEQUENCE SIZE (1..256) OF KeySlot  -- at most 16 of them password slots
 }
 
@@ -487,29 +490,41 @@ AlgorithmIdentifier ::= SEQUENCE {
 
 -- A sealed DER value: the plaintext is the DER encoding of a Manifest.
 Sealed ::= SEQUENCE {
-    epoch        INTEGER (0..MAX),
-    salt         OCTET STRING (SIZE (32)),   -- random per record, as in Sealing
-    segmentSize  [0] INTEGER (1..MAX) DEFAULT 1048576,
-    ciphertext   OCTET STRING                -- STREAM segments, each with its tag
+    epoch           INTEGER (0..MAX),
+    keyEpochOffset  INTEGER (0..MAX),        -- of the epoch's [4] KeyEpoch record
+    salt            OCTET STRING (SIZE (32)),  -- random per record, as in Sealing
+    segmentSize     [0] INTEGER (4096..16777216) DEFAULT 1048576,
+    ciphertext      OCTET STRING             -- STREAM segments, each with its tag
+}
+
+-- Never stored: follows "Lysis CK commitment" in the HKDF info.
+CommitmentContext ::= SEQUENCE {
+    header  ArchiveHeader,                   -- exactly as encoded in the archive
+    epoch   INTEGER (0..MAX)
 }
 
 -- Never stored: the associated data of every segment of a sealed blob, and
--- (after the record type) part of the HKDF info for its key.
+-- what follows "Lysis blob" in the HKDF info for its key. Digests here use the
+-- header's digestAlgorithm and cover whole records, tag and length included.
 BlobAad ::= SEQUENCE {
     recordType   INTEGER,                    -- 1, the blob's LysisRecord tag
     headerDigest Digest,                     -- of the DER ArchiveHeader
     epoch        INTEGER (0..MAX),
     key          Digest,
     codec        CodecInfo,
-    decodedSize  INTEGER (0..MAX)
+    decodedSize  INTEGER (0..MAX),
+    segmentSize  INTEGER (4096..16777216)    -- always written out here
 }
 
--- Never stored: the associated data of every segment of a sealed manifest.
+-- Never stored: the associated data of every segment of a sealed manifest,
+-- and what follows "Lysis manifest" in the HKDF info for its key.
 ManifestAad ::= SEQUENCE {
     recordType      INTEGER,                 -- 5, the sealed manifest's LysisRecord tag
     headerDigest    Digest,                  -- of the DER ArchiveHeader
+    keyEpochOffset  INTEGER (0..MAX),
     keyEpochDigest  Digest,                  -- of the epoch's [4] KeyEpoch record
     epoch           INTEGER (0..MAX),
+    segmentSize     INTEGER (4096..16777216),  -- always written out here
     offset          INTEGER (0..MAX),        -- of this sealed manifest record
     previous        [0] SEQUENCE {
         offset  INTEGER (0..MAX),            -- of the previous manifest record
