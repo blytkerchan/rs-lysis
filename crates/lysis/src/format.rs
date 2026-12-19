@@ -357,40 +357,67 @@ pub struct Manifest {
     pub files: Vec<FileEntry>,
 }
 
-/// The last record: where the newest manifest is.
+/// The last record: where the newest manifest is. A reader finds it from the
+/// file's last two octets, which are the content of `trailer_length`.
 #[derive(Clone, Debug, Eq, PartialEq, Sequence)]
 pub struct Trailer {
-    /// `id-lysis-archive` again.
+    /// `id-lysis-archive` again: the trailer's magic number.
     pub format_id: ObjectIdentifier,
     /// Big-endian u64 offset of the manifest record.
     pub manifest_offset: OctetString,
     /// Digest of the manifest record's bytes.
     pub manifest_digest: Digest,
+    /// Big-endian CRC-32 (IEEE) of the DER of the three fields above.
+    pub check: OctetString,
+    /// Big-endian u16 length of the whole trailer record, tag and length
+    /// octets included. Always the file's last two octets.
+    pub trailer_length: OctetString,
 }
 
 impl Trailer {
-    /// A trailer pointing at `offset`.
+    /// The CRC-32 the `check` field must hold.
+    ///
+    /// # Errors
+    /// If DER encoding fails.
+    pub fn compute_check(&self) -> der::Result<[u8; 4]> {
+        let mut v = Vec::new();
+        self.format_id.encode_to_vec(&mut v)?;
+        self.manifest_offset.encode_to_vec(&mut v)?;
+        self.manifest_digest.encode_to_vec(&mut v)?;
+        Ok(crc32fast::hash(&v).to_be_bytes())
+    }
+
+    /// The complete trailer record for a manifest at `offset`.
+    ///
+    /// # Errors
+    /// If DER encoding fails, or the digest is so long that the trailer
+    /// wouldn't fit its two-octet length.
     ///
     /// # Panics
-    /// Never: eight octets always fit.
-    #[must_use]
-    pub fn new(offset: u64, manifest_digest: Digest) -> Self {
-        Self {
+    /// Never: the fixed-size fields always fit.
+    pub fn record(offset: u64, manifest_digest: Digest) -> crate::Result<Vec<u8>> {
+        let mut t = Self {
             format_id: ID_LYSIS_ARCHIVE,
             manifest_offset: OctetString::new(offset.to_be_bytes().to_vec())
                 .expect("eight octets fit"),
             manifest_digest,
-        }
+            check: OctetString::new(vec![0; 4]).expect("four octets fit"),
+            trailer_length: OctetString::new(vec![0; 2]).expect("two octets fit"),
+        };
+        t.check = OctetString::new(t.compute_check()?.to_vec()).expect("four octets fit");
+        // The record's length doesn't depend on the value of trailer_length.
+        let len = encode_record(RecordKind::Trailer, &t)?.len();
+        let len = u16::try_from(len)
+            .map_err(|_| crate::Error::Usage("the trailer would exceed 64 KiB".into()))?;
+        t.trailer_length = OctetString::new(len.to_be_bytes().to_vec()).expect("two octets fit");
+        Ok(encode_record(RecordKind::Trailer, &t)?)
     }
 
     /// The manifest offset.
     ///
     /// # Errors
-    /// `Format` when the offset isn't eight octets or the format id is wrong.
+    /// `Format` when the offset isn't eight octets.
     pub fn offset(&self) -> crate::Result<u64> {
-        if self.format_id != ID_LYSIS_ARCHIVE {
-            return crate::error::format_err("trailer does not carry id-lysis-archive");
-        }
         let bytes: [u8; 8] = self
             .manifest_offset
             .as_bytes()
@@ -590,12 +617,32 @@ mod tests {
     #[test]
     fn the_trailer_has_a_fixed_size_per_hash() {
         for hash in HashAlgorithm::ALL {
-            let a = Trailer::new(0, Digest::of(hash, b"a"));
-            let b = Trailer::new(u64::MAX, Digest::of(hash, b"b"));
-            let ea = encode_record(RecordKind::Trailer, &a).expect("encodes");
-            let eb = encode_record(RecordKind::Trailer, &b).expect("encodes");
+            let ea = Trailer::record(0, Digest::of(hash, b"a")).expect("encodes");
+            let eb = Trailer::record(u64::MAX, Digest::of(hash, b"b")).expect("encodes");
             assert_eq!(ea.len(), eb.len(), "{hash:?}");
         }
+    }
+
+    #[test]
+    fn the_last_two_octets_are_the_trailer_length() {
+        for hash in HashAlgorithm::ALL {
+            let rec = Trailer::record(1234, Digest::of(hash, b"m")).expect("encodes");
+            let n = u16::from_be_bytes([rec[rec.len() - 2], rec[rec.len() - 1]]);
+            assert_eq!(usize::from(n), rec.len(), "{hash:?}");
+        }
+    }
+
+    #[test]
+    fn the_check_covers_the_offset() {
+        let rec = Trailer::record(1234, Digest::of(HashAlgorithm::Sha2_256, b"m")).expect("rec");
+        let t = Trailer::from_der(&rec[2..]).expect("decodes");
+        assert_eq!(t.check.as_bytes(), t.compute_check().expect("crc"));
+        let mut other = t.clone();
+        other.manifest_offset = OctetString::new(1235_u64.to_be_bytes().to_vec()).expect("8");
+        assert_ne!(
+            other.compute_check().expect("crc"),
+            t.compute_check().expect("crc")
+        );
     }
 
     #[test]
@@ -672,14 +719,19 @@ mod tests {
     }
 
     #[test]
-    fn a_trailer_checks_its_format_id_and_offset_width() {
+    fn a_trailer_checks_its_offset_width() {
         let d = Digest::of(HashAlgorithm::Sha2_256, b"m");
-        let mut t = Trailer::new(7, d);
+        let rec = Trailer::record(7, d).expect("record");
+        let mut t = Trailer::from_der(&rec[2..]).expect("decode");
         assert_eq!(t.offset().expect("offset"), 7);
         t.manifest_offset = OctetString::new(vec![0; 4]).expect("octets");
         assert!(t.offset().is_err());
-        t.format_id = ID_LYSIS_PUBLIC_KEY;
-        assert!(t.offset().is_err());
+    }
+
+    #[test]
+    fn a_trailer_too_large_for_its_length_field_is_refused() {
+        let d = Digest::from_bytes(HashAlgorithm::Sha2_256, vec![0; 70_000]);
+        assert!(Trailer::record(0, d).is_err());
     }
 
     #[test]

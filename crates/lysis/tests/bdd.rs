@@ -6,7 +6,7 @@ use std::io::{Cursor, Read, Seek, SeekFrom};
 use cucumber::{World, given, then, when};
 use der::asn1::GeneralizedTime;
 use lysis::HashAlgorithm;
-use lysis::container::{ContainerReader, ContainerWriter, walk_records};
+use lysis::container::{ContainerReader, ContainerWriter, TrailerInfo, read_trailer, walk_records};
 use lysis::format::{
     ArchiveHeader, Codec, CodecInfo, Content, Digest, FileEntry, Manifest, RecordKind, Trailer,
     VERSION_V1, encode_record,
@@ -21,6 +21,28 @@ struct LibWorld {
     archive: Vec<u8>,
     before_append: Vec<u8>,
     error: Option<String>,
+    trailer: Option<TrailerInfo>,
+    bytes_read: u64,
+}
+
+/// A reader that counts the bytes it hands out.
+struct Counting<R> {
+    inner: R,
+    count: u64,
+}
+
+impl<R: Read> Read for Counting<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.count += n as u64;
+        Ok(n)
+    }
+}
+
+impl<R: Seek> Seek for Counting<R> {
+    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+        self.inner.seek(pos)
+    }
 }
 
 fn hash_named(name: &str) -> HashAlgorithm {
@@ -314,8 +336,7 @@ fn archive_with_path(world: &mut LibWorld, path: String) {
     let rec = encode_record(RecordKind::Manifest, &m).expect("manifest");
     let mut bytes = world.archive[..usize::try_from(offset).expect("small")].to_vec();
     bytes.extend(&rec);
-    let trailer = Trailer::new(offset, Digest::of(hash, &rec));
-    bytes.extend(encode_record(RecordKind::Trailer, &trailer).expect("trailer"));
+    bytes.extend(Trailer::record(offset, Digest::of(hash, &rec)).expect("trailer"));
     world.archive = bytes;
 }
 
@@ -354,6 +375,77 @@ fn store_under_wrong_key(world: &mut LibWorld, data: String, other: String) {
         )
         .err()
         .map(|e| e.to_string());
+}
+
+#[when("I read only the trailer")]
+fn read_only_trailer(world: &mut LibWorld) {
+    let mut r = Counting {
+        inner: Cursor::new(world.archive.clone()),
+        count: 0,
+    };
+    world.trailer = Some(read_trailer(&mut r).expect("trailer"));
+    world.bytes_read = r.count;
+}
+
+#[then("the trailer points at the manifest")]
+fn trailer_points_at_manifest(world: &mut LibWorld) {
+    let t = world.trailer.as_ref().expect("no trailer read");
+    let r = ContainerReader::open(Cursor::new(world.archive.clone())).expect("open");
+    assert_eq!(t.manifest_offset, r.manifest_offset());
+    assert_eq!(t.trailer_offset + t.trailer_len, world.archive.len() as u64);
+}
+
+#[then(expr = "no more than {int} bytes plus the trailer were read")]
+fn bytes_read_bound(world: &mut LibWorld, extra: u64) {
+    let t = world.trailer.as_ref().expect("no trailer read");
+    assert!(
+        world.bytes_read <= extra + t.trailer_len,
+        "read {} bytes for a {}-byte trailer",
+        world.bytes_read,
+        t.trailer_len
+    );
+}
+
+#[when("the last byte of the archive is cut off")]
+fn cut_last_byte(world: &mut LibWorld) {
+    world.archive.pop();
+}
+
+#[then("opening the archive fails because it has no valid trailer")]
+fn fails_no_trailer(world: &mut LibWorld) {
+    let err = ContainerReader::open(Cursor::new(world.archive.clone())).expect_err("must fail");
+    assert!(matches!(err, lysis::Error::Format(_)), "got {err}");
+    assert!(err.to_string().contains("trailer"), "got {err}");
+}
+
+#[when("one byte of the trailer's manifest offset is changed")]
+fn damage_trailer_offset(world: &mut LibWorld) {
+    let t = read_trailer(&mut Cursor::new(world.archive.clone())).expect("trailer");
+    let off = usize::try_from(t.trailer_offset).expect("fits");
+    // The offset is the first 8-octet OCTET STRING in the trailer: 04 08 <8 octets>.
+    let rel = world.archive[off..]
+        .windows(2)
+        .position(|w| w == [0x04, 0x08])
+        .expect("offset field");
+    world.archive[off + rel + 2 + 7] ^= 0x01;
+}
+
+#[then("opening the archive fails with a trailer checksum mismatch")]
+fn fails_trailer_checksum(world: &mut LibWorld) {
+    let err = ContainerReader::open(Cursor::new(world.archive.clone())).expect_err("must fail");
+    assert!(
+        matches!(&err, lysis::Error::DigestMismatch(m) if m.contains("trailer")),
+        "got {err}"
+    );
+}
+
+#[given(expr = "an archive holding {string} with {int} bytes")]
+fn archive_with_size(world: &mut LibWorld, path: String, size: usize) {
+    let data: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+    let mut w = ContainerWriter::create(Cursor::new(Vec::new()), &header(HashAlgorithm::default()))
+        .expect("create");
+    add_stored(&mut w, &path, &data);
+    world.archive = w.finish().expect("finish").into_inner();
 }
 
 #[tokio::main]

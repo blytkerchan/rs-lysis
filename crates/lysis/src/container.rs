@@ -9,8 +9,8 @@ use der::{Decode, Encode, Reader, SliceReader, Tag};
 
 use crate::error::{Error, Result, format_err};
 use crate::format::{
-    ArchiveHeader, BlobLocation, Codec, CodecInfo, Content, Digest, FileEntry, Manifest,
-    RecordKind, Trailer, encode_length, encode_record, wrap_record,
+    ArchiveHeader, BlobLocation, Codec, CodecInfo, Content, Digest, FileEntry, ID_LYSIS_ARCHIVE,
+    Manifest, RecordKind, Trailer, encode_length, encode_record, wrap_record,
 };
 use crate::hash::HashAlgorithm;
 
@@ -44,6 +44,79 @@ pub struct RecordSpan {
     pub offset: u64,
     /// Total length including tag and length octets.
     pub len: u64,
+}
+
+/// Where the trailer is and what it says, read from the end of the file.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TrailerInfo {
+    /// Offset of the trailer record.
+    pub trailer_offset: u64,
+    /// Length of the trailer record.
+    pub trailer_len: u64,
+    /// Offset of the newest manifest record.
+    pub manifest_offset: u64,
+    /// Digest of the manifest record.
+    pub manifest_digest: Digest,
+}
+
+/// Largest trailer record a reader accepts.
+const MAX_TRAILER_RECORD: u64 = 1024;
+
+fn no_trailer<T>() -> Result<T> {
+    format_err("no valid trailer at the end of the file: truncated, or not a Lysis archive")
+}
+
+/// Read only the trailer: its length from the file's last two octets, then
+/// the record itself. Nothing else in the file is read.
+///
+/// # Errors
+/// `Format` when the end of the file isn't a Lysis trailer (a truncated file
+/// ends up here), `DigestMismatch` when the trailer's checksum is wrong.
+pub fn read_trailer(r: &mut (impl Read + Seek)) -> Result<TrailerInfo> {
+    read_trailer_dyn(r)
+}
+
+fn read_trailer_dyn(r: &mut dyn ReadSeek) -> Result<TrailerInfo> {
+    let end = r.seek(SeekFrom::End(0))?;
+    if end < 2 {
+        return no_trailer();
+    }
+    r.seek(SeekFrom::End(-2))?;
+    let mut len = [0u8; 2];
+    r.read_exact(&mut len)?;
+    let n = u64::from(u16::from_be_bytes(len));
+    if !(4..=MAX_TRAILER_RECORD).contains(&n) || n > end {
+        return no_trailer();
+    }
+    let trailer_offset = end - n;
+    r.seek(SeekFrom::Start(trailer_offset))?;
+    let mut rec = vec![0u8; usize::try_from(n).expect("at most 1024")];
+    r.read_exact(&mut rec)?;
+    let Ok(Some((kind, hdr, body))) = read_record_header(&mut rec.as_slice()) else {
+        return no_trailer();
+    };
+    if kind != RecordKind::Trailer || hdr.checked_add(body) != Some(n) {
+        return no_trailer();
+    }
+    let Ok(t) = Trailer::from_der(&rec[usize::try_from(hdr).expect("small")..]) else {
+        return no_trailer();
+    };
+    if t.format_id != ID_LYSIS_ARCHIVE || t.trailer_length.as_bytes() != len {
+        return no_trailer();
+    }
+    if t.check.as_bytes() != t.compute_check()? {
+        return Err(Error::DigestMismatch("trailer checksum".into()));
+    }
+    let manifest_offset = t.offset()?;
+    if manifest_offset >= trailer_offset {
+        return format_err("trailer points past itself");
+    }
+    Ok(TrailerInfo {
+        trailer_offset,
+        trailer_len: n,
+        manifest_offset,
+        manifest_digest: t.manifest_digest,
+    })
 }
 
 /// What a blob record says about its payload.
@@ -125,12 +198,6 @@ fn walk_records_up_to(r: &mut dyn ReadSeek, max: usize) -> Result<Vec<RecordSpan
         r.seek(SeekFrom::Start(offset))?;
     }
     Ok(spans)
-}
-
-/// Length of the trailer record for an archive that uses `hash`.
-fn trailer_len(hash: HashAlgorithm) -> Result<u64> {
-    let t = Trailer::new(0, Digest::from_bytes(hash, vec![0; hash.output_len()]));
-    Ok(encode_record(RecordKind::Trailer, &t)?.len() as u64)
 }
 
 /// Read the identifier and length octets of the record of `kind` at
@@ -283,21 +350,13 @@ impl ReaderState {
             _ => Error::Der(e),
         })?;
         let hash = header.digest_algorithm;
-        let tlen = trailer_len(hash)?;
-        let tstart = end
-            .checked_sub(tlen)
-            .ok_or_else(|| Error::Format("file too short for a trailer".into()))?;
-        let (thdr, tlen_found) = read_record_head_at(inner, tstart, RecordKind::Trailer)?;
-        if thdr + tlen_found != tlen {
-            return format_err("the trailer has the wrong length");
-        }
-        let tvalue = read_value(inner, tlen_found)?;
-        let trailer = Trailer::from_der(&tvalue)?;
+        let trailer = read_trailer_dyn(inner)?;
         trailer
             .manifest_digest
             .check(hash, "the trailer's manifest digest")?;
-        let manifest_offset = trailer.offset()?;
-        if manifest_offset < header_end || manifest_offset >= tstart {
+        let manifest_offset = trailer.manifest_offset;
+        let tstart = trailer.trailer_offset;
+        if manifest_offset < header_end {
             return format_err("the trailer points outside the file's records");
         }
         let (mhdr, mlen) = read_record_head_at(inner, manifest_offset, RecordKind::Manifest)?;
@@ -661,8 +720,7 @@ impl WriterState {
         }
         let manifest_offset = self.pos;
         out.write_all(&rec)?;
-        let trailer = Trailer::new(manifest_offset, Digest::of(self.hash, &rec));
-        let trec = encode_record(RecordKind::Trailer, &trailer)?;
+        let trec = Trailer::record(manifest_offset, Digest::of(self.hash, &rec))?;
         out.write_all(&trec)?;
         out.flush()?;
         Ok(())
@@ -1147,8 +1205,7 @@ mod tests {
         let rec = encode_record(RecordKind::Manifest, &m).expect("manifest");
         let mut out = bytes[..usize::try_from(offset).expect("small")].to_vec();
         out.extend(&rec);
-        let t = Trailer::new(offset, Digest::of(hash, &rec));
-        out.extend(encode_record(RecordKind::Trailer, &t).expect("trailer"));
+        out.extend(Trailer::record(offset, Digest::of(hash, &rec)).expect("trailer"));
         out
     }
 
@@ -1225,10 +1282,12 @@ mod tests {
         let bytes = sample(HashAlgorithm::Sha2_256);
         let r = ContainerReader::open(Cursor::new(bytes.clone())).expect("open");
         let moffset = usize::try_from(r.manifest_offset()).expect("small");
-        let tlen = usize::try_from(trailer_len(HashAlgorithm::Sha2_256).expect("len")).expect("s");
-        let mut out = bytes[..bytes.len() - tlen].to_vec();
-        let t = Trailer::new(1, Digest::of(HashAlgorithm::Sha2_256, &bytes[moffset..]));
-        out.extend(encode_record(RecordKind::Trailer, &t).expect("trailer"));
+        let tstart = read_trailer(&mut Cursor::new(bytes.clone()))
+            .expect("trailer")
+            .trailer_offset;
+        let mut out = bytes[..usize::try_from(tstart).expect("small")].to_vec();
+        let digest = Digest::of(HashAlgorithm::Sha2_256, &bytes[moffset..]);
+        out.extend(Trailer::record(1, digest).expect("trailer"));
         assert!(open_err(out).contains("outside"));
     }
 
@@ -1475,27 +1534,29 @@ mod tests {
         let mut h = header(HashAlgorithm::Sha3_512);
         h.tool = None;
         let rec = encode_record(RecordKind::ArchiveHeader, &h).expect("header");
-        assert!(open_err(rec).contains("too short"));
+        assert!(open_err(rec).contains("no valid trailer"));
     }
 
     #[test]
     fn a_trailer_with_the_wrong_length_is_refused() {
         let mut bytes = sample(HashAlgorithm::Sha2_256);
-        let tlen = usize::try_from(trailer_len(HashAlgorithm::Sha2_256).expect("len")).expect("s");
-        let at = bytes.len() - tlen + 1;
+        let tstart = read_trailer(&mut Cursor::new(bytes.clone()))
+            .expect("trailer")
+            .trailer_offset;
+        let at = usize::try_from(tstart).expect("small") + 1;
         bytes[at] -= 1;
-        assert!(open_err(bytes).contains("wrong length"));
+        assert!(open_err(bytes).contains("no valid trailer"));
     }
 
     #[test]
     fn a_trailer_pointing_at_itself_is_refused() {
         let bytes = sample(HashAlgorithm::Sha2_256);
-        let tlen = usize::try_from(trailer_len(HashAlgorithm::Sha2_256).expect("len")).expect("s");
-        let tstart = bytes.len() - tlen;
-        let mut out = bytes[..tstart].to_vec();
-        let t = Trailer::new(tstart as u64, Digest::of(HashAlgorithm::Sha2_256, b"x"));
-        out.extend(encode_record(RecordKind::Trailer, &t).expect("trailer"));
-        assert!(open_err(out).contains("outside"));
+        let tstart = read_trailer(&mut Cursor::new(bytes.clone()))
+            .expect("trailer")
+            .trailer_offset;
+        let mut out = bytes[..usize::try_from(tstart).expect("small")].to_vec();
+        out.extend(Trailer::record(tstart, Digest::of(HashAlgorithm::Sha2_256, b"x")).expect("t"));
+        assert!(open_err(out).contains("past itself"));
     }
 
     #[test]
@@ -1697,6 +1758,64 @@ mod tests {
         buf.extend(encode_length(wrong_size.len() as u64 + 5));
         buf.extend(&wrong_size);
         assert!(parse_blob_prefix(&buf, buf.len() as u64 + 5, h).is_err());
+    }
+
+    #[test]
+    fn the_trailer_is_read_from_the_end_alone() {
+        let bytes = sample(HashAlgorithm::Sha3_384);
+        let t = read_trailer(&mut Cursor::new(bytes.clone())).expect("trailer");
+        assert_eq!(t.trailer_offset + t.trailer_len, bytes.len() as u64);
+        let r = ContainerReader::open(Cursor::new(bytes)).expect("open");
+        assert_eq!(t.manifest_offset, r.manifest_offset());
+    }
+
+    #[test]
+    fn short_or_foreign_files_have_no_trailer() {
+        for bytes in [
+            vec![],
+            vec![0x01],
+            vec![0xff, 0xff],
+            b"not a lysis file at all".to_vec(),
+        ] {
+            assert!(
+                matches!(read_trailer(&mut Cursor::new(bytes)), Err(Error::Format(_))),
+                "should have no trailer"
+            );
+        }
+    }
+
+    #[test]
+    fn endings_that_are_not_a_trailer_record_are_refused() {
+        for tail in [
+            [0x01, 0x02, 0x00, 0x04],
+            [0xa3, 0x80, 0x00, 0x04],
+            [0xa2, 0x02, 0x00, 0x04],
+            [0xa3, 0x01, 0x00, 0x04],
+            [0xa3, 0x02, 0x00, 0x04],
+        ] {
+            let mut bytes = b"padding".to_vec();
+            bytes.extend(tail);
+            let err = read_trailer(&mut Cursor::new(bytes)).expect_err("not a trailer");
+            assert!(
+                err.to_string().contains("no valid trailer"),
+                "{tail:02x?}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_trailer_for_another_file_type_is_refused() {
+        let mut bytes = sample(HashAlgorithm::Sha2_256);
+        let t = read_trailer(&mut Cursor::new(bytes.clone())).expect("trailer");
+        let oid = crate::format::ID_LYSIS_ARCHIVE.as_bytes();
+        let start = usize::try_from(t.trailer_offset).expect("small");
+        let at = start
+            + bytes[start..]
+                .windows(oid.len())
+                .position(|w| w == oid)
+                .expect("oid");
+        bytes[at + oid.len() - 1] = 0x02;
+        assert!(open_err(bytes).contains("no valid trailer"));
     }
 
     #[test]
