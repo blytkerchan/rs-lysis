@@ -38,6 +38,40 @@ Planned CLI (thin, one flag per option):
 - `--hash sha2-256|sha2-384|sha2-512|sha3-256|sha3-384|sha3-512`, default `sha2-256`. Only `create` takes it; adding to an existing archive uses the hash in its header.
 - `--no-chunking`, `--chunk-threshold <size>`, `--chunk-min <size>`, `--chunk-avg <size>`, `--chunk-max <size>` (sizes take KiB/MiB suffixes).
 
+### CLI configuration file
+
+Decided by Ronald (2026-12-19): the CLI takes a YAML config file, and each layer overrides the one before it.
+
+- **Precedence.** Built-in defaults, then the config file, then command-line arguments. Each setting comes from the highest layer that sets it. A list setting (`exclude-codec`, `recipient`) set in a higher layer replaces the lower one instead of adding to it, so the command line can always state exactly what a run uses.
+- **Where the file is.** The first of these that applies:
+  1. `--config <file>`.
+  2. `LYSIS_CONFIG=<file>`.
+  3. `LYSIS_HOME=<dir>`, read as `<dir>/config.yml`. `LYSIS_HOME` is also where later per-user files (such as key files) would go.
+  4. `~/.lysis/config.yml` (on Windows, `%USERPROFILE%\.lysis\config.yml`).
+
+  A file named by `--config` or `LYSIS_CONFIG` must exist. The default file may be missing, in which case only defaults and arguments apply. `--no-config` skips the file entirely, for scripts that must not depend on a user's settings.
+- **Format.** Keys use the long flag names, so the file and the command line read the same:
+
+  ```yaml
+  hash: sha2-256
+  exclude-codec: [openzl]
+  experimental-margin: 10
+  chunking:
+    enabled: true
+    threshold: 4MiB
+    min: 256KiB
+    avg: 1MiB
+    max: 4MiB
+  aead: aes-256-gcm
+  argon2-profile: rfc9106-high-memory
+  recipient: [~/.lysis/backup.lyspub]
+  ```
+
+- **Strict.** An unknown key or a wrong type is an error that names the file and the line, so a typo can't silently fall back to a default. Passwords never go in the file; they come from the terminal or a file descriptor as before.
+- **Seeing the result.** `lysis config` prints the settings a run would use and which layer each one came from.
+- **Only the CLI reads it.** The library still takes `Options`; `lysis-cli` builds them from the three layers. Software that embeds the library is unaffected.
+- **Crates.** `serde-saphyr` 3.1.0 for YAML (MIT or Apache-2.0, `rust-version` 1.89, maintained; `serde_yaml` is deprecated and `serde_yml` is unmaintained), with `serde` derive. The home directory comes from `std::env::home_dir`.
+
 ## Pipeline
 
 For each input file:
@@ -227,7 +261,7 @@ Section 10.3 notes that the paper's HKDF info doesn't include the parameter set.
 
 ### ASN.1 module
 
-The format identifier sits under Vlinder Software's IANA Private Enterprise Number, 49974: `.1` for general, `.0` for file formats, `.1` for Lysis, so `id-lysis` is `1.3.6.1.4.1.49974.1.0.1`. This identifier is permanent: the format version is carried in `ArchiveHeader.version` (default v1, encoded as 0), so a new format version never needs a new OID. Algorithms sit under a separate security arc: `.0` for security, `.0.1` for algorithms, so the PQT KEM (`pqt-kem`) is `1.3.6.1.4.1.49974.0.1.1`, Argon2id is `1.3.6.1.4.1.49974.0.1.2` and AES-256-GCM-SIV is `1.3.6.1.4.1.49974.0.1.3` (decided, Ronald, 2026-12-19).
+The format identifier sits under Vlinder Software's IANA Private Enterprise Number, 49974: `.1` for general, `.0` for file formats, `.1` for Lysis, so `id-lysis` is `1.3.6.1.4.1.49974.1.0.1`. Under it, `id-lysis-fileFormat` (`.0`) holds the file types (Ronald, 2026-12-19): `.1` the archive (`id-lysis-archive`, `1.3.6.1.4.1.49974.1.0.1.0.1`), `.2` the public key file and `.3` the private key file. The archive's identifier is permanent: the format version is carried in `ArchiveHeader.version` (default v1, encoded as 0), so a new format version never needs a new OID. Algorithms sit under a separate security arc: `.0` for security, `.0.1` for algorithms, so the PQT KEM (`pqt-kem`) is `1.3.6.1.4.1.49974.0.1.1`, Argon2id is `1.3.6.1.4.1.49974.0.1.2` and AES-256-GCM-SIV is `1.3.6.1.4.1.49974.0.1.3` (decided, Ronald, 2026-12-19).
 
 ```asn1
 Lysis-Format-1 DEFINITIONS EXPLICIT TAGS ::= BEGIN
@@ -239,6 +273,11 @@ id-vlinder OBJECT IDENTIFIER ::=
 id-vlinder-general     OBJECT IDENTIFIER ::= { id-vlinder 1 }
 id-vlinder-fileformat  OBJECT IDENTIFIER ::= { id-vlinder-general 0 }
 id-lysis               OBJECT IDENTIFIER ::= { id-vlinder-fileformat 1 }
+-- Lysis file types (Ronald, 2026-12-19)
+id-lysis-fileFormat    OBJECT IDENTIFIER ::= { id-lysis 0 }
+id-lysis-archive       OBJECT IDENTIFIER ::= { id-lysis-fileFormat 1 }  -- .lys
+id-lysis-publicKey     OBJECT IDENTIFIER ::= { id-lysis-fileFormat 2 }  -- .lyspub
+id-lysis-privateKey    OBJECT IDENTIFIER ::= { id-lysis-fileFormat 3 }  -- .lyskey
 
 -- Security arc (decided): .0 security, .0.1 algorithms
 id-vlinder-security    OBJECT IDENTIFIER ::= { id-vlinder 0 }
@@ -264,7 +303,7 @@ LysisRecord ::= CHOICE {
 }
 
 ArchiveHeader ::= SEQUENCE {
-    formatId         OBJECT IDENTIFIER,   -- id-lysis; acts as the magic number
+    formatId         OBJECT IDENTIFIER,   -- id-lysis-archive; acts as the magic number
     version          [0] Version DEFAULT v1,  -- v1 archives omit it (DER)
     digestAlgorithm  AlgorithmIdentifier DEFAULT sha256Identifier,
                                          -- the archive's hash; omitted when SHA-2-256. Plain
@@ -337,7 +376,7 @@ Manifest ::= SEQUENCE {
 -- Always the last record. Its size depends only on the header's digestAlgorithm,
 -- so a reader that has read the header knows how many bytes to read from the end.
 Trailer ::= SEQUENCE {
-    formatId        OBJECT IDENTIFIER,   -- id-lysis again, to confirm the trailer
+    formatId        OBJECT IDENTIFIER,   -- id-lysis-archive again, to confirm the trailer
     manifestOffset  OCTET STRING (SIZE (8)),  -- big-endian u64; fixed size on purpose
     manifestDigest  Digest
 }
@@ -363,7 +402,8 @@ KeySlot ::= CHOICE {
 
 RecipientSlot ::= SEQUENCE {
     kem            PqtKemParams,
-    recipientId    Digest,               -- of the recipient's encapsulation key
+    recipientId    Digest,               -- of the recipient's encapsulation key, made with
+                                         -- the slot's PqtKemParams.sha
     salt           OCTET STRING (SIZE (32)),  -- HKDF-Extract salt in Combine
     kemCiphertext  OCTET STRING,         -- PQ ciphertext || traditional ciphertext
     wrappedKey     OCTET STRING (SIZE (40))  -- AES-256 Key Wrap of CK under the KEK
@@ -378,7 +418,9 @@ PqtKemParams ::= SEQUENCE {
 
 KemMode ::= CHOICE {
     pqOnly           [0] AlgorithmIdentifier,  -- id-alg-ml-kem-768 / -1024
-    traditionalOnly  [1] AlgorithmIdentifier,  -- id-X25519, id-X448, secp521r1
+    traditionalOnly  [1] AlgorithmIdentifier,  -- id-X25519 or id-X448 (RFC 8410), or
+                                               -- id-ecPublicKey with namedCurve
+                                               -- secp521r1 (RFC 5480)
     hybrid           [2] HybridKemParams
 }
 
@@ -436,13 +478,13 @@ Sealed ::= SEQUENCE {
 -- Key files (lysis keygen). The private key file holds the paper's
 -- decapsulation key: seed || Digest(encapsulation key).
 LysisPublicKey ::= SEQUENCE {
-    formatId          OBJECT IDENTIFIER,   -- id-lysis
+    formatId          OBJECT IDENTIFIER,   -- id-lysis-publicKey
     kem               PqtKemParams,        -- includes the key pair's hash (sha)
     encapsulationKey  OCTET STRING
 }
 
 LysisPrivateKey ::= SEQUENCE {
-    formatId          OBJECT IDENTIFIER,   -- id-lysis
+    formatId          OBJECT IDENTIFIER,   -- id-lysis-privateKey
     kem               PqtKemParams,
     decapsulationKey  OCTET STRING
 }
@@ -495,18 +537,18 @@ Codec ::= ENUMERATED {
 END
 ```
 
-Standard object identifiers used by the encryption records: ML-KEM-768 `2.16.840.1.101.3.4.4.2` and ML-KEM-1024 `2.16.840.1.101.3.4.4.3` (RFC 9935); X25519 `1.3.101.110` and X448 `1.3.101.111` (RFC 8410); P-256 `1.2.840.10045.3.1.7` and P-521 `1.3.132.0.35`; SHA-256/384/512 and SHA3-256/384/512 under `2.16.840.1.101.3.4.2` (`.1`, `.2`, `.3`, `.8`, `.9`, `.10`); AES-256-GCM `2.16.840.1.101.3.4.1.46`; ChaCha20-Poly1305 `1.2.840.113549.1.9.16.3.18` (RFC 8103); PBKDF2 `1.2.840.113549.1.5.12` (RFC 8018). AES-256 Key Wrap is `2.16.840.1.101.3.4.1.45` (RFC 3565). Argon2id and AES-256-GCM-SIV have no standard OID that I could find, hence the Vlinder arcs above (`49974.0.1.2` and `49974.0.1.3`). The hybrid construction gets its own OID (`id-vlinder-pqtKem`) so key files and other formats can name it.
+Standard object identifiers used by the encryption records: ML-KEM-768 `2.16.840.1.101.3.4.4.2` and ML-KEM-1024 `2.16.840.1.101.3.4.4.3` (RFC 9935); X25519 `1.3.101.110` and X448 `1.3.101.111` (RFC 8410); P-256 and P-521 follow RFC 5480 (Ronald, 2026-12-19): the `AlgorithmIdentifier` is `id-ecPublicKey` `1.2.840.10045.2.1` with `ECParameters` `namedCurve` as its parameters, `secp256r1` `1.2.840.10045.3.1.7` or `secp521r1` `1.3.132.0.35`; SHA-256/384/512 and SHA3-256/384/512 under `2.16.840.1.101.3.4.2` (`.1`, `.2`, `.3`, `.8`, `.9`, `.10`); AES-256-GCM `2.16.840.1.101.3.4.1.46`; ChaCha20-Poly1305 `1.2.840.113549.1.9.16.3.18` (RFC 8103); PBKDF2 `1.2.840.113549.1.5.12` (RFC 8018). AES-256 Key Wrap is `2.16.840.1.101.3.4.1.45` (RFC 3565). Argon2id and AES-256-GCM-SIV have no standard OID that I could find, hence the Vlinder arcs above (`49974.0.1.2` and `49974.0.1.3`). The hybrid construction gets its own OID (`id-vlinder-pqtKem`) so key files and other formats can name it. Key files have their own OIDs in the same file-type arc as the archive (Ronald, 2026-12-19): `id-lysis-publicKey` `1.3.6.1.4.1.49974.1.0.1.0.2` and `id-lysis-privateKey` `1.3.6.1.4.1.49974.1.0.1.0.3`, so a key file can't be mistaken for an archive.
 
 Notes on the format:
 
 - **Why the payload goes last in a blob.** The rest of the blob record is small; the payload can be many GB and is streamed. Lysis writes the payload's tag and length by hand (the length is known because the candidate already sits in a temp file) and copies the bytes. Each record stays plain definite-length DER.
 - **Fixed-size trailer.** For a given hash, the trailer's DER encoding always has the same length (it holds one digest and an 8-byte offset), so a reader that has read the header, which names the hash, finds the trailer by reading that many bytes from the end. An `INTEGER` offset would change length with its value, which is why the offset is an 8-byte `OCTET STRING` here.
-- **Digests name their algorithm** (Ronald, 2026-12-19). `Digest` is a `SEQUENCE` of an `AlgorithmIdentifier` and the digest bytes, everywhere a digest appears: blob keys and payload digests, content and restored digests, file entries, the trailer and recipient ids. A reader rejects a plain digest whose algorithm isn't the header's `digestAlgorithm`, and a keyed one whose algorithm isn't the HMAC form of its epoch's hash.
+- **Digests name their algorithm** (Ronald, 2026-12-19). `Digest` is a `SEQUENCE` of an `AlgorithmIdentifier` and the digest bytes, everywhere a digest appears: blob keys and payload digests, content and restored digests, file entries, the trailer and recipient ids. A reader rejects a plain digest whose algorithm isn't the header's `digestAlgorithm`, and a keyed one whose algorithm isn't the HMAC form of its epoch's hash. A recipient id is the exception: it is made with the slot's KEM hash (`PqtKemParams.sha`), because it is the same digest the recipient's decapsulation key stores.
 - **Sorted lists.** The manifest's lists are sorted and unique (by the digest bytes, as every key in a list has the same algorithm), so the same archive content always encodes to the same bytes and lookups can use binary search. `SEQUENCE OF` with a stated order is used instead of `SET OF`, which would force DER's byte-wise sort.
 - **Reading.** Records are decoded with the `der` crate from bounded buffers; blob payloads are streamed. The `der` crate is strict DER with no BER mode, which suits this layout. No need for rasn.
 - **Format version.** `ArchiveHeader.version` follows the X.509 pattern (Ronald, 2026-12-19): `Version ::= INTEGER { v1(0) }`, so v1 is encoded as 0, and the field is `[0] Version DEFAULT v1`. DER leaves a field out when it holds its default, so a v1 archive has no version field and readers treat a missing one as v1. A later format version adds a named value (v2(1)) and writes the field. A reader that sees a version it doesn't know stops with "needs a newer lysis".
 - **Tool string.** `ArchiveHeader.tool` is optional (Ronald, 2026-12-19). Lysis writes it, because it helps when looking into an odd archive years later. Readers may show it, for example in `lysis list` or an info command, but none changes behaviour because of it, and everything a reader needs is in the version, the algorithm identifiers and the records.
-- **Algorithm identifiers.** The header's `digestAlgorithm`, every `Digest`, the epoch's `keyWrap` and `hash`, the KEM's `sha` and KEMs, and the password slot's `kdf` use the standard `AlgorithmIdentifier` from RFC 5280 (Ronald, 2026-12-19): an OID plus whatever parameters that algorithm defines. For SHA-2 and SHA-3 the parameters are absent, as RFC 5754 and RFC 8702 say; parameters MUST be absent: writers never emit a NULL and readers reject one (Ronald, 2026-12-19), so each hash has exactly one encoding and comparisons can compare bytes. The header's `digestAlgorithm` defaults to SHA-2-256 with parameters absent (Ronald, 2026-12-19), so a SHA-2-256 archive leaves it out; as DER requires, a writer never encodes the default, and a reader rejects a header that spells it out. The KEM components are `AlgorithmIdentifier`s inside `KemMode`, as in the paper. The AEAD stays a bare OID, because Lysis derives its nonces itself and it takes no parameters here.
+- **Algorithm identifiers.** The header's `digestAlgorithm`, every `Digest`, the epoch's `keyWrap` and `hash`, the KEM's `sha` and KEMs, and the password slot's `kdf` use the standard `AlgorithmIdentifier` from RFC 5280 (Ronald, 2026-12-19): an OID plus whatever parameters that algorithm defines. For SHA-2 and SHA-3 the parameters are absent, as RFC 5754 and RFC 8702 say; parameters MUST be absent: writers never emit a NULL and readers reject one (Ronald, 2026-12-19), so each hash has exactly one encoding and comparisons can compare bytes. The header's `digestAlgorithm` defaults to SHA-2-256 with parameters absent (Ronald, 2026-12-19), so a SHA-2-256 archive leaves it out; as DER requires, a writer never encodes the default, and a reader rejects a header that spells it out. The KEM components are `AlgorithmIdentifier`s inside `KemMode`, as in the paper: ML-KEM, X25519 and X448 with parameters absent, and the NIST curves as `id-ecPublicKey` with the `namedCurve` parameter present, as RFC 5480 requires. The AEAD stays a bare OID, because Lysis derives its nonces itself and it takes no parameters here.
 - **Unknown values.** A newer codec or prep kind in an older Lysis gives a clear error ("needs a newer lysis"), never a wrong restore.
 - **Exact versions** of preflate-rs and each codec go in the archive, because preflate-rs makes no promise that its corrections format stays stable across versions.
 - **Single files** are just archives with one file entry.
@@ -588,7 +630,7 @@ This follows the vln-devsecops `guidance` repository (compliance scaffold, relea
 
 1. Scaffolding (done, in review): workspace, licence, CI, Dependabot, release-please, SCA, bootstrap.
 2. DER records with `der` derive: writer, reader, trailer lookup, append, plus round-trip unit tests and an `asn1parse` check.
-3. Whole-file dedup, then zstd, xz and stored candidates with the winner rule, the margin, codec exclusion and the round-trip check.
+3. Whole-file dedup, then zstd, xz and stored candidates with the winner rule, the margin, codec exclusion and the round-trip check; the `create`, `list`, `extract` and `verify` commands with the config file and its precedence.
 4. preflate-rs prep for ZIP, PNG and gzip; then the PDF stream scanner.
 5. Block-level dedup with FastCDC, its options and CLI flags, and append that reuses the recorded parameters.
 6. The `pqt-kem` crate (KeyGen, Encapsulate, Decapsulate) with vectors from the Python proof of concept, then encryption: key epochs, recipient and password slots, sealed blobs and manifest, keyed digests and keyed chunking.
