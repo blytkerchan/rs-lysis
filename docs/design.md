@@ -172,7 +172,7 @@ Section 10.3 notes that the paper's HKDF info doesn't include the parameter set.
 
 ### Password slots
 
-- **Argon2id** (RFC 9106). Per slot: a random 32-octet salt, memory in KiB, iterations and parallelism, all stored in the slot. Decryption reads the parameters from the slot and never depends on a profile name.
+- **Argon2id** (RFC 9106). Per slot: a random 32-octet salt, memory in KiB, iterations and parallelism, all stored in the slot. Decryption reads the parameters from the slot and never depends on a profile name. Each parameter has a DEFAULT equal to the default profile (2 GiB, 1 iteration, 4 lanes; Ronald, 2026-12-19), so a slot made with the default stores only its salt, and a slot made with another profile stores only the values that differ.
 - **Profiles** (decided by Ronald, 2026-12-19). The writer either takes a named profile or explicit `memory`, `iterations` and `parallelism`; explicit values override a profile. The default is RFC 9106's high-memory option.
 
   | Profile (`Argon2Profile`, `--argon2-profile`) | Memory | Iterations | Lanes | Source |
@@ -389,12 +389,14 @@ KekContext ::= SEQUENCE {
     }
 }
 
+-- Defaults are RFC 9106's high-memory option, Lysis's default profile; DER leaves
+-- out each field that equals its default. Tags keep the optional INTEGERs apart.
 Argon2idParams ::= SEQUENCE {
     salt         OCTET STRING (SIZE (32)),
-    memoryKiB    INTEGER (8..MAX),
-    iterations   INTEGER (1..MAX),
-    parallelism  INTEGER (1..16777215),
-    version      INTEGER DEFAULT 19       -- 0x13, Argon2 version 1.3
+    memoryKiB    [0] INTEGER (8..MAX) DEFAULT 2097152,     -- 2 GiB
+    iterations   [1] INTEGER (1..MAX) DEFAULT 1,
+    parallelism  [2] INTEGER (1..16777215) DEFAULT 4,
+    version      [3] INTEGER DEFAULT 19   -- 0x13, Argon2 version 1.3
 }
 
 -- As in RFC 5280, section 4.1.1.2
