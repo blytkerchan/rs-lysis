@@ -1,0 +1,582 @@
+//! The ASN.1 types of the `Lysis-Format-1` module (see `docs/design.md`),
+//! for unencrypted archives. Encryption records come with the encryption work.
+//!
+//! Types with a `DEFAULT` field are encoded by hand, because DER requires the
+//! default to be left out and a reader to reject it when it is spelled out.
+
+use der::asn1::{Any, GeneralizedTime, ObjectIdentifier, OctetString};
+use der::{
+    Decode, DecodeValue, Encode, EncodeValue, Enumerated, FixedTag, Header, Length, Reader,
+    Sequence, Tag, TagMode, TagNumber, Writer, asn1::ContextSpecificRef,
+};
+
+use crate::hash::HashAlgorithm;
+
+/// Vlinder Software's IANA Private Enterprise Number arc.
+pub const ID_VLINDER: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.6.1.4.1.49974");
+/// The Lysis file format: `id-vlinder` .1 (general) .0 (file formats) .1.
+pub const ID_LYSIS: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.6.1.4.1.49974.1.0.1");
+/// The PQT KEM: `id-vlinder` .0 (security) .1 (algorithms) .1.
+pub const ID_VLINDER_PQT_KEM: ObjectIdentifier =
+    ObjectIdentifier::new_unwrap("1.3.6.1.4.1.49974.0.1.1");
+/// Argon2id: `id-vlinder` .0.1.2.
+pub const ID_VLINDER_ARGON2ID: ObjectIdentifier =
+    ObjectIdentifier::new_unwrap("1.3.6.1.4.1.49974.0.1.2");
+/// AES-256-GCM-SIV: `id-vlinder` .0.1.3.
+pub const ID_VLINDER_AES256_GCM_SIV: ObjectIdentifier =
+    ObjectIdentifier::new_unwrap("1.3.6.1.4.1.49974.0.1.3");
+
+/// Format version 1, encoded as 0 as in X.509.
+pub const VERSION_V1: u32 = 0;
+
+/// `AlgorithmIdentifier` as in RFC 5280, section 4.1.1.2.
+#[derive(Clone, Debug, Eq, PartialEq, Sequence)]
+pub struct AlgorithmIdentifier {
+    /// The algorithm.
+    pub algorithm: ObjectIdentifier,
+    /// Its parameters, absent for every hash Lysis uses.
+    #[asn1(optional = "true")]
+    pub parameters: Option<Any>,
+}
+
+/// A digest that names its own algorithm, in the style of PKCS #1 `DigestInfo`.
+#[derive(Clone, Debug, Eq, PartialEq, Sequence)]
+pub struct Digest {
+    /// The hash (or, in an encrypted epoch, its HMAC form).
+    pub algorithm: AlgorithmIdentifier,
+    /// The digest bytes: 32, 48 or 64 octets.
+    pub digest: OctetString,
+}
+
+impl Digest {
+    /// Hash `data` with `hash` and wrap the result.
+    ///
+    /// # Panics
+    /// Never: digests are at most 64 octets.
+    #[must_use]
+    pub fn of(hash: HashAlgorithm, data: &[u8]) -> Self {
+        Self::from_bytes(hash, hash.digest(data))
+    }
+
+    /// Wrap digest bytes made with `hash`.
+    ///
+    /// # Panics
+    /// Never: digests are at most 64 octets.
+    #[must_use]
+    pub fn from_bytes(hash: HashAlgorithm, bytes: Vec<u8>) -> Self {
+        Self {
+            algorithm: hash.identifier(),
+            digest: OctetString::new(bytes).expect("digest fits an OCTET STRING"),
+        }
+    }
+
+    /// The digest bytes.
+    #[must_use]
+    pub fn bytes(&self) -> &[u8] {
+        self.digest.as_bytes()
+    }
+
+    /// Check that this is a plain digest made with `hash`.
+    ///
+    /// # Errors
+    /// `Format` when the algorithm or the length differ.
+    pub fn check(&self, hash: HashAlgorithm, what: &str) -> crate::Result<()> {
+        if HashAlgorithm::from_identifier(&self.algorithm)? != hash {
+            return crate::error::format_err(format!("{what} uses another hash than the header"));
+        }
+        if self.bytes().len() != hash.output_len() {
+            return crate::error::format_err(format!("{what} has the wrong length"));
+        }
+        Ok(())
+    }
+}
+
+/// The archive header, always the first record.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ArchiveHeader {
+    /// Format version; 0 means v1.
+    pub version: u32,
+    /// The archive's hash. SHA-2-256 is the default and is not encoded.
+    pub digest_algorithm: HashAlgorithm,
+    /// When the archive was created.
+    pub created: GeneralizedTime,
+    /// The writing tool, e.g. "lysis 0.1.0". Informational only.
+    pub tool: Option<String>,
+}
+
+impl FixedTag for ArchiveHeader {
+    const TAG: Tag = Tag::Sequence;
+}
+
+impl ArchiveHeader {
+    fn version_field(&self) -> Option<ContextSpecificRef<'_, u32>> {
+        (self.version != VERSION_V1).then_some(ContextSpecificRef {
+            tag_number: TagNumber(0),
+            tag_mode: TagMode::Explicit,
+            value: &self.version,
+        })
+    }
+
+    fn digest_field(&self) -> Option<AlgorithmIdentifier> {
+        (self.digest_algorithm != HashAlgorithm::default())
+            .then(|| self.digest_algorithm.identifier())
+    }
+}
+
+impl EncodeValue for ArchiveHeader {
+    fn value_len(&self) -> der::Result<Length> {
+        ID_LYSIS.encoded_len()?
+            + self.version_field().encoded_len()?
+            + self.digest_field().encoded_len()?
+            + self.created.encoded_len()?
+            + self.tool.encoded_len()?
+    }
+
+    fn encode_value(&self, writer: &mut impl Writer) -> der::Result<()> {
+        ID_LYSIS.encode(writer)?;
+        self.version_field().encode(writer)?;
+        self.digest_field().encode(writer)?;
+        self.created.encode(writer)?;
+        self.tool.encode(writer)
+    }
+}
+
+impl<'a> DecodeValue<'a> for ArchiveHeader {
+    type Error = der::Error;
+
+    fn decode_value<R: Reader<'a>>(reader: &mut R, _header: Header) -> der::Result<Self> {
+        let format_id = ObjectIdentifier::decode(reader)?;
+        if format_id != ID_LYSIS {
+            return Err(der::ErrorKind::OidUnknown { oid: format_id }.into());
+        }
+        let version = match reader.context_specific::<u32>(TagNumber(0), TagMode::Explicit)? {
+            None => VERSION_V1,
+            Some(VERSION_V1) => {
+                return Err(der::ErrorKind::Noncanonical { tag: Tag::Integer }.into());
+            }
+            Some(v) => v,
+        };
+        let digest_algorithm = match Option::<AlgorithmIdentifier>::decode(reader)? {
+            None => HashAlgorithm::default(),
+            Some(id) => {
+                let hash = HashAlgorithm::from_identifier(&id).map_err(|_| {
+                    der::Error::from(der::ErrorKind::OidUnknown { oid: id.algorithm })
+                })?;
+                if hash == HashAlgorithm::default() {
+                    return Err(der::ErrorKind::Noncanonical { tag: Tag::Sequence }.into());
+                }
+                hash
+            }
+        };
+        let created = GeneralizedTime::decode(reader)?;
+        let tool = Option::<String>::decode(reader)?;
+        Ok(Self {
+            version,
+            digest_algorithm,
+            created,
+            tool,
+        })
+    }
+}
+
+/// Which compressor made a blob's payload.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Enumerated)]
+#[repr(u32)]
+pub enum Codec {
+    /// Not compressed.
+    Stored = 0,
+    /// zstd.
+    Zstd = 1,
+    /// xz (LZMA2).
+    Xz = 2,
+    /// OpenZL (experimental).
+    OpenZl = 3,
+    /// cmix (reserved; shelved).
+    Cmix = 4,
+}
+
+/// The codec plus the exact implementation and its parameters.
+#[derive(Clone, Debug, Eq, PartialEq, Sequence)]
+pub struct CodecInfo {
+    /// The codec.
+    pub codec: Codec,
+    /// Library and exact version.
+    pub implementation: String,
+    /// Codec parameters, e.g. level and window log.
+    #[asn1(optional = "true")]
+    pub params: Option<OctetString>,
+}
+
+/// A reversible (or not) preparation step applied before compression.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Enumerated)]
+#[repr(u32)]
+pub enum PrepKind {
+    /// ZIP, PNG or gzip through preflate-rs.
+    PreflateContainer = 1,
+    /// PDF Flate streams through preflate-rs.
+    PreflatePdf = 2,
+    /// Inflate only; not byte-exact.
+    InflateOnly = 3,
+}
+
+/// One preparation step.
+#[derive(Clone, Debug, Eq, PartialEq, Sequence)]
+pub struct PrepStep {
+    /// What kind of step.
+    pub kind: PrepKind,
+    /// Crate and exact version.
+    pub implementation: String,
+    /// Whether the step restores the original byte for byte.
+    pub reversible: bool,
+    /// Step parameters.
+    #[asn1(optional = "true")]
+    pub params: Option<OctetString>,
+}
+
+/// How to rebuild one distinct original file.
+#[derive(Clone, Debug, Eq, PartialEq, Sequence)]
+pub struct Content {
+    /// Digest of the original; the whole-file dedup key.
+    pub original_digest: Digest,
+    /// Size of the original in bytes.
+    pub original_size: u64,
+    /// Preparation steps, in the order applied.
+    pub prep: Vec<PrepStep>,
+    /// Blob keys whose decoded bytes, concatenated, are the prepped stream.
+    pub parts: Vec<Digest>,
+    /// Digest of the restored file, when a prep step is not byte-exact.
+    #[asn1(context_specific = "0", optional = "true")]
+    pub restored_digest: Option<Digest>,
+}
+
+/// One path in the archive.
+#[derive(Clone, Debug, Eq, PartialEq, Sequence)]
+pub struct FileEntry {
+    /// Relative, '/'-separated, normalised path.
+    pub path: String,
+    /// `original_digest` of a `Content` in the same manifest.
+    pub content: Digest,
+    /// Modification time.
+    #[asn1(optional = "true")]
+    pub modified: Option<GeneralizedTime>,
+    /// POSIX permission bits.
+    #[asn1(optional = "true")]
+    pub mode: Option<u32>,
+}
+
+/// Where a blob record sits in the file.
+#[derive(Clone, Debug, Eq, PartialEq, Sequence)]
+pub struct BlobLocation {
+    /// The blob's key.
+    pub key: Digest,
+    /// Byte offset of the blob record.
+    pub offset: u64,
+}
+
+/// How chunk boundaries were found.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Enumerated)]
+#[repr(u32)]
+pub enum ChunkingAlgorithm {
+    /// FastCDC, 2020 variant.
+    FastCdc2020 = 1,
+}
+
+/// Chunking parameters, for appends that must cut chunks the same way.
+#[derive(Clone, Debug, Eq, PartialEq, Sequence)]
+pub struct ChunkingParams {
+    /// The algorithm.
+    pub algorithm: ChunkingAlgorithm,
+    /// Crate and exact version.
+    pub implementation: String,
+    /// Files smaller than this are one chunk.
+    pub threshold: u64,
+    /// Minimum chunk size.
+    pub min_size: u64,
+    /// Average chunk size.
+    pub avg_size: u64,
+    /// Maximum chunk size.
+    pub max_size: u64,
+}
+
+/// The dictionary: every blob, content and path in the archive.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Sequence)]
+pub struct Manifest {
+    /// Offset of the manifest this one supersedes.
+    #[asn1(context_specific = "0", optional = "true")]
+    pub previous: Option<u64>,
+    /// Chunking parameters, if anything was chunked.
+    #[asn1(context_specific = "1", optional = "true")]
+    pub chunking: Option<ChunkingParams>,
+    /// Blob locations, sorted by key.
+    pub blobs: Vec<BlobLocation>,
+    /// Contents, sorted by original digest.
+    pub contents: Vec<Content>,
+    /// Files, sorted by path.
+    pub files: Vec<FileEntry>,
+}
+
+/// The last record: where the newest manifest is.
+#[derive(Clone, Debug, Eq, PartialEq, Sequence)]
+pub struct Trailer {
+    /// `id-lysis` again.
+    pub format_id: ObjectIdentifier,
+    /// Big-endian u64 offset of the manifest record.
+    pub manifest_offset: OctetString,
+    /// Digest of the manifest record's bytes.
+    pub manifest_digest: Digest,
+}
+
+impl Trailer {
+    /// A trailer pointing at `offset`.
+    ///
+    /// # Panics
+    /// Never: eight octets always fit.
+    #[must_use]
+    pub fn new(offset: u64, manifest_digest: Digest) -> Self {
+        Self {
+            format_id: ID_LYSIS,
+            manifest_offset: OctetString::new(offset.to_be_bytes().to_vec())
+                .expect("eight octets fit"),
+            manifest_digest,
+        }
+    }
+
+    /// The manifest offset.
+    ///
+    /// # Errors
+    /// `Format` when the offset isn't eight octets or the format id is wrong.
+    pub fn offset(&self) -> crate::Result<u64> {
+        if self.format_id != ID_LYSIS {
+            return crate::error::format_err("trailer does not carry id-lysis");
+        }
+        let bytes: [u8; 8] = self
+            .manifest_offset
+            .as_bytes()
+            .try_into()
+            .map_err(|_| crate::Error::Format("trailer offset is not eight octets".into()))?;
+        Ok(u64::from_be_bytes(bytes))
+    }
+}
+
+/// Context-specific tags of the `LysisRecord` CHOICE.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RecordKind {
+    /// `[0] ArchiveHeader`.
+    ArchiveHeader = 0,
+    /// `[1] Blob`.
+    Blob = 1,
+    /// `[2] Manifest`.
+    Manifest = 2,
+    /// `[3] Trailer`.
+    Trailer = 3,
+    /// `[4] KeyEpoch` (encryption).
+    KeyEpoch = 4,
+    /// `[5] Sealed` manifest (encryption).
+    SealedManifest = 5,
+}
+
+impl RecordKind {
+    /// The identifier octet: context-specific, constructed, tag number.
+    #[must_use]
+    pub const fn tag_byte(self) -> u8 {
+        0xA0 | self as u8
+    }
+
+    /// The kind for an identifier octet.
+    #[must_use]
+    pub const fn from_tag_byte(b: u8) -> Option<Self> {
+        Some(match b {
+            0xA0 => Self::ArchiveHeader,
+            0xA1 => Self::Blob,
+            0xA2 => Self::Manifest,
+            0xA3 => Self::Trailer,
+            0xA4 => Self::KeyEpoch,
+            0xA5 => Self::SealedManifest,
+            _ => return None,
+        })
+    }
+}
+
+/// Encode a DER length.
+#[must_use]
+pub fn encode_length(len: u64) -> Vec<u8> {
+    if len < 0x80 {
+        return vec![u8::try_from(len).expect("checked above")];
+    }
+    let bytes = len.to_be_bytes();
+    let skip = bytes.iter().take_while(|b| **b == 0).count();
+    let mut out = vec![0x80 | u8::try_from(8 - skip).expect("at most eight")];
+    out.extend_from_slice(&bytes[skip..]);
+    out
+}
+
+/// Wrap the DER encoding of a record's value in its `LysisRecord` tag.
+#[must_use]
+pub fn wrap_record(kind: RecordKind, inner: &[u8]) -> Vec<u8> {
+    let mut out = vec![kind.tag_byte()];
+    out.extend(encode_length(inner.len() as u64));
+    out.extend_from_slice(inner);
+    out
+}
+
+/// Encode a value as a complete record.
+///
+/// # Errors
+/// If DER encoding fails.
+pub fn encode_record(kind: RecordKind, value: &impl Encode) -> der::Result<Vec<u8>> {
+    Ok(wrap_record(kind, &value.to_der()?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn time() -> GeneralizedTime {
+        GeneralizedTime::from_unix_duration(std::time::Duration::from_secs(1_766_102_400))
+            .expect("valid time")
+    }
+
+    fn header(hash: HashAlgorithm) -> ArchiveHeader {
+        ArchiveHeader {
+            version: VERSION_V1,
+            digest_algorithm: hash,
+            created: time(),
+            tool: Some("lysis test".into()),
+        }
+    }
+
+    #[test]
+    fn the_oids_sit_under_the_vlinder_arc() {
+        assert_eq!(ID_LYSIS.to_string(), "1.3.6.1.4.1.49974.1.0.1");
+        assert_eq!(ID_VLINDER_PQT_KEM.to_string(), "1.3.6.1.4.1.49974.0.1.1");
+        assert_eq!(ID_VLINDER_ARGON2ID.to_string(), "1.3.6.1.4.1.49974.0.1.2");
+        assert_eq!(
+            ID_VLINDER_AES256_GCM_SIV.to_string(),
+            "1.3.6.1.4.1.49974.0.1.3"
+        );
+        assert!(ID_LYSIS.starts_with(ID_VLINDER));
+    }
+
+    #[test]
+    fn a_v1_sha2_256_header_leaves_out_version_and_hash() {
+        let der = header(HashAlgorithm::Sha2_256).to_der().expect("encodes");
+        let back = ArchiveHeader::from_der(&der).expect("decodes");
+        assert_eq!(back, header(HashAlgorithm::Sha2_256));
+        // SEQUENCE { OID, GeneralizedTime, UTF8String }: no [0], no AlgorithmIdentifier.
+        let fields: Vec<Any> = Vec::<Any>::from_der(&der).expect("SEQUENCE OF ANY");
+        let tags: Vec<Tag> = fields.iter().map(der::Tagged::tag).collect();
+        assert_eq!(
+            tags,
+            [Tag::ObjectIdentifier, Tag::GeneralizedTime, Tag::Utf8String]
+        );
+    }
+
+    #[test]
+    fn another_hash_is_written_and_read_back() {
+        let h = header(HashAlgorithm::Sha3_512);
+        let der = h.to_der().expect("encodes");
+        assert_eq!(ArchiveHeader::from_der(&der).expect("decodes"), h);
+    }
+
+    #[test]
+    fn a_spelled_out_default_hash_is_rejected() {
+        let mut v = Vec::new();
+        ID_LYSIS.encode_to_vec(&mut v).expect("oid");
+        HashAlgorithm::Sha2_256
+            .identifier()
+            .encode_to_vec(&mut v)
+            .expect("alg");
+        time().encode_to_vec(&mut v).expect("time");
+        let mut der = vec![0x30];
+        der.extend(encode_length(v.len() as u64));
+        der.extend(v);
+        assert!(ArchiveHeader::from_der(&der).is_err());
+    }
+
+    #[test]
+    fn a_spelled_out_v1_is_rejected() {
+        let mut v = Vec::new();
+        ID_LYSIS.encode_to_vec(&mut v).expect("oid");
+        ContextSpecificRef {
+            tag_number: TagNumber(0),
+            tag_mode: TagMode::Explicit,
+            value: &VERSION_V1,
+        }
+        .encode_to_vec(&mut v)
+        .expect("version");
+        time().encode_to_vec(&mut v).expect("time");
+        let mut der = vec![0x30];
+        der.extend(encode_length(v.len() as u64));
+        der.extend(v);
+        assert!(ArchiveHeader::from_der(&der).is_err());
+    }
+
+    #[test]
+    fn a_header_with_another_format_id_is_rejected() {
+        let mut der = header(HashAlgorithm::Sha2_256).to_der().expect("encodes");
+        // Change the last arc of id-lysis (…49974.1.0.1) to …49974.1.0.2.
+        let oid = ID_LYSIS.as_bytes();
+        let pos = der
+            .windows(oid.len())
+            .position(|w| w == oid)
+            .expect("oid present");
+        der[pos + oid.len() - 1] = 2;
+        assert!(ArchiveHeader::from_der(&der).is_err());
+    }
+
+    #[test]
+    fn lengths_use_the_shortest_form() {
+        assert_eq!(encode_length(0), [0]);
+        assert_eq!(encode_length(127), [127]);
+        assert_eq!(encode_length(128), [0x81, 0x80]);
+        assert_eq!(encode_length(256), [0x82, 1, 0]);
+        assert_eq!(encode_length(u64::MAX).len(), 9);
+    }
+
+    #[test]
+    fn the_trailer_has_a_fixed_size_per_hash() {
+        for hash in HashAlgorithm::ALL {
+            let a = Trailer::new(0, Digest::of(hash, b"a"));
+            let b = Trailer::new(u64::MAX, Digest::of(hash, b"b"));
+            let ea = encode_record(RecordKind::Trailer, &a).expect("encodes");
+            let eb = encode_record(RecordKind::Trailer, &b).expect("encodes");
+            assert_eq!(ea.len(), eb.len(), "{hash:?}");
+        }
+    }
+
+    #[test]
+    fn a_manifest_round_trips() {
+        let hash = HashAlgorithm::Sha2_256;
+        let key = Digest::of(hash, b"chunk");
+        let m = Manifest {
+            previous: Some(42),
+            chunking: Some(ChunkingParams {
+                algorithm: ChunkingAlgorithm::FastCdc2020,
+                implementation: "fastcdc 5.0.0".into(),
+                threshold: 4 << 20,
+                min_size: 256 << 10,
+                avg_size: 1 << 20,
+                max_size: 4 << 20,
+            }),
+            blobs: vec![BlobLocation {
+                key: key.clone(),
+                offset: 100,
+            }],
+            contents: vec![Content {
+                original_digest: key.clone(),
+                original_size: 5,
+                prep: vec![],
+                parts: vec![key.clone()],
+                restored_digest: None,
+            }],
+            files: vec![FileEntry {
+                path: "a.txt".into(),
+                content: key,
+                modified: Some(time()),
+                mode: Some(0o644),
+            }],
+        };
+        let der = m.to_der().expect("encodes");
+        assert_eq!(Manifest::from_der(&der).expect("decodes"), m);
+    }
+}

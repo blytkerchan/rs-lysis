@@ -26,7 +26,7 @@ updates:
       rustcrypto-der:
         patterns: ["der", "der_derive", "const-oid", "spki"]
       rustcrypto-hashes:
-        patterns: ["sha2", "digest"]
+        patterns: ["sha2", "sha3", "digest"]
       preflate:
         patterns: ["preflate-rs", "preflate-container*"]
       openzl:
