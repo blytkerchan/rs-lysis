@@ -1,0 +1,33 @@
+# shellcheck shell=bash
+# Source from the repository root:  source ./bootstrap
+
+_lysis_bootstrap() {
+    local missing=()
+    command -v cargo >/dev/null 2>&1 || missing+=("cargo (install Rust from https://rustup.rs)")
+    command -v rustup >/dev/null 2>&1 || missing+=("rustup (https://rustup.rs)")
+    if [ "${#missing[@]}" -gt 0 ]; then
+        echo "Missing tools:"
+        printf '  - %s\n' "${missing[@]}"
+        echo "Install them, then source ./bootstrap again."
+        return 1
+    fi
+
+    if [ ! -f .env ]; then
+        echo ".env not found. Create it from the template:  cp dot-env .env"
+        return 1
+    fi
+    set -a
+    # shellcheck disable=SC1091
+    . ./.env
+    set +a
+
+    rustup component add rustfmt clippy >/dev/null
+    if [ "$(uname -s)" = "Linux" ]; then
+        rustup target add x86_64-unknown-linux-musl >/dev/null
+        command -v musl-gcc >/dev/null 2>&1 || echo "Note: install musl-tools for static builds."
+    fi
+    echo "Ready. Try: cargo test"
+}
+
+_lysis_bootstrap
+unset -f _lysis_bootstrap

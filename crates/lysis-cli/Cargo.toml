@@ -1,0 +1,27 @@
+[package]
+name = "lysis-cli"
+description = "Command-line front end for the lysis library. Holds no logic of its own."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "lysis"
+path = "src/main.rs"
+
+[dependencies]
+lysis.workspace = true
+
+[dev-dependencies]
+cucumber.workspace = true
+tokio.workspace = true
+
+[[test]]
+name = "bdd"
+harness = false
+
+[lints]
+workspace = true

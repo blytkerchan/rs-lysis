@@ -1,0 +1,17 @@
+# Build output
+/target/
+
+# Editor and OS files
+*.rs.bk
+*.swp
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# Local environment (template is dot-env)
+.env
+
+# Scratch output from local runs
+*.lys
+/scratch/
