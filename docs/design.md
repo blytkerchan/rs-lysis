@@ -10,6 +10,7 @@ Status: design checked against current crate documentation on 2026-12-19. Scaffo
 - **OpenZL is the weak point for long-term archives.** It is pre-1.0 (v0.2.0 is the latest release), its own README says the API and compressed format are still subject to change, and the only promise is that release-tagged payloads stay decodable "for at least the next several years". The Rust bindings are third-party. Lysis treats it as experimental: it only wins when it beats the best stable codec by at least 10% (configurable), it can be excluded entirely, and the exact decoder used is kept next to the archive.
 - **Already-compressed media gains almost nothing.** Video, audio and JPEG shrink by a few percent at most; the gains are in text, structured data, PDFs and Office files. Deduplication in the format, of whole files and of blocks within files, helps wherever the same content appears more than once.
 - One open question for the prototype: whether preflate-rs's container crate can hand back its uncompressed output (so Lysis can try other compressors on it), or only its own zstd-wrapped output. If only the latter, Lysis uses the lower-level preflate-rs API with its own stream scanner.
+- Optional encryption (new, for review): a random content key per epoch, wrapped by recipient slots that use Ronald's PQ/T hybrid protocol KEM with a Lysis label, a 256-bit salt and a 32-octet output, and by Argon2id password slots. Every algorithm is chosen by OID. A few points in the KEM paper need settling first; see "Encryption".
 - Format decisions (Ronald, 2026-12-19): the archive is a sequence of DER records, so it streams and can be appended to; and the format version is a field in the header, so the format's object identifier never changes.
 
 ## Library first, thin CLI
@@ -110,6 +111,66 @@ Appending to an existing archive:
 
 A path that is added again replaces the old entry for that path in the new manifest; the old content and its blobs stay in the file (an append never rewrites earlier bytes) and are still reachable from the previous manifest. A later `lysis compact` could copy only the live blobs to a new archive.
 
+## Encryption
+
+Encryption is optional. Without it, archives are exactly as described above. With it, everything except the trailer and the public parts of the key slots is encrypted, and the archive can be opened by any one of several recipients' decapsulation keys or passwords.
+
+### Key hierarchy
+
+- Each **key epoch** (see "Appending" below) has a random 32-octet **content key** (CK), drawn from the operating system's random generator.
+- CK is wrapped by one or more **key slots**. Whoever can open any one slot gets CK.
+  - **Recipient slot.** The writer encapsulates to the recipient's encapsulation key with the PQ/T hybrid protocol KEM from Ronald's white paper "KEM for AMP and DNP3-SL" (v0.5, section 9), using the Lysis parameterisation below. The KEM's 32-octet output is the key-encryption key (KEK) that wraps CK with the epoch's AEAD.
+  - **Password slot.** KEK = Argon2id(password, salt, parameters), 32 octets. It wraps CK the same way.
+- From CK, HKDF-Expand with the epoch's hash derives four subkeys, each with its own info string: the blob key (AEAD), the manifest key (AEAD), the index key (keyed digests for dedup) and the chunker seed (64 bits, for keyed FastCDC).
+
+### The protocol KEM, parameterised for Lysis
+
+Lysis uses the paper's construction unchanged (KeyGen, Encapsulate, Decapsulate, ExpandKeys, Extend, Combine, Digest and the implicit-rejection fallbacks), with these differences:
+
+- **Protocol: Lysis.** A new protocol value with its own label and a 32-octet output (HKDF-Expand to 32 octets instead of 64). The label is Ronald's to choose; this design uses `"Lysis"` as a placeholder.
+- **256-bit salt.** In the paper, the HKDF-Extract salt in Combine is the two 16-octet station nonces, concatenated. A file has no stations, so each recipient slot instead carries a fresh random 32-octet (256-bit) salt, stored in the slot. It enters at the same place: it is the `salt` input of HKDF-Extract in Combine. The IKM is as in the paper (PQ shared secret, traditional shared secret, traditional ciphertext, traditional public key).
+- **Transcript.** The paper's transcript (the HKDF-Expand `info`, followed by the label) becomes the DER encoding of the archive's `ArchiveHeader` record followed by the DER encoding of the slot's `ProtocolKemParams`, the AEAD identifier and the salt. That binds every algorithm choice to the key, so changing an OID in the file makes decryption fail instead of silently downgrading.
+- **Parameters**, each named by OID in the slot: PQ KEM (ML-KEM-768, ML-KEM-1024 or none), traditional KEM (X25519, X448, P-256, P-521 or none; not both none) and hash (SHA-2 or SHA-3, 256, 384 or 512). Default: ML-KEM-768, X25519, SHA-2-256, the first recommended set in the paper's Table 9-2.
+- **Small private key.** The decapsulation key is the paper's: the 32-octet random seed followed by the digest of the encapsulation key, 64 octets in all with a 256-bit hash. ExpandKeys extends the seed to N octets (160 for ML-KEM-768 with X25519), and the first 64 of those are ML-KEM's own (d, z) seed from FIPS 203, which the `ml-kem` crate's `DecapsulationKey::from_seed` takes directly. ML-KEM's 64-octet seed is therefore derived, never stored.
+- **Recipient identity.** Each recipient slot names its recipient by the digest of their encapsulation key, which is the same digest their decapsulation key already stores, so a reader finds its own slot without trying them all.
+- **Code layout.** The KEM lives in its own crate in the workspace (working name `protocol-kem`), with no Lysis-specific code, so it can later become the open-source KEM for the DNP Users Group.
+
+Points in paper v0.5 to settle before coding:
+
+1. Digest (9.3.12), Extend with SHA-2 (9.3.13, HMAC-SHA256) and Combine (9.3.11) name only the 256-bit hashes, though 9.1 allows 384 and 512. This design assumes all three follow the chosen hash (a 48- or 64-octet digest and HMAC with that hash) unless Ronald wants them pinned to 256 bits.
+2. 9.3.7 gives the X448 public key as a 32-byte encoding; RFC 7748 and Table 9-8 say 56.
+3. Test vectors: the paper mentions a Python proof-of-concept. Vectors from it would let the Rust KEM be checked against it.
+
+### Encrypting blobs and the manifest
+
+- **Compress, then encrypt.** Encrypted data doesn't compress, so the codec runs on the plaintext and the AEAD on the codec output.
+- **AEAD**, named by OID per epoch: AES-256-GCM (default), ChaCha20-Poly1305, or AES-256-GCM-SIV (misuse-resistant, optional).
+- **Nonces.** A 96-bit counter per epoch, one value per sealed record, stored with the record. Each epoch has its own CK, and the manifest records the next counter value, so an append continues the sequence and a nonce is never reused under one key. Two writers may not append to the same epoch at once; the writer holds a lock on the file.
+- **Associated data** binds each sealed blob to its record type, epoch, blob key, codec and decoded size, so a blob can't be swapped or relabelled without failing authentication.
+- **Manifest.** The whole DER `Manifest` is sealed as one `sealedManifest` record. Paths, sizes, times, the dedup index and the chunking parameters are all encrypted.
+- **Trailer.** Stays in the clear (the manifest's offset and the digest of the sealed bytes), so a reader can still find the manifest before it has the key.
+
+### Encryption and deduplication
+
+- **Keyed digests.** In an unencrypted archive, blob keys are plain SHA-256 digests, which would let anyone who has a copy of a file confirm that it is in the archive. In an encrypted epoch, blob keys and content digests are HMAC(index key, data) with the epoch's hash instead, and the manifest is sealed. Without CK they reveal nothing about the content.
+- **The trade-off.** The index key belongs to an epoch, so deduplication works within an epoch but not across epochs. The same content written in two epochs is stored twice.
+- **Appending.** With a decapsulation key or password, the writer opens the current epoch, reuses CK and deduplicates against everything in it. With only an encapsulation key (for example a backup client that must never hold the private key), the writer starts a new epoch with a fresh CK and new slots; it can neither read nor deduplicate against older epochs, which is the point.
+- **What still leaks.** The number of blobs and their sizes. Content-defined chunk sizes are a known fingerprinting channel against deduplicating backups, so the chunker is keyed: `fastcdc` 5.0.0's `with_level_and_seed` XORs its gear table with a 64-bit seed, derived from CK. Codec identifiers on blob records also stay visible (authenticated, not hidden), which hints at file types. Padding blob sizes (for example to the Padmé scheme) is a possible later option.
+
+### Password slots
+
+- **Argon2id** (RFC 9106). Per slot: a random 32-octet salt, memory in KiB, iterations and parallelism, all stored in the slot. Defaults follow RFC 9106's second recommended option: 64 MiB, 3 iterations, 4 lanes. All are library options with CLI flags.
+- **PBKDF2**, optional. It is worth carrying only for deployments that need FIPS 140-3: NIST SP 800-132 approves PBKDF2, and Argon2id isn't approved. It isn't memory-hard, so it is much weaker against GPU guessing; if used, it should require HMAC-SHA-256 with at least 600,000 iterations. It already has a standard OID, so supporting it costs little. I suggest leaving it out of the defaults and the CLI help, and keeping only the decoder.
+- The CLI reads passwords from the terminal or a file descriptor, never from the command line, where other users could see them.
+
+### Library and CLI
+
+- `Options::encryption: Option<Encryption>`, holding recipients (encapsulation keys), password specs (password plus Argon2id parameters) and the AEAD.
+- `lysis keygen [--pq ml-kem-768|ml-kem-1024|none] [--trad x25519|x448|p256|p521|none] [--hash sha2-256|...|sha3-512] -o NAME` writes `NAME.lyspub` and `NAME.lyskey`.
+- `lysis create --recipient NAME.lyspub ...` (repeatable), `--password`, `--argon2-memory`, `--argon2-iterations`, `--argon2-parallelism`, `--aead aes-256-gcm|chacha20-poly1305|aes-256-gcm-siv`.
+- `lysis extract|list|verify --key NAME.lyskey` or `--password`.
+- `lysis add-slot` and `lysis remove-slot` rewrite only the key slots of the current epoch (CK is unchanged, so this doesn't touch the data).
+
 ## Round-trip check
 
 - After `finish()`, the writer reopens the archive it just wrote, using the same code path as a real extract: parse the records, check each blob's payload digest, decompress, reassemble the chunks, undo prep.
@@ -147,6 +208,12 @@ id-vlinder-general     OBJECT IDENTIFIER ::= { id-vlinder 1 }
 id-vlinder-fileformat  OBJECT IDENTIFIER ::= { id-vlinder-general 0 }
 id-lysis               OBJECT IDENTIFIER ::= { id-vlinder-fileformat 1 }
 
+-- Proposed, for Ronald to confirm: algorithms without a standard OID
+id-vlinder-algorithm   OBJECT IDENTIFIER ::= { id-vlinder-general 1 }
+id-vlinder-protocolKem OBJECT IDENTIFIER ::= { id-vlinder-algorithm 1 }
+id-vlinder-argon2id    OBJECT IDENTIFIER ::= { id-vlinder-algorithm 2 }
+id-vlinder-aes256GcmSiv OBJECT IDENTIFIER ::= { id-vlinder-algorithm 3 }
+
 id-sha256 OBJECT IDENTIFIER ::=
     { joint-iso-itu-t(2) country(16) us(840) organization(1) gov(101)
       csor(3) nistAlgorithm(4) hashAlgs(2) 1 }
@@ -157,7 +224,9 @@ LysisRecord ::= CHOICE {
     archiveHeader  [0] ArchiveHeader,
     blob           [1] Blob,
     manifest       [2] Manifest,
-    trailer        [3] Trailer
+    trailer        [3] Trailer,
+    keyEpoch       [4] KeyEpoch,         -- encryption only; written before the epoch's blobs
+    sealedManifest [5] Sealed            -- encryption only; replaces manifest
 }
 
 ArchiveHeader ::= SEQUENCE {
@@ -173,11 +242,17 @@ Digest ::= OCTET STRING (SIZE (32))      -- SHA-256 output
 -- Compressed bytes. The key is the digest of the decoded (decompressed) bytes,
 -- so identical chunks from different files share one blob.
 Blob ::= SEQUENCE {
-    key            Digest,
+    key            Digest,               -- HMAC(index key, decoded bytes) when sealed
+    sealing        [0] Sealing OPTIONAL, -- present when the payload is encrypted
     codec          CodecInfo,
     decodedSize    INTEGER (0..MAX),
     payloadDigest  Digest,               -- of payload; detects storage corruption before decoding
-    payload        OCTET STRING          -- codec output; always the last field
+    payload        OCTET STRING          -- codec output, or its AEAD ciphertext; always last
+}
+
+Sealing ::= SEQUENCE {
+    epoch  INTEGER (0..MAX),
+    nonce  OCTET STRING (SIZE (12))
 }
 
 -- How to rebuild one distinct original file.
@@ -216,6 +291,77 @@ Trailer ::= SEQUENCE {
     formatId        OBJECT IDENTIFIER,   -- id-lysis again, to confirm the trailer
     manifestOffset  OCTET STRING (SIZE (8)),  -- big-endian u64; fixed size on purpose
     manifestDigest  Digest
+}
+
+-- Encryption ---------------------------------------------------------
+
+KeyEpoch ::= SEQUENCE {
+    epoch        INTEGER (0..MAX),
+    aead         OBJECT IDENTIFIER,      -- id-aes256-GCM, id-alg-AEADChaCha20Poly1305, ...
+    hash         OBJECT IDENTIFIER,      -- for the HKDF subkeys and keyed digests
+    slots        SEQUENCE SIZE (1..MAX) OF KeySlot
+}
+
+KeySlot ::= CHOICE {
+    recipient  [0] RecipientSlot,
+    password   [1] PasswordSlot
+}
+
+RecipientSlot ::= SEQUENCE {
+    kem            ProtocolKemParams,
+    recipientId    OCTET STRING,         -- Digest of the recipient's encapsulation key
+    salt           OCTET STRING (SIZE (32)),  -- HKDF-Extract salt in Combine
+    kemCiphertext  OCTET STRING,         -- PQ ciphertext || traditional ciphertext
+    wrapNonce      OCTET STRING (SIZE (12)),
+    wrappedKey     OCTET STRING          -- AEAD(KEK, CK): 32 octets plus the tag
+}
+
+ProtocolKemParams ::= SEQUENCE {
+    pqKem       [0] OBJECT IDENTIFIER OPTIONAL,  -- id-alg-ml-kem-768 / -1024; absent = None
+    tradKem     [1] OBJECT IDENTIFIER OPTIONAL,  -- id-X25519, id-X448, secp256r1, secp521r1
+    hash        OBJECT IDENTIFIER,               -- SHA-2 or SHA-3, 256/384/512
+    seedLength  INTEGER (32..MAX) DEFAULT 32     -- the paper's entropy byte count
+}
+
+PasswordSlot ::= SEQUENCE {
+    kdf         AlgorithmIdentifier,     -- id-vlinder-argon2id with Argon2idParams,
+                                         -- or id-PBKDF2 with PBKDF2-params (RFC 8018)
+    wrapNonce   OCTET STRING (SIZE (12)),
+    wrappedKey  OCTET STRING
+}
+
+Argon2idParams ::= SEQUENCE {
+    salt         OCTET STRING (SIZE (32)),
+    memoryKiB    INTEGER (8..MAX),
+    iterations   INTEGER (1..MAX),
+    parallelism  INTEGER (1..16777215),
+    version      INTEGER DEFAULT 19       -- 0x13, Argon2 version 1.3
+}
+
+AlgorithmIdentifier ::= SEQUENCE {
+    algorithm   OBJECT IDENTIFIER,
+    parameters  ANY DEFINED BY algorithm OPTIONAL
+}
+
+-- A sealed DER value: the plaintext is the DER encoding of a Manifest.
+Sealed ::= SEQUENCE {
+    epoch       INTEGER (0..MAX),
+    nonce       OCTET STRING (SIZE (12)),
+    ciphertext  OCTET STRING
+}
+
+-- Key files (lysis keygen). The private key file holds the paper's
+-- decapsulation key: seed || Digest(encapsulation key).
+LysisPublicKey ::= SEQUENCE {
+    formatId          OBJECT IDENTIFIER,   -- id-lysis
+    kem               ProtocolKemParams,
+    encapsulationKey  OCTET STRING
+}
+
+LysisPrivateKey ::= SEQUENCE {
+    formatId          OBJECT IDENTIFIER,   -- id-lysis
+    kem               ProtocolKemParams,
+    decapsulationKey  OCTET STRING
 }
 
 -- How chunk boundaries were found. Readers don't need it; writers that
@@ -266,6 +412,8 @@ Codec ::= ENUMERATED {
 END
 ```
 
+Standard object identifiers used by the encryption records: ML-KEM-768 `2.16.840.1.101.3.4.4.2` and ML-KEM-1024 `2.16.840.1.101.3.4.4.3` (RFC 9935); X25519 `1.3.101.110` and X448 `1.3.101.111` (RFC 8410); P-256 `1.2.840.10045.3.1.7` and P-521 `1.3.132.0.35`; SHA-256/384/512 and SHA3-256/384/512 under `2.16.840.1.101.3.4.2` (`.1`, `.2`, `.3`, `.8`, `.9`, `.10`); AES-256-GCM `2.16.840.1.101.3.4.1.46`; ChaCha20-Poly1305 `1.2.840.113549.1.9.16.3.18` (RFC 8103); PBKDF2 `1.2.840.113549.1.5.12` (RFC 8018). Argon2id and AES-256-GCM-SIV have no standard OID that I could find, hence the proposed Vlinder arcs above. The hybrid construction gets its own OID (`id-vlinder-protocolKem`) so key files and other formats can name it.
+
 Notes on the format:
 
 - **Why the payload goes last in a blob.** The rest of the blob record is small; the payload can be many GB and is streamed. Lysis writes the payload's tag and length by hand (the length is known because the candidate already sits in a temp file) and copies the bytes. Each record stays plain definite-length DER.
@@ -285,6 +433,15 @@ Notes on the format:
 | xz / LZMA2 | `liblzma` 0.4.x (maintained successor to `xz2`) | Exists, can build xz statically. | MIT or Apache-2.0; xz itself 0BSD | Yes |
 | OpenZL | upstream facebook/openzl v0.2.0; Rust: `openzl-sys` (third-party raw FFI, binds 0.3.0), `rust-openzl` 0.1.0 | Pre-1.0. C11/C++17 library with a C header. Upstream says API, format and codec set may change; only release-tagged versions are for real use. Bindings tested on x86_64 glibc only. | Upstream BSD; `openzl-sys` MIT or Apache-2.0 | Yes |
 | Chunking | `fastcdc` 5.0.0 (released 2026-08-22, about 1.6 million recent downloads) | Pure Rust FastCDC with `ronomon`, `v2016` and `v2020` chunkers; `v2020` has `StreamCDC` over any `Read`, plus an async variant. Same input gives the same cut points. | MIT | Yes |
+| ML-KEM | `ml-kem` 0.3.8 (RustCrypto, released 2026-12-12) | ML-KEM-512/768/1024 per FIPS 203. `DecapsulationKey::from_seed` takes the 64-octet (d, z) seed. Its README says it has never been independently audited. | Apache-2.0 or MIT | Yes |
+| X25519 | `x25519-dalek` 3.0.0 | Mature, widely used. | BSD-3-Clause | Yes |
+| X448 | `x448` 0.6.0 (crate-crypto, old) or RustCrypto's `x448` 0.14.0-pre.12 (pre-release) | The weakest link: the stable crate is old and the maintained one is still a pre-release. | Apache-2.0 or MIT | Yes |
+| P-256, P-521 | `p256` 0.14.0, `p521` 0.14.1 (RustCrypto) | Mature; compressed SEC1 points through `elliptic-curve`. | Apache-2.0 or MIT | Yes |
+| AEADs | `aes-gcm` 0.11.1, `chacha20poly1305` 0.11.0, `aes-gcm-siv` 0.12.1 (RustCrypto) | Mature. | Apache-2.0 or MIT | Yes |
+| HKDF, HMAC, SHA-3 | `hkdf` 0.13.0, `hmac` 0.13.0, `sha3` 0.12.0 (includes SHAKE256) | Mature. | MIT or Apache-2.0 | Yes |
+| KBKDF (SP 800-108) | `kbkdf` 0.0.1 / 0.1.0-rc.1 | Too young to rely on. Counter-mode KBKDF is about 30 lines over `hmac`, so Lysis implements it and tests it against NIST's CAVP vectors. | MIT or Apache-2.0 | Yes |
+| Password KDF | `argon2` 0.6.0; `pbkdf2` 0.13.0 (optional) | Mature. | MIT or Apache-2.0 | Yes |
+| Secret hygiene | `zeroize` 1.9.2, `subtle` 2.6.1 (constant-time compare) | Mature. | Apache-2.0 or MIT; BSD-3-Clause | Yes |
 | DER | `der` 0.8.x with `derive` (RustCrypto) | Mature, widely used. Strict DER only, no BER. | MIT or Apache-2.0 | Yes |
 | Hash | `sha2` (RustCrypto) | Mature. | MIT or Apache-2.0 | Yes |
 | Parallelism | `std::thread` or `rayon` | Mature. | MIT or Apache-2.0 | Yes |
@@ -306,7 +463,10 @@ The name `lysis` is free on crates.io today.
 2. **preflate-rs corrections format** may change between versions. Mitigation: exact version in the archive and the matching binary kept.
 3. **Little gain on already-compressed media.** Mitigation: short-circuit to `stored` so it costs little time.
 4. **Memory and time.** zstd ultra with a big window and xz 9e are slow and memory-hungry on multi-GB files. Mitigation: window cap, size-based candidate list, bounded parallelism.
-5. **Manifest size.** The manifest is held in memory while writing and reading. Millions of files or chunks make it large. Mitigation: chunk-size floor, and splitting the manifest is possible in a later format version.
+5. **Custom cryptography.** The protocol KEM is a new construction, implemented on an unaudited ML-KEM crate and, for X448, a pre-release or old crate. Mitigation: test vectors from the paper's Python proof of concept, NIST vectors for every primitive, and an outside review before any archive relies on it.
+6. **Nonce reuse** if two writers append to one epoch at once. Mitigation: a file lock while writing, and the next counter value recorded in each manifest.
+7. **Lost keys.** An archive whose every slot's secret is lost can't be recovered. Mitigation: encourage at least two slots (for example a recipient key and a password kept offline).
+8. **Manifest size.** The manifest is held in memory while writing and reading. Millions of files or chunks make it large. Mitigation: chunk-size floor, and splitting the manifest is possible in a later format version.
 
 ## Rough gains by file type
 
@@ -344,8 +504,9 @@ This follows the vln-devsecops `guidance` repository (compliance scaffold, relea
 3. Whole-file dedup, then zstd, xz and stored candidates with the winner rule, the margin, codec exclusion and the round-trip check.
 4. preflate-rs prep for ZIP, PNG and gzip; then the PDF stream scanner.
 5. Block-level dedup with FastCDC, its options and CLI flags, and append that reuses the recorded parameters.
-6. OpenZL behind a feature flag, and the musl C++ build test.
-7. A `lysis stats` report on a sample folder, to replace the rough table above with measured numbers.
+6. The `protocol-kem` crate (KeyGen, Encapsulate, Decapsulate) with vectors from the Python proof of concept, then encryption: key epochs, recipient and password slots, sealed blobs and manifest, keyed digests and keyed chunking.
+7. OpenZL behind a feature flag, and the musl C++ build test.
+8. A `lysis stats` report on a sample folder, to replace the rough table above with measured numbers.
 
 ## Sources
 
@@ -356,3 +517,6 @@ This follows the vln-devsecops `guidance` repository (compliance scaffold, relea
 - liblzma crate: <https://github.com/Portable-Network-Archive/liblzma-rs>
 - der crate: <https://docs.rs/der/=0.8.3/>
 - fastcdc crate: <https://github.com/nlfiedler/fastcdc-rs>
+- ML-KEM OIDs: RFC 9935, <https://www.rfc-editor.org/rfc/rfc9936>
+- Argon2: RFC 9106, <https://www.rfc-editor.org/rfc/rfc9106>
+- RustCrypto crates: <https://github.com/RustCrypto>
