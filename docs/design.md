@@ -208,8 +208,20 @@ Section 10.3 notes that the paper's HKDF info doesn't include the parameter set.
   - for a sealed manifest (`ManifestAad`): the record type, the digest of the DER `ArchiveHeader`, the offset and digest of the epoch's `KeyEpoch` record, the epoch number, the segment size, the sealed record's own offset, and the offset and record digest of the previous manifest when there is one. That ties the manifest to its header, its epoch's slots, its place in the file and the chain of earlier manifests.
   - Digests here use the header's `digestAlgorithm`, and a record's digest covers the whole record, tag and length included, as the trailer's manifest digest does. The sealed manifest names its `KeyEpoch` record's offset, so a reader finds the slots without scanning; there is exactly one `KeyEpoch` per epoch number, and a reader refuses a second.
 - **Manifest.** The whole DER `Manifest` is sealed as one `sealedManifest` record, in segments like a blob. Paths, sizes, times, the dedup index and the chunking parameters are all encrypted.
-- **No silent downgrade to plaintext.** A reader that was given a key or password refuses a plain `[2] Manifest` as the newest manifest, so an attacker can't strip the encryption by appending an unencrypted manifest. A reader with no key that finds a plain newest manifest has `lysis verify` walk the records and warn if any `KeyEpoch` came before it. Pointing a new trailer at an older sealed manifest doesn't work either: the newest manifest must end where the trailer starts, and its offset is authenticated, so an old manifest can't be moved there. Truncating the whole file back to an older trailer can't be detected from the file alone; a caller that needs that guarantee keeps the newest manifest digest elsewhere.
-- **Open question: who wrote an append.** Encryption doesn't say who wrote an epoch: anyone with a recipient's encapsulation key can append an epoch, blobs and a sealed manifest that decrypt correctly for that recipient. Signing manifests (for example with ML-DSA and Ed25519) or a reader rule for which epochs to trust is Ronald's decision and isn't designed here yet.
+- **Binding the header** (Ronald, 2026-12-19: both ways, because encryption is optional). Nothing in the format authenticates the header on its own, and it carries the archive's hash and version, so it is bound twice:
+  - **Encrypted:** the digest of the DER `ArchiveHeader` is in every `BlobAad` and `ManifestAad`, and the header itself is in every `KekContext` and `CommitmentContext`. A changed header makes every slot's unwrap and every segment's tag fail.
+  - **Plain and sealed alike:** every `Manifest` starts with `headerDigest`, the digest of the DER `ArchiveHeader` (the value inside the record, as in `BlobAad` and `ManifestAad`) with the header's `digestAlgorithm`. The trailer digests the manifest, so the chain trailer, manifest, header covers the header too. A reader recomputes it and refuses a mismatch. Inside a sealed manifest the field repeats what the associated data already binds; it stays so both kinds of manifest have one schema.
+  - Format v1 isn't released yet, so this changes v1 rather than adding a version; archives written by the code so far stop opening once the code follows, which is fine for test files.
+  - An archive that is neither encrypted nor signed is only protected against accidental damage (Ronald, 2026-12-19): anyone who edits it can recompute every digest. Integrity against a deliberate edit needs encryption or a signature.
+- **No silent downgrade to plaintext.** A reader that was given a key or password refuses a plain `[2] Manifest` as the newest manifest, so an attacker can't strip the encryption by appending an unencrypted manifest. Pointing a new trailer at an older sealed manifest doesn't work either: the newest manifest must be followed only by its signature record, if any, and then the trailer, and its offset is authenticated, so an old manifest can't be moved there. Truncating the whole file back to an older trailer can't be detected from the file alone; a caller that needs that guarantee keeps the newest manifest digest elsewhere.
+- **Replacing the whole archive is the reader's to refuse** (Ronald, 2026-12-19). The format can't stop someone from replacing an encrypted archive with a plaintext one they wrote themselves: that file is a valid archive, with nothing in it that says it was ever meant to be encrypted. So it is reader policy, or a signature (see "Signing appends"). A reader that was given a key or password, or told to expect encryption, refuses an archive whose newest manifest is plain, which covers every archive with no sealed records, and says so; it never falls back to reading it as plaintext. In the library this is an expectation passed to `open` (encryption required, or not); the CLI sets it whenever `--key` or `--password` is given, and a config option can set it for every archive. Expecting encryption doesn't say who wrote the archive: anyone with a recipient's encapsulation key can write a valid encrypted replacement, which only a signature under a trust policy catches.
+- **Once anything is sealed, everything must say so** (Ronald, 2026-12-19). If any record is sealed, a reader checks that the archive consistently says encrypted, and refuses it, with or without a key, where it doesn't: an archive that is encrypted in one place and plain in another is damaged or has been tampered with. The checks:
+  - A plain manifest is never newer than a `KeyEpoch` or a sealed manifest. `previous` is required in every manifest after the first, and may point at a `[2]` or a `[5]` record. A reader without a key checks the record type at `previous` (a sealed `[5]` under a plain newest manifest is refused); under an encryption or signing policy it walks the record headers, without reading payloads, so it checks the whole chain rather than trusting `previous`. `lysis verify` always walks every record.
+  - A sealed manifest lists only sealed blobs (each with `sealing`), and every blob key, content digest, part and file content in it is keyed: it names the HMAC form of its epoch's hash, never a plain digest.
+  - A plain manifest lists no sealed blob and no keyed digest.
+  - Every sealed record names an epoch whose `KeyEpoch` record comes before it in the file.
+  - An encrypted append to a plain archive can't carry the plain files forward (a sealed manifest lists only sealed blobs), so they stay reachable only through `previous`. Proposed: the writer refuses to start encryption on a plain archive unless told to, and says so.
+- **Who wrote an append.** Encryption doesn't say who wrote an epoch: anyone with a recipient's encapsulation key can append an epoch, blobs and a sealed manifest that decrypt correctly for that recipient. Signatures answer that; see "Signing appends" below (Ronald, 2026-12-19: "we definitely want to sign it").
 - **Trailer.** Stays in the clear (the manifest's offset and the digest of the sealed bytes), so a reader can still find the manifest before it has the key.
 
 ### Encryption and deduplication
@@ -245,6 +257,39 @@ Section 10.3 notes that the paper's HKDF info doesn't include the parameter set.
 - `lysis create --recipient NAME.lyspub ...` (repeatable), `--password`, `--argon2-profile rfc9106-high-memory|rfc9106-balanced|owasp-minimum|owasp-46mib|owasp-12mib`, `--argon2-memory`, `--argon2-iterations`, `--argon2-parallelism` (these override the profile), `--aead aes-256-gcm-siv|aes-256-gcm|chacha20-poly1305` (GCM-SIV by default; with AES-256-GCM or ChaCha20-Poly1305, a machine whose random generator repeats, such as a cloned virtual machine, can reuse a nonce, which GCM-SIV makes harmless).
 - `lysis extract|list|verify --key NAME.lyskey` or `--password`.
 - `lysis add-slot` and `lysis remove-slot`: still to be decided. The file is append-only, so they can't rewrite an epoch's slots in place, there is one `KeyEpoch` per epoch number, and a removed recipient who kept CK can still read that epoch. The likely shape is that a slot change starts a new epoch with a fresh CK; that is Ronald's call.
+
+## Signing appends
+
+Decided (Ronald, 2026-12-19): archives are signed, and Lysis supports several signature algorithms, named by `AlgorithmIdentifier` like everything else. The default is SLH-DSA on its own (Ronald, 2026-12-20): its security rests only on the hash, so it needs no classical partner. Its parameter set, the rest of the algorithm set and whether signing is required are proposals below, marked as such, for Ronald to settle. Nothing here is in the code yet.
+
+- **What is signed.** Each append (the first write included) ends with an `AppendSignature` record between its manifest and the trailer. Every signer signs the DER of a `SignedContext`, rebuilt and never stored: a purpose identifier and version, the archive's format identifier, the digest of the DER `ArchiveHeader`, the signer's own `signerId` and its full list of algorithms, the offset and digest of this append's manifest record as stored (plain or sealed), the epoch's `KeyEpoch` record when the append is encrypted, and the previous manifest and previous `AppendSignature` records when there are any. The manifest names every blob by key and offset, and a blob key is the digest of its decoded bytes, so the signature covers the header, every file and its contents, the key slots and the chain of earlier appends.
+- **The manifest names its signers.** Each manifest lists the `signerId` of every intended signer and a reference to the previous `AppendSignature` record. The manifest is digested by the trailer (and sealed when encrypted), so deleting or replacing a signature record, or swapping in another trusted signer's signature, is detected.
+- **Signing what is stored.** In an encrypted archive the signature covers the sealed manifest's bytes and the `KeyEpoch` record, so anyone can check who wrote an append without being able to decrypt it. Because the `KeyEpoch` (with `ckCommitment`) is signed, a signer can't publish one signed ciphertext that decrypts to two contents under two keys. What a reader without the key can check: who signed the manifest ciphertext and the key slots. Only a recipient can check that the blobs decrypt. The cost is metadata: signer identifiers are stable, so they link archives signed by the same key, and anyone holding a candidate public key can confirm it; the number of signers and their algorithms show too. (Proposed; the alternative, signing inside the encryption, hides all that but means only a recipient can check.)
+- **Who signed: a key identifier.** Each signature carries `signerId`, the digest (with the header's `digestAlgorithm`) of the signer's public key file, as recipient slots carry `recipientId`. The header has no key identifier: an archive has one header but each append can have different signers. A reader looks `signerId` up among the public keys it trusts (a `trusted_signers` list in `~/.lysis/config.yml`, or `--trust NAME.lyspub`).
+- **The trusted key decides the algorithm.** A key file fixes its algorithm or, for a hybrid key, its algorithms. The reader takes them from the trusted key, never from the archive: a `SignerInfo` whose algorithm doesn't match the key exactly is refused, every algorithm of a hybrid key must appear exactly once and verify, and a missing half is a refusal, as it is for the hybrid KEM. Because `SignedContext` names the signer and all of its algorithms, half of a hybrid signature never verifies as a stand-alone signature.
+- **Several algorithms, several signatures.** `AppendSignature` holds one to eight `SignerInfo` entries, so one append can carry the signatures of several people. A hybrid signing key (for example ML-DSA-65 with Ed25519) is one key file holding both public keys, with one `signerId`. SLH-DSA keys stand alone: SLH-DSA rests only on the hash, so pairing it with a classical algorithm adds nothing (Ronald, 2026-12-20). Where an algorithm takes a context string (ML-DSA, SLH-DSA, Ed448), it is `"Lysis append"`. SLH-DSA and ML-DSA sign in hedged (randomised) mode, ECDSA deterministically (RFC 6979) with low-S, and Ed25519 is verified strictly.
+- **Candidate algorithms** (proposed; OIDs from NIST's registry and RFC 8410 / RFC 5758):
+  - SLH-DSA (FIPS 205), stateless and hash-based, so its security rests only on the hash: SHA2-128s (`2.16.840.1.101.3.4.3.20`, 7,856-octet signatures, 32-octet public key, NIST category 1), SHA2-192s (`.22`, 16,224 octets, category 3) and SHA2-256s (`.24`, 29,792 octets, category 5), and the SHAKE sets. The small ("s") sets sign slowly (around a second) and verify quickly, which suits one signature per append.
+  - ML-DSA (FIPS 204): ML-DSA-65 (`2.16.840.1.101.3.4.3.18`, 3,309 octets) and ML-DSA-87 (`.19`, 4,627 octets). Much faster to sign, but a newer lattice assumption.
+  - Ed25519 (`1.3.101.112`) and Ed448 (`1.3.101.113`), 64 and 114 octets.
+  - ECDSA on P-521 with SHA-512 (`1.2.840.10045.4.3.4`), following RFC 5480 as the P-521 KEM does; the curve comes from the trusted key.
+  - HMAC with a shared key, for closed setups where every reader and writer holds the same secret. It is not a signature: anyone who can check it can forge it. If kept, it is a separate key type with a random 256-bit key (never a password), a random label as its identifier, and it never counts as a trusted signer.
+- **Reader policy.** Signing is optional in the format; the reader decides what it needs, as it does for encryption:
+  - A reader that trusts at least one signer (from the config or `--trust`) checks every append whose manifest it uses, back through the chain, not only the newest, and refuses the archive if any of them isn't signed by a key it trusts. It also refuses a replacement archive that isn't signed at all.
+  - The writer checks the previous append under its own trust policy before it signs a new one, so its signature never vouches for entries an untrusted append put there.
+  - Once signed, always signed: after a signed append, every later append must be signed, checked by walking the record headers.
+  - A signature that doesn't verify is a refusal, never a warning. A `signerId` the reader has no key for can't be checked: it is reported as "unverified, claims signer X", never counted as signed and never shown as a signer. An append is accepted when every trusted signer it names has signed and verifies.
+  - Proposed: the trust list can give a key a role (owner, backup client) and require a minimum (for example a post-quantum algorithm), so a weaker or lower-privilege trusted key can't stand in for the owner's.
+  - Signatures don't stop a rollback: truncating to an older trailer leaves a valid signed archive. A caller that needs that guarantee keeps the newest signature's digest elsewhere.
+- **Layout change.** The newest manifest is followed by at most one `AppendSignature` record and then the trailer. The code that exists today refuses anything between the manifest and the trailer; it changes with the signing code, before v1 is released.
+- **Keys.** `lysis keygen --sign slh-dsa-sha2-192s` (or `ml-dsa-65+ed25519`, for example) writes a signing key pair. The key files gain a signing variant beside the KEM one (proposed: `LysisPublicKey` and `LysisPrivateKey` hold a CHOICE of KEM and signing keys, keeping their OIDs), so a key file says what it is for; the exact shape comes with the code. `lysis create|append --sign NAME.lyskey` (repeatable) signs.
+
+Choices for Ronald, with my recommendation:
+
+1. **SLH-DSA parameter set for the default.** I recommend SLH-DSA-SHA2-192s: about 16 KB per append, and NIST category 3 like the default key exchange (ML-KEM-768). SLH-DSA-SHA2-128s is half the size (about 7.9 KB) at category 1, which suits archives with many small appends. Both sign in about a second or two and verify quickly. ML-DSA-65 with Ed25519 stays available for fast signing (about 3.4 KB).
+2. **The supported set.** I recommend SLH-DSA (SHA2 and SHAKE, 128s, 192s, 256s), ML-DSA-65 and -87, Ed25519, Ed448 and ECDSA P-521. I recommend leaving HMAC out unless a shared-key setup is a real need, since both reviews flagged it.
+3. **Required or optional.** I recommend optional in the format and required by reader policy whenever a trusted signer is configured, plus "once signed, always signed".
+4. **Sign the stored bytes or the plaintext.** I recommend the stored bytes, so anyone can check who wrote an append; the signer's identifier is then visible.
 
 ## Round-trip check
 
@@ -288,6 +333,9 @@ id-lysis-fileFormat    OBJECT IDENTIFIER ::= { id-lysis 0 }
 id-lysis-archive       OBJECT IDENTIFIER ::= { id-lysis-fileFormat 1 }  -- .lys
 id-lysis-publicKey     OBJECT IDENTIFIER ::= { id-lysis-fileFormat 2 }  -- .lyspub
 id-lysis-privateKey    OBJECT IDENTIFIER ::= { id-lysis-fileFormat 3 }  -- .lyskey
+-- Proposed, for Ronald to confirm: an arc for what a signature is for.
+id-lysis-purpose       OBJECT IDENTIFIER ::= { id-lysis 1 }
+id-lysis-appendSignature OBJECT IDENTIFIER ::= { id-lysis-purpose 1 }
 
 -- Security arc (decided): .0 security, .0.1 algorithms
 id-vlinder-security    OBJECT IDENTIFIER ::= { id-vlinder 0 }
@@ -309,7 +357,9 @@ LysisRecord ::= CHOICE {
     manifest       [2] Manifest,
     trailer        [3] Trailer,
     keyEpoch       [4] KeyEpoch,         -- encryption only; written before the epoch's blobs
-    sealedManifest [5] Sealed            -- encryption only; replaces manifest
+    sealedManifest [5] Sealed,           -- encryption only; replaces manifest
+    appendSignature [6] AppendSignature  -- signing only; between a manifest and the
+                                         -- trailer (not yet in the code)
 }
 
 ArchiveHeader ::= SEQUENCE {
@@ -379,11 +429,17 @@ BlobLocation ::= SEQUENCE {
 }
 
 Manifest ::= SEQUENCE {
-    previous   [0] INTEGER (0..MAX) OPTIONAL, -- offset of the manifest this one supersedes
+    headerDigest Digest,                  -- of the DER ArchiveHeader, as in the AADs;
+                                          -- binds the header (not yet in the code)
+    previous   [0] INTEGER (0..MAX) OPTIONAL, -- offset of the manifest this one supersedes;
+                                          -- required after the first append
     chunking   [1] ChunkingParams OPTIONAL,   -- absent if no content was chunked
     blobs      SEQUENCE OF BlobLocation, -- sorted by key, no duplicates
     contents   SEQUENCE OF Content,      -- sorted by originalDigest, no duplicates
-    files      SEQUENCE OF FileEntry     -- sorted by path, no duplicates
+    files      SEQUENCE OF FileEntry,    -- sorted by path, no duplicates
+    signers    [2] SEQUENCE SIZE (1..8) OF Digest OPTIONAL,  -- signerIds of this append's
+                                          -- signatures (not yet in the code)
+    previousSignature [3] RecordRef OPTIONAL  -- the previous AppendSignature record
 }
 
 -- Always the last record. Its last field's content is the file's last two
@@ -532,6 +588,38 @@ ManifestAad ::= SEQUENCE {
     } OPTIONAL
 }
 
+-- Signing (not yet in the code) ---------------------------------------
+
+AppendSignature ::= SEQUENCE {
+    signers  SEQUENCE SIZE (1..8) OF SignerInfo
+}
+
+SignerInfo ::= SEQUENCE {
+    signerId   Digest,               -- of the signer's public key file, with the
+                                     -- header's digestAlgorithm
+    algorithm  AlgorithmIdentifier,  -- SLH-DSA, ML-DSA, Ed25519, Ed448, ECDSA P-521, ...
+    signature  OCTET STRING
+}
+
+-- Never stored: what each signer signs, as DER.
+SignedContext ::= SEQUENCE {
+    purpose         OBJECT IDENTIFIER,   -- id-lysis-appendSignature (an OID for this use)
+    version         INTEGER { v1(0) },
+    formatId        OBJECT IDENTIFIER,   -- id-lysis-archive
+    headerDigest    Digest,              -- of the DER ArchiveHeader
+    signerId        Digest,              -- this signer
+    algorithms      SEQUENCE SIZE (1..2) OF AlgorithmIdentifier,  -- all of the key's
+    manifest        RecordRef,           -- this append's manifest record, plain or sealed
+    keyEpoch        [0] RecordRef OPTIONAL,  -- the epoch's KeyEpoch record, when encrypted
+    previousManifest  [1] RecordRef OPTIONAL,
+    previousSignature [2] RecordRef OPTIONAL
+}
+
+RecordRef ::= SEQUENCE {
+    offset  INTEGER (0..MAX),
+    digest  Digest                       -- of the whole record, tag and length included
+}
+
 -- Key files (lysis keygen). The private key file holds the paper's
 -- decapsulation key: seed || Digest(encapsulation key).
 LysisPublicKey ::= SEQUENCE {
@@ -605,7 +693,7 @@ Notes on the format:
 - **Reading.** Records are decoded with the `der` crate from bounded buffers; blob payloads are streamed. The `der` crate is strict DER with no BER mode, which suits this layout. No need for rasn.
 - **Reading untrusted archives** (from the adversarial and security reviews, 2026-12-19). An archive is untrusted input, so a reader:
   - checks every length against the file and a size limit before it allocates, and uses checked arithmetic for offsets;
-  - requires the trailer's manifest offset to lie between the end of the header and the trailer, the manifest to end exactly where the trailer starts, every blob offset to lie between the header and the manifest, a blob record to end before the manifest, and `previous` to point at a `[2]` record before the current manifest;
+  - requires the trailer's manifest offset to lie between the end of the header and the trailer, the manifest to be followed by at most one `AppendSignature` record and then the trailer, every blob offset to lie between the header and the manifest, a blob record to end before the manifest, and `previous` to be present after the first append and to point at a `[2]` or `[5]` record before the current manifest; an `AppendSignature` record is at most 512 KiB and each signature exactly the length its algorithm defines (ECDSA: a DER `Ecdsa-Sig-Value` of at most 139 octets, low-S only);
   - requires paths to be relative and `/`-separated, with no empty, `.` or `..` component, no backslash, colon or control character, and in Unicode NFC; the writer enforces the same rule, and errors quote paths escaped;
   - requires a `stored` blob's payload digest to equal its key and its decoded size to equal the payload length, so a checked payload is tied to the manifest; for other codecs the decoded bytes are checked against the key;
   - treats payload bytes as unverified until the payload digest has been checked;
@@ -702,8 +790,9 @@ This follows the vln-devsecops `guidance` repository (compliance scaffold, relea
 4. preflate-rs prep for ZIP, PNG and gzip; then the PDF stream scanner.
 5. Block-level dedup with FastCDC, its options and CLI flags, and append that reuses the recorded parameters.
 6. The `pqt-kem` crate (KeyGen, Encapsulate, Decapsulate) with vectors from the Python proof of concept, then encryption: key epochs, recipient and password slots, sealed blobs and manifest, keyed digests and keyed chunking.
-7. OpenZL behind a feature flag, and the musl C++ build test.
-8. A `lysis stats` report on a sample folder, to replace the rough table above with measured numbers.
+7. Signing appends: `AppendSignature`, signing key files and the reader policy, once Ronald settles the choices in "Signing appends". The header digest in the manifest comes earlier, with the next change to the reader.
+8. OpenZL behind a feature flag, and the musl C++ build test.
+9. A `lysis stats` report on a sample folder, to replace the rough table above with measured numbers.
 
 ## Sources
 
