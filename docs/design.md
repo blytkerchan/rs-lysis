@@ -7,7 +7,7 @@ Status: design checked against current crate documentation on 2026-12-19. Scaffo
 ## Bottom line
 
 - The design holds up. Every piece exists as a Rust crate, and every licence is compatible with Apache-2.0, except cmix (GPL-3.0), which stays shelved and can only ever be called as a separate program.
-- **OpenZL is the weak point for long-term archives.** It is pre-1.0 (v0.2.0 is the latest release), its own README says the API and compressed format are still subject to change, and the only promise is that release-tagged payloads stay decodable "for at least the next several years". The Rust bindings are third-party. Lysis treats it as experimental: it only wins when it beats the best stable codec by at least 10% (configurable), it can be excluded entirely, and the exact decoder used is kept next to the archive.
+- **OpenZL is the weak point for long-term archives.** It is pre-1.0 (v0.2.0 is the latest release), its own README says the API and compressed format are still subject to change, and the only promise is that release-tagged payloads stay decodable "for at least the next several years". The Rust bindings are third-party. Lysis treats it as experimental: it only wins when it beats the best stable codec by at least 10% (configurable), it can be excluded entirely, and every OpenZL blob must record the exact OpenZL version it was written with in its `CodecInfo` `impl` string, as `openzl <version>; <binding crate> <version>` (for example `openzl 0.3.0; openzl-sys 0.3.0`). The writer takes the OpenZL version from the linked library at run time, not from its own metadata, and refuses to use a build that reports none. A reader doesn't reject a blob over its OpenZL version (Ronald, 2026-12-20): the payload digest already checks the compressed bytes and the blob key checks the decoded ones. So a reader decodes with the OpenZL it was built with, and names the recorded version only when it can't reconstitute the original data, that is when decoding fails or the decoded bytes don't match the blob key. A reader built without OpenZL says "needs lysis built with OpenZL <version>". The recorded version is there so a restore years later knows exactly which decoder to find. After appends written by different builds, one archive can need several OpenZL versions, and `lysis list` and `lysis verify` report each one. The `impl` string is never used to find, download or run a decoder. Lysis can't require the decoder itself to travel with the archive unless the archive were self-extracting (Ronald, 2026-12-20); keeping a release next to an archive stays advice (see "Building for long-term restore").
 - **Already-compressed media gains almost nothing.** Video, audio and JPEG shrink by a few percent at most; the gains are in text, structured data, PDFs and Office files. Deduplication in the format, of whole files and of blocks within files, helps wherever the same content appears more than once.
 - One open question for the prototype: whether preflate-rs's container crate can hand back its uncompressed output (so Lysis can try other compressors on it), or only its own zstd-wrapped output. If only the latter, Lysis uses the lower-level preflate-rs API with its own stream scanner.
 - Optional encryption (new, for review): a random content key per epoch, wrapped by recipient slots that use Ronald's PQ/T hybrid protocol KEM with a Lysis label, a 256-bit salt and a 32-octet output, and by Argon2id password slots. Every algorithm is chosen by OID. A few points in the KEM paper need settling first; see "Encryption".
@@ -703,7 +703,8 @@ PrepKind ::= ENUMERATED {
 
 CodecInfo ::= SEQUENCE {
     codec   Codec,
-    impl    UTF8String,                  -- library and exact version
+    impl    UTF8String (SIZE (1..128)),  -- library and exact version, printable ASCII;
+                                         -- for OpenZL "openzl <ver>; <crate> <ver>" (required)
     params  OCTET STRING OPTIONAL        -- e.g. level, window log
 }
 
@@ -734,6 +735,7 @@ Notes on the format:
   - requires paths to be relative and `/`-separated, with no empty, `.` or `..` component, no backslash, colon or control character, and in Unicode NFC; the writer enforces the same rule, and errors quote paths escaped;
   - requires a `stored` blob's payload digest to equal its key and its decoded size to equal the payload length, so a checked payload is tied to the manifest; for other codecs the decoded bytes are checked against the key;
   - treats payload bytes as unverified until the payload digest has been checked;
+  - refuses a codec `impl` string longer than 128 octets or with anything but printable ASCII, and escapes it when it shows it;
   - reports a newer format version or an unknown hash as "needs a newer lysis" before decoding fields it may not know.
   The CRC-32 in the trailer only frames it; nothing security-relevant rests on it. Without encryption every digest is unkeyed, so the manifest digest guards against damage, not against someone who rewrites the whole file.
 - **Format version.** `ArchiveHeader.version` follows the X.509 pattern (Ronald, 2026-12-19): `Version ::= INTEGER { v1(0) }`, so v1 is encoded as 0, and the field is `[0] Version DEFAULT v1`. DER leaves a field out when it holds its default, so a v1 archive has no version field and readers treat a missing one as v1. A later format version adds a named value (v2(1)) and writes the field. A reader that sees a version it doesn't know stops with "needs a newer lysis".
@@ -779,7 +781,7 @@ The name `lysis` is free on crates.io today.
 
 ## Risks
 
-1. **OpenZL format churn.** Pre-1.0, third-party bindings, "several years" promise. Mitigation: 10% experimental margin, the option to exclude it, pinned decoder kept with the archive, and a one-off re-pack to zstd or xz later if needed.
+1. **OpenZL format churn.** Pre-1.0, third-party bindings, "several years" promise. Mitigation: 10% experimental margin, the option to exclude it, the exact OpenZL version recorded in every OpenZL blob (required), release binaries kept next to archives as advice, and a one-off re-pack to zstd or xz later if needed.
 2. **preflate-rs corrections format** may change between versions. Mitigation: exact version in the archive and the matching binary kept.
 3. **Little gain on already-compressed media.** Mitigation: short-circuit to `stored` so it costs little time.
 4. **Memory and time.** zstd ultra with a big window and xz 9e are slow and memory-hungry on multi-GB files. Mitigation: window cap, size-based candidate list, bounded parallelism.
