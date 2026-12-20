@@ -26,7 +26,10 @@ Planned library API (shape, not final names):
   - `hash: HashAlgorithm`: the archive's hash for every digest (dedup keys, content and blob digests, the trailer). SHA-2-256 (default), SHA-2-384, SHA-2-512, SHA-3-256, SHA-3-384 or SHA-3-512, the same set as the KEM. Recorded in the header's `digestAlgorithm` (left out when SHA-2-256), and every `Digest` names it too; an append always reuses it.
   - `experimental_margin: Percent`: how much smaller an experimental codec must be to win. Default 10%. See "Picking the winner".
   - `chunking: Chunking { enabled, threshold, min, avg, max }`: block-level deduplication, on by default, see "Deduplication".
-  - Window caps, parallelism and the incompressible-media threshold.
+  - `incompressible: Incompressible { enabled, sample, threshold }`: the short-circuit for already-compressed media. Defaults: on, a 4 MiB sample, 1%.
+  - `codec_settings`: zstd level (19), the `--ultra` level (22), the largest zstd window (2^27 by default, at most 2^30), the xz preset (9, extreme), and how many candidates run at once (the number of cores).
+  - `segment_size`: plaintext octets per sealed segment, 1 MiB by default, 4 KiB to 16 MiB as the format allows.
+  - `limits: ReaderLimits`: the resource limits a reader applies to untrusted archives (see "Configurable values").
 - `Report` holds sizes, the winning codec per file, dedup hits, prep steps and timings.
 - Codecs and prep steps sit behind traits (`Codec`, `Prep`). Each codec declares whether it is stable or experimental. Each also sits behind a Cargo feature, so an embedder can build without OpenZL or add a codec without forking.
 
@@ -62,11 +65,24 @@ Decided by Ronald (2026-12-19): the CLI takes a YAML config file, and each layer
     min: 256KiB
     avg: 1MiB
     max: 4MiB
+  incompressible-sample: 4MiB
+  incompressible-threshold: 1%
+  zstd-level: 19
+  zstd-ultra-level: 22
+  zstd-window-log-max: 27
+  xz-preset: 9e
+  jobs: 8
+  segment-size: 1MiB
   aead: aes-256-gcm-siv
   argon2-profile: rfc9106-high-memory
   recipient: [~/.lysis/backup.lyspub]
   ```
 
+- **Configurable values** (Ronald, 2026-12-20: "I don't like hard-coded values"). Every tunable the writer or reader uses is a setting with a built-in default, in the config file and on the command line, and `lysis config` shows where each came from:
+  - writer choices: the hash, excluded codecs, the experimental margin (10%), chunking (4 MiB, 256 KiB, 1 MiB, 4 MiB), the incompressible check (4 MiB sample, 1%), the zstd level (19), ultra level (22) and largest window (2^27), the xz preset (9e), the number of parallel jobs, the sealed segment size (1 MiB), the AEAD and the Argon2id profile or parameters;
+  - reader limits on untrusted archives: Argon2id memory (4 GiB) and the per-open budget (64 GiB-iterations), Argon2id iterations (16) and parallelism (64), PBKDF2 iterations (10,000,000), the largest header record (64 KiB), the most of a blob record read before its payload (64 KiB), the largest manifest (1 GiB), the most records a walk reads (16 million), and the largest `AppendSignature` record (512 KiB). They can be made stricter freely; raising them is allowed up to what the format itself permits, and the Argon2id limits never go below what the default profile needs.
+  - What stays fixed is what the format fixes, because every reader must agree on it: the ranges in the ASN.1 module (segment size 4 KiB to 16 MiB, at most 256 slots and 16 password slots per epoch, a codec `impl` string of at most 128 octets, one to eight signers), and the exact sizes of digests, keys and signatures. The trailer's 1,024-octet cap follows from its fixed shape, so it stays fixed too.
+  - The code today has the reader limits as constants (only the manifest cap can be changed, and only inside the library); turning them and the writer choices into settings comes with the CLI step of the prototype plan.
 - **Strict.** An unknown key or a wrong type is an error that names the file and the line, so a typo can't silently fall back to a default. Passwords never go in the file; they come from the terminal or a file descriptor as before.
 - **Seeing the result.** `lysis config` prints the settings a run would use and which layer each one came from.
 - **Only the CLI reads it.** The library still takes `Options`; `lysis-cli` builds them from the three layers. Software that embeds the library is unaffected.
@@ -79,7 +95,7 @@ For each input file:
 1. **Read and hash.** Stream the file once, computing its digest with the archive's hash (SHA-2-256 by default) and its size. Record its relative path and modification time.
 2. **Deduplicate whole files.** If an identical file (same digest) is already in the archive, add only a file entry that points at the existing content and stop here.
 3. **Classify.** Look at magic bytes and extension: video/audio, JPEG, PNG, ZIP family (docx/xlsx/pptx/odt/zip/epub), PDF, gzip, text-like, other binary.
-4. **Short-circuit incompressible files.** For video, audio and other already-compressed media, run only a quick zstd level 3 on the first few MB. If it saves under 1%, store the file (codec `stored`) and skip the expensive candidates.
+4. **Short-circuit incompressible files.** For video, audio and other already-compressed media, run only a quick zstd level 3 on the first part of the file (the sample, 4 MiB by default). If it saves less than the threshold (1% by default), store the file (codec `stored`) and skip the expensive candidates. The sample size and the threshold are settings (`incompressible-sample`, `incompressible-threshold`, and `--no-incompressible-check` to always run every candidate), in the config file and on the command line (Ronald, 2026-12-20: no hard-coded values).
 5. **Prep (undo existing compression).**
    - ZIP family, PNG, gzip: preflate-rs. Deflate streams are inflated into plaintext plus a small corrections record, so the original bytes can be rebuilt bit for bit. Corrections are typically well under 1% of the inflated size.
    - PDF: find `/FlateDecode` streams and run them through preflate-rs the same way (the preflate-rs container crate lists ZIP, PNG and JPEG, so the PDF scanner may be ours to write).
@@ -245,7 +261,7 @@ Section 10.3 notes that the paper's HKDF info doesn't include the parameter set.
   | `owasp-12mib` | 12 MiB (m = 12288 KiB) | 3 | 1 | OWASP Password Storage Cheat Sheet |
 
   The values match both sources as of 2026-12-19. OWASP presents its configurations as five equal-strength minimums; it also lists 9 MiB with 4 iterations and 7 MiB with 5, which could be added as `owasp-9mib` and `owasp-7mib`. Lysis uses a 32-octet salt where RFC 9106 asks for at least 16.
-- **Limits before any work** (security review, Ronald, 2026-12-19). The slot's parameters come from the file, so a reader checks them against limits before deriving anything, and refuses the archive with an error that names the limit: Argon2id memory at most 4 GiB, iterations at most 16 and parallelism at most 64; PBKDF2 iterations at most 10,000,000; at most 256 slots in an epoch and at most 16 password slots; a KEM ciphertext exactly as long as the slot's KEMs require; and a total Argon2id budget per open of 64 GiB-iterations (the sum of memory times iterations over the slots it tries), so one file can't make a reader run sixteen maximal derivations. The memory limit and the budget can be raised for a big machine (`--argon2-max-memory`, `--argon2-budget`, and the same keys in the config file), never lowered below what the default profile needs. A reader tries password slots in order and stops at the first that unwraps; `--slot N` tries only that slot. A service that opens untrusted archives with a fixed password should pass `--slot`, because each extra slot gives an attacker one more guess at which password it holds. The writer refuses settings beyond the same limits.
+- **Limits before any work** (security review, Ronald, 2026-12-19). The slot's parameters come from the file, so a reader checks them against limits before deriving anything, and refuses the archive with an error that names the limit: Argon2id memory at most 4 GiB, iterations at most 16 and parallelism at most 64; PBKDF2 iterations at most 10,000,000; at most 256 slots in an epoch and at most 16 password slots; a KEM ciphertext exactly as long as the slot's KEMs require; and a total Argon2id budget per open of 64 GiB-iterations (the sum of memory times iterations over the slots it tries), so one file can't make a reader run sixteen maximal derivations. Each of these limits is a setting (see "Configurable values"): the memory limit and the budget can be raised for a big machine (`--argon2-max-memory`, `--argon2-budget`, and the same keys in the config file), never lowered below what the default profile needs; the iteration, parallelism and PBKDF2 limits can be tightened or raised the same way. The slot counts are fixed by the format. A reader tries password slots in order and stops at the first that unwraps; `--slot N` tries only that slot. A service that opens untrusted archives with a fixed password should pass `--slot`, because each extra slot gives an attacker one more guess at which password it holds. The writer refuses settings beyond the same limits.
 - **Memory at decryption.** Opening a password slot needs the memory the writer chose. With the default that is 2 GiB of RAM, so a small machine may fail to open an archive written with it. `lysis list` and `lysis extract` show the slot's memory need before they start, and the CLI help says so.
 - **PBKDF2**, optional. It is worth carrying only for deployments that need FIPS 140-3: NIST SP 800-132 approves PBKDF2, and Argon2id isn't approved. It isn't memory-hard, so it is much weaker against GPU guessing; if used, it should require HMAC-SHA-256 with at least 600,000 iterations. It already has a standard OID, so supporting it costs little. I suggest leaving it out of the defaults and the CLI help, and keeping only the decoder.
 - The CLI reads passwords from the terminal or a file descriptor, never from the command line, where other users could see them.
