@@ -37,11 +37,17 @@ Claude Code session must do.
    reasons, in the PR description. Security matters here: the format will
    carry encryption (a post-quantum/traditional hybrid KEM, Argon2id, AES key
    wrap, AEAD), and every archive is untrusted input.
-4. **Checks.** `cargo fmt --all --check`, `cargo clippy --workspace
+4. **Untrusted input.** Code that reads archive bytes must be exercised by
+   a fuzz target in `fuzz/` (behind the digest and CRC checks too, as the
+   `sealed_*` targets do) and covered by a property in
+   `crates/lysis/tests/properties.rs`. Before pushing a change to the reader,
+   run the affected fuzz targets for at least ten minutes (see
+   `CONTRIBUTING.md`) and turn every crash into a failing test first.
+5. **Checks.** `cargo fmt --all --check`, `cargo clippy --workspace
    --all-targets -- -D warnings`, `cargo test --workspace`, and markdownlint
    on changed Markdown. CI runs them on Linux and Windows on the latest stable
    Rust.
-5. **Conventional Commits.** Format changes are breaking unless they only add
+6. **Conventional Commits.** Format changes are breaking unless they only add
    a codec or prep kind.
 
 ## Limits

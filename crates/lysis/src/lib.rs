@@ -15,6 +15,9 @@ pub mod error;
 pub mod format;
 pub mod hash;
 
+/// The DER crate the format types are built on, so callers (and the fuzz
+/// targets) encode and decode with the same version.
+pub use der;
 pub use error::{Error, Result};
 pub use hash::HashAlgorithm;
 

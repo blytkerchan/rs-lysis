@@ -1,0 +1,67 @@
+[package]
+name = "lysis-fuzz"
+description = "Coverage-guided fuzz targets for the Lysis reader (cargo fuzz, nightly)."
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4.10"
+lysis = { path = "../crates/lysis" }
+
+# Not part of the main workspace: the targets need nightly and libFuzzer,
+# and every other build uses stable on Linux and Windows.
+[workspace]
+
+[[bin]]
+name = "trailer"
+path = "fuzz_targets/trailer.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "records"
+path = "fuzz_targets/records.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "der_records"
+path = "fuzz_targets/der_records.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "open_archive"
+path = "fuzz_targets/open_archive.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sealed_manifest"
+path = "fuzz_targets/sealed_manifest.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sealed_trailer"
+path = "fuzz_targets/sealed_trailer.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "paths"
+path = "fuzz_targets/paths.rs"
+test = false
+doc = false
+bench = false

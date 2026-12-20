@@ -65,6 +65,8 @@ jobs:
         run: cargo test --workspace --target ${{ matrix.target }} --lib --bins
       - name: Acceptance tests (BDD)
         run: cargo test --workspace --target ${{ matrix.target }} --test bdd
+      - name: Property tests (proptest)
+        run: cargo test -p lysis --target ${{ matrix.target }} --test properties
       - name: DER cross-check (openssl asn1parse)
         env:
           LYSIS_REQUIRE_OPENSSL: ${{ matrix.require_openssl }}
@@ -94,7 +96,11 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-llvm-cov
-      - name: Measure coverage (unit and BDD tests), lines at 95% or more
+      - name: Measure coverage (unit, BDD and property tests), lines at 95% or more
+        # A fixed seed keeps the property tests, and so the coverage figure,
+        # the same from run to run.
+        env:
+          PROPTEST_RNG_SEED: "1"
         run: >-
           cargo llvm-cov --branch --workspace
           --json --output-path coverage.json
@@ -108,3 +114,69 @@ jobs:
           --json coverage.json
           --threshold 95
           --summary "${GITHUB_STEP_SUMMARY}"
+
+  fuzz:
+    name: fuzz ${{ matrix.target }} (60 s)
+    needs: lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: trailer
+            seeds: seeds/archives
+          - target: records
+            seeds: seeds/archives
+          - target: der_records
+            seeds: seeds/der
+          - target: open_archive
+            seeds: seeds/archives
+          - target: sealed_manifest
+            seeds: seeds/manifests
+          - target: sealed_trailer
+            seeds: seeds/trailers
+          - target: paths
+            seeds: seeds/paths
+    defaults:
+      run:
+        working-directory: fuzz
+    steps:
+      - uses: actions/checkout@v7
+      # libFuzzer needs nightly; the fuzz crate is outside the workspace so
+      # no other job builds it.
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz
+          key: fuzz-${{ matrix.target }}
+      - name: Install cargo-fuzz (pinned, from source)
+        run: cargo install cargo-fuzz --locked --version 0.13.2
+      - name: Use the committed lock file
+        run: cargo fetch --locked
+      - name: fmt and clippy on the fuzz crate
+        if: matrix.target == 'trailer'
+        run: cargo fmt --check && cargo clippy --locked --all-targets -- -D warnings
+      # The corpus grows from run to run, so 60 seconds builds on the last
+      # run's work instead of starting from the seeds.
+      - uses: actions/cache@v6
+        with:
+          path: fuzz/corpus/${{ matrix.target }}
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
+          restore-keys: fuzz-corpus-${{ matrix.target }}-
+      - name: Fuzz for 60 seconds, with overflow checks and debug assertions
+        run: >-
+          mkdir -p corpus/${{ matrix.target }} &&
+          cargo fuzz run -O -a ${{ matrix.target }}
+          corpus/${{ matrix.target }} ${{ matrix.seeds }}
+          -- -max_total_time=60 -timeout=10 -rss_limit_mb=2048
+      - name: Keep the crashing input
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: fuzz-${{ matrix.target }}-artifacts
+          path: fuzz/artifacts/${{ matrix.target }}
+          if-no-files-found: ignore
+          retention-days: 7
