@@ -23,7 +23,7 @@ Planned library API (shape, not final names):
 - `ArchiveReader::open(source: impl Read + Seek, limits: ReaderLimits)` (the resource limits a reader applies to untrusted archives; see "Configurable values"), with `entries()`, `extract(entry, sink)`, `extract_all(dir)` and `verify() -> Report`.
 - `Options`:
   - `exclude_codecs: BTreeSet<CodecId>`: codecs never tried. Empty by default.
-  - `hash: HashAlgorithm`: the archive's hash for every digest (dedup keys, content and blob digests, the trailer). SHA-2-256 (default), SHA-2-384, SHA-2-512, SHA-3-256, SHA-3-384 or SHA-3-512, the same set as the KEM. Recorded in the header's `digestAlgorithm` (left out when SHA-2-256), and every `Digest` names it too; an append always reuses it.
+  - `hash: HashAlgorithm`: the hash for the content and blob digests the call writes (dedup keys, payload digests). SHA-2-256 (default), SHA-2-384, SHA-2-512, SHA-3-256, SHA-3-384 or SHA-3-512, the same set as the KEM. Recorded in the header's `digestAlgorithm` (left out when SHA-2-256), and every `Digest` names its own algorithm. The library takes the hash per call, so a library user can mix them; one hash per run is a CLI rule (see "One hash" below).
   - `experimental_margin: Percent`: how much smaller an experimental codec must be to win. Default 10%. See "Picking the winner".
   - `chunking: Chunking { enabled, threshold, min, avg, max }`: block-level deduplication, on by default, see "Deduplication".
   - `incompressible: Incompressible { enabled, sample, threshold }`: the short-circuit for already-compressed media. Defaults: on, a 4 MiB sample, 1%.
@@ -113,7 +113,7 @@ Decided by Ronald (2026-12-19): the CLI takes a YAML config file, and each layer
 
 For each input file:
 
-1. **Read and hash.** Stream the file once, computing its digest with the archive's hash (SHA-2-256 by default) and its size. Record its relative path and modification time.
+1. **Read and hash.** Stream the file once, computing its digest with the run's hash (SHA-2-256 by default) and its size. Record its relative path and modification time.
 2. **Deduplicate whole files.** If an identical file (same digest) is already in the archive, add only a file entry that points at the existing content and stop here.
 3. **Classify.** Look at magic bytes and extension: video/audio, JPEG, PNG, ZIP family (docx/xlsx/pptx/odt/zip/epub), PDF, gzip, text-like, other binary.
 4. **Short-circuit incompressible files.** For video, audio and other already-compressed media, run only a quick zstd level 3 on the first part of the file (the sample, 4 MiB by default). If it saves less than the threshold (1% by default), store the file (codec `stored`) and skip the expensive candidates. The sample size and the threshold are settings (`incompressible-sample`, `incompressible-threshold`, and `--no-incompressible-check` to always run every candidate), in the config file and on the command line (Ronald, 2026-12-20: no hard-coded values).
@@ -167,7 +167,7 @@ Smaller chunks find more duplicates but compress a little worse (each chunk is c
 
 ### The dedup index
 
-The manifest is the dictionary. Every key is a `Digest` made with the archive's hash (the header's `digestAlgorithm`), and each names its algorithm:
+The manifest is the dictionary. Every key is a `Digest` made with the writer's hash (the header's `digestAlgorithm`, unless an append chose another), and each names its algorithm:
 
 - `Manifest.blobs` maps each blob key (the digest of the blob's decoded bytes) to the byte offset of its record in the file. Each key appears once, so each chunk or whole-file stream is stored once.
 - `Manifest.contents` maps each original file's digest to its `Content`: how to rebuild it (prep steps and the ordered list of blob keys).
@@ -209,7 +209,7 @@ Lysis uses the paper's construction unchanged (KeyGen, Encapsulate, Decapsulate,
 - **Transcript.** The paper's transcript (the HKDF-Expand `info`, followed by the label) becomes the DER encoding of the slot's `KekContext`: the archive's `ArchiveHeader`, the epoch number, the epoch's AEAD, key-wrap and hash identifiers, and the slot's `PqtKemParams`, recipient digest and salt. That binds every algorithm choice and the epoch to the KEK, so changing an OID in the file or moving the slot makes the unwrap fail instead of silently downgrading.
 - **Parameters**, in each slot's `PqtKemParams`, shaped like the paper's `KemAlgorithmIdentifier` (section 8.7; Ronald, 2026-12-19): a `KemMode` that is PQ only (ML-KEM-768 or ML-KEM-1024), traditional only (X25519, X448, P-521, and P-256 once the paper's tables include it) or hybrid (one of each), plus the KEM's hash. The seed length follows from the chosen KEMs, as in the paper, so it is no longer stored. Default (hybrid): ML-KEM-768, X25519, SHA-2-256, the first recommended set in section 9.2 of the paper.
 - **Small private key.** The decapsulation key is the paper's: the 32-octet random seed followed by the digest of the encapsulation key, 64 octets in all with a 256-bit hash. ExpandKeys extends the seed to N octets (160 for ML-KEM-768 with X25519), and the first 64 of those are ML-KEM's own (d, z) seed from FIPS 203, which the `ml-kem` crate's `DecapsulationKey::from_seed` takes directly. ML-KEM's 64-octet seed is therefore derived, never stored.
-- **One hash** (decided by Ronald, 2026-12-19). One hash setting (SHA-2-256 by default) covers the archive's digests, the KEM in every recipient slot, the HKDF subkeys and the keyed digests. The header names the archive's hash, each slot's `PqtKemParams` names the KEM's, and an epoch may name its own, falling back to the header's; see "Where the hash lives" below. A key pair is made for one hash, because the decapsulation key stores a digest of the encapsulation key, so the key files record their hash (in their `PqtKemParams`) and the writer refuses a recipient key whose hash differs from the slot's.
+- **One hash, in the CLI** (decided by Ronald, 2026-12-19; scoped to the CLI on 2026-12-20). In one run, the CLI's single hash setting (SHA-2-256 by default) covers everything it writes: the archive's digests, the KEM in every recipient slot, the HKDF subkeys and the keyed digests. The restriction is the CLI's, not the format's or the library's: in the format, and so for a reader, the hash may change from one blob to the next, and the KEM's hash stays independent of the archive's. The header names the archive's hash, each slot's `PqtKemParams` names the KEM's, and an epoch may name its own, falling back to the header's; see "Where the hash lives" below. A key pair is made for one hash, because the decapsulation key stores a digest of the encapsulation key, so the key files record their hash (in their `PqtKemParams`) and the writer refuses a recipient key whose hash differs from the slot's.
 - **Recipient identity.** Each recipient slot names its recipient by the digest of their encapsulation key, which is the same digest their decapsulation key already stores, so a reader finds its own slot without trying them all.
 - **A separate library** (decided by Ronald, 2026-12-19). The KEM is its own crate, named `pqt-kem` (Ronald, 2026-12-19; not published to crates.io). It has no Lysis dependency and knows nothing about archives:
   - Its parameters are the paper's plus what each protocol fixes: PQ KEM, traditional KEM, hash, seed length, the label and the output length. DNP3 (`"0564"`, 64 octets), AMP (`"TurnItUpTo11"`, 64 octets) and Lysis (its label, 32 octets) are presets of the same type, and a caller can supply its own.
@@ -229,10 +229,13 @@ Section 10.3 notes that the paper's HKDF info doesn't include the parameter set.
 
 ### Where the hash lives
 
-- **The archive's hash** is the header's `digestAlgorithm` (Ronald, 2026-12-19), defaulting to SHA-2-256 and left out when it is the default. Every plain `Digest` uses it.
+- **The archive's hash** is the header's `digestAlgorithm` (Ronald, 2026-12-19), defaulting to SHA-2-256 and left out when it is the default. It is the hash of the first write and the one the CLI reuses for an append unless `--hash` picks another. It doesn't bind later digests: every `Digest` names its own algorithm, and a reader checks each against the algorithm it names (Ronald, 2026-12-20).
+- **Per digest in the format** (Ronald, 2026-12-20). A reader accepts any supported hash in any `Digest`, so one blob can use SHA-2-256 and the next SHA-3-512, for example after an append by a build with another default. Digests are compared as whole `Digest` values (algorithm and octets), never by octets alone, and blob locations sort by the DER of their key. The cost: the same content under two hashes has two keys, so it is stored twice. Two digests with the same octets under different algorithms (SHA-2-256, SHA-3-256 and HMAC-SHA-256 are all 32 octets) never match. Not yet in the code, which still requires every digest to use the header's hash.
+- **Which digests may vary.** Content and blob digests (blob keys, payload digests, original and restored digests, parts, file entries) may use any supported hash, and a blob's `payloadDigest` uses its key's hash (the plain form of the epoch's hash when the key is keyed). Digests of structures always use the header's `digestAlgorithm`: the trailer's `manifestDigest`, `Manifest.headerDigest`, every digest in `BlobAad` and `ManifestAad`, every `RecordRef` in `SignedContext` and the manifest, and `signerId`. That keeps the associated data and the signature inputs the same for every writer.
+- **A minimum hash** (proposed). A reader and a writer can be given a minimum (for example SHA-2-384 or stronger) and refuse any digest below it; `lysis verify` reports every hash an archive uses. Every hash supported today has at least 256 bits, so this matters once the set grows.
 - **The KEM's hash** is the `sha` in each recipient slot's `PqtKemParams` (Ronald, 2026-12-19). Key files carry it inside their own `PqtKemParams`, and the writer refuses a recipient key whose hash differs from the slot's.
 - **The epoch's hash** is `KeyEpoch.hash` (Ronald, 2026-12-19). It is used for the HKDF that derives the subkeys from CK, the HKDF that turns a password slot's Argon2id output into its KEK, and the keyed digests and their HMAC. It is optional: when it is left out, the epoch uses the header's `digestAlgorithm`. An append that starts a new epoch can name another hash.
-- **One hash by default.** The writer's single `hash` setting fills the header and the KEM's `sha` and leaves the epoch's field out, so by default everything uses the same hash.
+- **One hash by default.** The CLI's single `hash` setting fills the header and the KEM's `sha`, and writes `KeyEpoch.hash` whenever the run's hash differs from the header's, so everything a CLI run writes uses the same hash. An append that reuses an epoch must use that epoch's hash for its keyed digests, so the CLI refuses a `--hash` that conflicts with it, and says why. The library keeps them separate, so a caller can choose a KEM hash that differs from the archive's.
 
 ### Encrypting blobs and the manifest
 
@@ -331,7 +334,7 @@ Choices for Ronald, with my recommendation:
 ## Round-trip check
 
 - After `finish()`, the writer reopens the archive it just wrote, using the same code path as a real extract: parse the records, check each blob's payload digest, decompress, reassemble the chunks, undo prep.
-- Each restored content is streamed through the archive's hash and compared with its original digest. Byte count must match too.
+- Each restored content is streamed through the hash its original digest names (or its restored digest, when there is one) and compared with that digest. Byte count must match too.
 - In `inflate-only` mode, compare against the `restoredDigest` instead, and also check that inflating the original and the restored file gives identical content.
 - On any mismatch: rewrite that content with the next-best candidate and check again; if all fail, store it as `stored`. Log every fallback, because a mismatch means a codec or prep bug.
 - `lysis verify` runs the same check on any existing archive.
@@ -403,7 +406,7 @@ ArchiveHeader ::= SEQUENCE {
     formatId         OBJECT IDENTIFIER,   -- id-lysis-archive; acts as the magic number
     version          [0] Version DEFAULT v1,  -- v1 archives omit it (DER)
     digestAlgorithm  AlgorithmIdentifier DEFAULT sha256Identifier,
-                                         -- the archive's hash; omitted when SHA-2-256. Plain
+                                         -- the first write's hash; omitted when SHA-2-256. Plain
                                          -- digests use it, and so does any epoch whose own
                                          -- hash is absent
     created          GeneralizedTime,
@@ -416,7 +419,7 @@ sha256Identifier AlgorithmIdentifier ::= { algorithm id-sha256 }  -- parameters 
 Version ::= INTEGER { v1(0) }           -- as in X.509: v1 is encoded as 0
 
 -- A digest that names its own algorithm, in the style of PKCS #1 DigestInfo.
--- Plain digests name the header's digestAlgorithm; keyed digests in an encrypted
+-- Plain digests name any supported hash (the CLI uses one per run); keyed digests in an encrypted
 -- epoch name the HMAC form of the epoch's hash. SHA-2, SHA-3 and HMAC: parameters MUST be
 -- absent (RFC 5754, RFC 8702); writers never emit NULL, readers reject it.
 Digest ::= SEQUENCE {
@@ -431,7 +434,8 @@ Blob ::= SEQUENCE {
     sealing        [0] Sealing OPTIONAL, -- present when the payload is encrypted
     codec          CodecInfo,
     decodedSize    INTEGER (0..MAX),
-    payloadDigest  Digest,               -- of payload; detects storage corruption before decoding
+    payloadDigest  Digest,               -- of payload; detects storage corruption before decoding;
+                                         -- uses the key's hash (its plain form when keyed)
     payload        OCTET STRING          -- codec output, or its AEAD ciphertext; always last
 }
 
@@ -471,7 +475,7 @@ Manifest ::= SEQUENCE {
     previous   [0] INTEGER (0..MAX) OPTIONAL, -- offset of the manifest this one supersedes;
                                           -- required after the first append
     chunking   [1] ChunkingParams OPTIONAL,   -- absent if no content was chunked
-    blobs      SEQUENCE OF BlobLocation, -- sorted by key, no duplicates
+    blobs      SEQUENCE OF BlobLocation, -- sorted by the DER of key, no duplicates
     contents   SEQUENCE OF Content,      -- sorted by originalDigest, no duplicates
     files      SEQUENCE OF FileEntry,    -- sorted by path, no duplicates
     signers    [2] SEQUENCE SIZE (1..8) OF Digest OPTIONAL,  -- signerIds of this append's
@@ -726,8 +730,8 @@ Notes on the format:
 
 - **Why the payload goes last in a blob.** The rest of the blob record is small; the payload can be many GB and is streamed. Lysis writes the payload's tag and length by hand (the length is known because the candidate already sits in a temp file) and copies the bytes. Each record stays plain definite-length DER.
 - **Finding the manifest from the end** (Ronald, 2026-12-19). Like zip's end-of-central-directory record, the trailer lets a reader skip every blob: it reads the file's last two octets (the trailer's length, which is the content of `trailerLength`, the last field), jumps back that far, reads the trailer and jumps to the manifest. The length is fixed-width and at the very end, so it reads correctly backward; the record itself stays plain DER. A truncated or foreign file fails at once: the two octets give a length that doesn't frame a `[3]` record ending at the end of the file, or the record doesn't decode, or `formatId` isn't `id-lysis-archive`. The CRC-32 catches damage to the offset or the digest before the reader jumps anywhere, and the manifest digest then covers the manifest itself. Opening an archive reads the header (for its hash), the trailer and the manifest, whatever the archive's size. The offset is an 8-byte `OCTET STRING` rather than an `INTEGER`, so the trailer's length depends only on the hash.
-- **Digests name their algorithm** (Ronald, 2026-12-19). `Digest` is a `SEQUENCE` of an `AlgorithmIdentifier` and the digest bytes, everywhere a digest appears: blob keys and payload digests, content and restored digests, file entries, the trailer and recipient ids. A reader rejects a plain digest whose algorithm isn't the header's `digestAlgorithm`, and a keyed one whose algorithm isn't the HMAC form of its epoch's hash. A recipient id is the exception: it is made with the slot's KEM hash (`PqtKemParams.sha`), because it is the same digest the recipient's decapsulation key stores.
-- **Sorted lists.** The manifest's lists are sorted and unique (by the digest bytes, as every key in a list has the same algorithm), so the same archive content always encodes to the same bytes and lookups can use binary search. `SEQUENCE OF` with a stated order is used instead of `SET OF`, which would force DER's byte-wise sort.
+- **Digests name their algorithm** (Ronald, 2026-12-19). `Digest` is a `SEQUENCE` of an `AlgorithmIdentifier` and the digest bytes, everywhere a digest appears: blob keys and payload digests, content and restored digests, file entries, the trailer and recipient ids. A reader accepts a plain digest with any supported hash, checks its length against that hash, and compares digests as whole values (Ronald, 2026-12-20: the hash may change from one blob to the next; one hash per run is the CLI's rule). A keyed digest must still name the HMAC form of its epoch's hash. Digests of structures (the header digest in the manifest and the associated data, signer identifiers) use the header's `digestAlgorithm`. A recipient id is the exception: it is made with the slot's KEM hash (`PqtKemParams.sha`), because it is the same digest the recipient's decapsulation key stores.
+- **Sorted lists.** The manifest's lists are sorted and unique (`blobs` and `contents` by the DER of the whole `Digest`, algorithm included, since digests in one list may use different hashes; `files` by path), so the same archive content always encodes to the same bytes and lookups can use binary search. `SEQUENCE OF` with a stated order is used instead of `SET OF`, which would force DER's byte-wise sort.
 - **Reading.** Records are decoded with the `der` crate from bounded buffers; blob payloads are streamed. The `der` crate is strict DER with no BER mode, which suits this layout. No need for rasn.
 - **Reading untrusted archives** (from the adversarial and security reviews, 2026-12-19). An archive is untrusted input, so a reader:
   - checks every length against the file and a size limit before it allocates, and uses checked arithmetic for offsets;
