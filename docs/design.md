@@ -7,7 +7,7 @@ Status: design checked against current crate documentation on 2026-12-19. Scaffo
 ## Bottom line
 
 - The design holds up. Every piece exists as a Rust crate, and every licence is compatible with Apache-2.0, except cmix (GPL-3.0), which stays shelved and can only ever be called as a separate program.
-- **OpenZL is the weak point for long-term archives.** It is pre-1.0 (v0.2.0 is the latest release), its own README says the API and compressed format are still subject to change, and the only promise is that release-tagged payloads stay decodable "for at least the next several years". The Rust bindings are third-party. Lysis treats it as experimental: it only wins when it beats the best stable codec by at least 10% (configurable), it can be excluded entirely, and the exact decoder used is kept next to the archive.
+- **OpenZL is the weak point for long-term archives.** It is pre-1.0 (v0.2.0 is the latest release), its own README says the API and compressed format are still subject to change, and the only promise is that release-tagged payloads stay decodable "for at least the next several years". The Rust bindings are third-party. Lysis treats it as experimental: it only wins when it beats the best stable codec by at least 10% (configurable), it can be excluded entirely, and every OpenZL blob must record the exact OpenZL release it was written with (the upstream release tag and the binding crate's version) in its `CodecInfo` `impl` string. A writer refuses to use an OpenZL build whose release it can't name, and a reader refuses an OpenZL blob without one, so a restore years later knows exactly which decoder to find. Lysis can't require the decoder itself to travel with the archive unless the archive were self-extracting (Ronald, 2026-12-20); keeping a release next to an archive stays advice (see "Building for long-term restore").
 - **Already-compressed media gains almost nothing.** Video, audio and JPEG shrink by a few percent at most; the gains are in text, structured data, PDFs and Office files. Deduplication in the format, of whole files and of blocks within files, helps wherever the same content appears more than once.
 - One open question for the prototype: whether preflate-rs's container crate can hand back its uncompressed output (so Lysis can try other compressors on it), or only its own zstd-wrapped output. If only the latter, Lysis uses the lower-level preflate-rs API with its own stream scanner.
 - Optional encryption (new, for review): a random content key per epoch, wrapped by recipient slots that use Ronald's PQ/T hybrid protocol KEM with a Lysis label, a 256-bit salt and a 32-octet output, and by Argon2id password slots. Every algorithm is chosen by OID. A few points in the KEM paper need settling first; see "Encryption".
@@ -666,7 +666,8 @@ PrepKind ::= ENUMERATED {
 
 CodecInfo ::= SEQUENCE {
     codec   Codec,
-    impl    UTF8String,                  -- library and exact version
+    impl    UTF8String,                  -- library and exact version; for OpenZL the
+                                         -- release tag is required
     params  OCTET STRING OPTIONAL        -- e.g. level, window log
 }
 
@@ -742,7 +743,7 @@ The name `lysis` is free on crates.io today.
 
 ## Risks
 
-1. **OpenZL format churn.** Pre-1.0, third-party bindings, "several years" promise. Mitigation: 10% experimental margin, the option to exclude it, pinned decoder kept with the archive, and a one-off re-pack to zstd or xz later if needed.
+1. **OpenZL format churn.** Pre-1.0, third-party bindings, "several years" promise. Mitigation: 10% experimental margin, the option to exclude it, the exact OpenZL release recorded in every OpenZL blob (required), release binaries kept next to archives as advice, and a one-off re-pack to zstd or xz later if needed.
 2. **preflate-rs corrections format** may change between versions. Mitigation: exact version in the archive and the matching binary kept.
 3. **Little gain on already-compressed media.** Mitigation: short-circuit to `stored` so it costs little time.
 4. **Memory and time.** zstd ultra with a big window and xz 9e are slow and memory-hungry on multi-GB files. Mitigation: window cap, size-based candidate list, bounded parallelism.
