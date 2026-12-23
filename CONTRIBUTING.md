@@ -48,11 +48,15 @@ kinds of test:
   - `trailer` and `records`: the trailer and the record framing, for
     panics, hangs and unbounded allocation;
   - `der_records`: whatever decodes must encode back to the same bytes;
-  - `open_archive`: open, read every payload and append; payloads that read
-    back must match their digests;
+  - `open_archive`: open, check the chain of manifests, read every payload
+    and append; payloads that read back must match their digests, an archive
+    that opens has its header bound, and an append keeps a sound chain sound;
   - `sealed_manifest` and `sealed_trailer`: the input becomes the manifest
     or the trailer of a valid archive with the digest and CRC recomputed, so
     the checks behind them are fuzzed too, not only the integrity checks;
+  - `sealed_chain`: the input becomes the three manifests of a valid archive
+    with every trailer recomputed, so the chain check sees damaged older
+    manifests and links;
   - `paths`: an accepted path must stay under the extraction directory.
 
   CI runs each target for 60 seconds with overflow checks and debug

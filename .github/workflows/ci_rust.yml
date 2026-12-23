@@ -136,6 +136,8 @@ jobs:
             seeds: seeds/manifests
           - target: sealed_trailer
             seeds: seeds/trailers
+          - target: sealed_chain
+            seeds: seeds/chains
           - target: paths
             seeds: seeds/paths
     defaults:

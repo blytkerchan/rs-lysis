@@ -48,47 +48,71 @@ pub fn der_records(data: &[u8]) {
 /// - Every payload that reads back `Ok` must match the payload digest the
 ///   reader reports, and for a stored blob the blob key.
 /// - Every payload must lie before the manifest.
-/// - An archive that took an append must open afterwards.
+/// - An archive that opens has its header bound by the manifest.
+/// - A chain that checks out ends at the newest manifest, in file order.
+/// - An archive that took an append must open afterwards, and an append to
+///   a sound chain keeps it sound.
 pub fn open_archive(data: &[u8]) {
+    let mut chain_ok = false;
     if let Ok(mut r) = ContainerReader::open(Cursor::new(data)) {
-        let hash = r.header().digest_algorithm;
         let manifest_offset = r.manifest_offset();
         assert!(
             manifest_offset < data.len() as u64,
             "manifest offset past the end"
         );
-        let keys: Vec<Vec<u8>> = r
-            .manifest()
-            .blobs
-            .iter()
-            .map(|b| b.key.bytes().to_vec())
-            .collect();
+        let header = r.header().clone();
+        assert_eq!(
+            r.manifest().header_digest,
+            Digest::of(header.digest_algorithm, &header.to_der().expect("header")),
+            "an archive that opens has its header bound"
+        );
+        if let Ok(chain) = r.check_chain() {
+            chain_ok = true;
+            assert_eq!(
+                chain.last(),
+                Some(&manifest_offset),
+                "chain ends at the newest"
+            );
+            assert!(
+                chain.windows(2).all(|w| w[0] < w[1]),
+                "chain is in file order"
+            );
+        }
+        let keys: Vec<Digest> = r.manifest().blobs.iter().map(|b| b.key.clone()).collect();
         for key in keys {
             if let Ok(info) = r.blob_info(&key) {
                 assert!(
                     info.payload_offset + info.payload_len <= manifest_offset,
                     "payload runs into the manifest"
                 );
+                assert_eq!(info.key, key, "blob record matches its key");
             }
             let mut out = Vec::new();
             if let Ok(info) = r.read_payload(&key, &mut out) {
+                let hash = key.check_plain("key").expect("the reader checked the key");
                 assert_eq!(
-                    hash.digest(&out),
-                    info.payload_digest.bytes(),
-                    "payload digest"
+                    Digest::of(hash, &out),
+                    info.payload_digest,
+                    "payload digest, with the key's hash"
                 );
                 if info.codec.codec == Codec::Stored {
-                    assert_eq!(hash.digest(&out), key, "stored blob key");
+                    assert_eq!(Digest::of(hash, &out), key, "stored blob key");
                 }
             }
         }
-        let _ = r.read_payload(b"not a key", &mut sink());
+        let missing = Digest::of(header.digest_algorithm, b"not a key");
+        let _ = r.read_payload(&missing, &mut sink());
     }
     if let Ok(w) = ContainerWriter::append(Cursor::new(data.to_vec()))
         && let Ok(out) = w.finish()
     {
-        ContainerReader::open(Cursor::new(out.into_inner()))
+        let mut r = ContainerReader::open(Cursor::new(out.into_inner()))
             .expect("an archive that took an append must open afterwards");
+        let chain = r.check_chain();
+        assert!(
+            !chain_ok || chain.is_ok(),
+            "an append to a sound chain keeps it sound: {chain:?}"
+        );
     }
 }
 
@@ -113,6 +137,61 @@ pub fn sealed_manifest(data: &[u8]) {
     let digest = Digest::of(lysis::HashAlgorithm::Sha2_384, &record);
     archive.extend(&record);
     archive.extend(Trailer::record(*manifest_offset, digest).expect("trailer"));
+    open_archive(&archive);
+}
+
+/// A valid archive with three manifests (the last append using another
+/// hash), cut into its groups: for each, the blob records before the
+/// manifest. The trailer after the last group ends the file.
+fn chain_base() -> &'static Vec<Vec<u8>> {
+    static BASE: OnceLock<Vec<Vec<u8>>> = OnceLock::new();
+    BASE.get_or_init(|| {
+        let bytes = include_bytes!("../seeds/archives/mixed.lys");
+        let spans = walk_records(&mut Cursor::new(&bytes[..])).expect("seed archive records");
+        let mut groups = vec![bytes[..usize::try_from(spans[0].len).expect("small")].to_vec()];
+        let mut blobs = Vec::new();
+        for s in &spans[1..] {
+            let rec = &bytes[usize::try_from(s.offset).expect("small")..]
+                [..usize::try_from(s.len).expect("small")];
+            match s.kind {
+                RecordKind::Blob => blobs.extend_from_slice(rec),
+                RecordKind::Manifest => groups.push(std::mem::take(&mut blobs)),
+                _ => {}
+            }
+        }
+        groups
+    })
+}
+
+/// Use the input as the three manifests of a valid archive (the first two
+/// each behind a two-octet big-endian length, the third the rest), with
+/// every trailer's offset, digest and CRC recomputed, so the older manifests
+/// and the links between them get fuzzed by the chain check.
+pub fn sealed_chain(data: &[u8]) {
+    let groups = chain_base();
+    let mut values = Vec::new();
+    let mut rest = data;
+    for _ in 0..2 {
+        let Some((len, tail)) = rest.split_first_chunk::<2>() else {
+            return;
+        };
+        let len = usize::from(u16::from_be_bytes(*len));
+        if tail.len() < len {
+            return;
+        }
+        values.push(&tail[..len]);
+        rest = &tail[len..];
+    }
+    values.push(rest);
+    let mut archive = groups[0].clone();
+    for (blobs, value) in groups[1..].iter().zip(values) {
+        archive.extend(blobs);
+        let offset = archive.len() as u64;
+        let record = wrap_record(RecordKind::Manifest, value);
+        let digest = Digest::of(lysis::HashAlgorithm::Sha2_256, &record);
+        archive.extend(&record);
+        archive.extend(Trailer::record(offset, digest).expect("trailer"));
+    }
     open_archive(&archive);
 }
 

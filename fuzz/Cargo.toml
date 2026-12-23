@@ -65,3 +65,10 @@ path = "fuzz_targets/paths.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "sealed_chain"
+path = "fuzz_targets/sealed_chain.rs"
+test = false
+doc = false
+bench = false

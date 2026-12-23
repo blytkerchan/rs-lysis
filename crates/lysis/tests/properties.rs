@@ -8,6 +8,7 @@
 use std::collections::BTreeMap;
 use std::io::{Cursor, Seek, sink};
 
+use der::Encode;
 use der::asn1::{GeneralizedTime, OctetString};
 use lysis::HashAlgorithm;
 use lysis::container::{ContainerReader, ContainerWriter, read_trailer, walk_records};
@@ -102,12 +103,23 @@ fn entries(hash: HashAlgorithm, path: &str, spec: &FileSpec) -> (Content, FileEn
 /// Store every file, sharing blobs and contents between files with the same
 /// bytes. The first file to bring a blob or a content decides its fields.
 fn add_files<W: std::io::Write + Seek>(w: &mut ContainerWriter<W>, specs: &Specs) {
+    let hash = w.hash();
+    add_files_with(w, hash, specs);
+}
+
+/// As [`add_files`], with every blob, content and file digest made with
+/// `hash`, which need not be the header's.
+fn add_files_with<W: std::io::Write + Seek>(
+    w: &mut ContainerWriter<W>,
+    hash: HashAlgorithm,
+    specs: &Specs,
+) {
     for (path, spec) in specs {
-        let (content, file) = entries(w.hash(), path, spec);
+        let (content, file) = entries(hash, path, spec);
         if !spec.data.is_empty() {
             for part in parts_of(spec) {
-                let key = Digest::of(w.hash(), part);
-                if !w.has_blob(key.bytes()) {
+                let key = Digest::of(hash, part);
+                if !w.has_blob(&key) {
                     w.write_blob(
                         key,
                         codec_info(spec.codec),
@@ -118,7 +130,7 @@ fn add_files<W: std::io::Write + Seek>(w: &mut ContainerWriter<W>, specs: &Specs
                 }
             }
         }
-        if !w.has_content(content.original_digest.bytes()) {
+        if !w.has_content(&content.original_digest) {
             w.add_content(content).expect("content");
         }
         w.add_file(file).expect("file");
@@ -153,7 +165,7 @@ fn read_all(bytes: &[u8]) -> lysis::Result<Files> {
             .expect("check_manifest guarantees the content exists");
         let mut data = Vec::new();
         for part in &content.parts {
-            r.read_payload(part.bytes(), &mut data)?;
+            r.read_payload(part, &mut data)?;
         }
         out.insert(f.path.clone(), data);
     }
@@ -253,12 +265,8 @@ fn exercise_reader(bytes: &[u8]) {
     let _ = read_trailer(&mut Cursor::new(bytes));
     let _ = walk_records(&mut Cursor::new(bytes));
     if let Ok(mut r) = ContainerReader::open(Cursor::new(bytes)) {
-        let keys: Vec<Vec<u8>> = r
-            .manifest()
-            .blobs
-            .iter()
-            .map(|b| b.key.bytes().to_vec())
-            .collect();
+        let _ = r.check_chain();
+        let keys: Vec<Digest> = r.manifest().blobs.iter().map(|b| b.key.clone()).collect();
         for key in keys {
             let _ = r.read_payload(&key, &mut sink());
         }
@@ -280,7 +288,7 @@ fn expected_manifest(
         for (path, spec) in *specs {
             let (content, file) = entries(hash, path, spec);
             contents
-                .entry(content.original_digest.bytes().to_vec())
+                .entry(content.original_digest.der_key())
                 .or_insert(content);
             files.insert(path.clone(), file);
         }
@@ -296,6 +304,46 @@ fn header_record() -> Vec<u8> {
 }
 
 proptest! {
+    /// Every append may use its own hash for blobs, contents and files; the
+    /// archive reads back, every manifest binds the header, and the chain
+    /// links each manifest to the one before it.
+    #[test]
+    fn appends_with_other_hashes_read_back_and_chain(
+        hash in any_hash(),
+        layers in prop::collection::vec((any_hash(), any_specs()), 1..4),
+    ) {
+        let mut cursor = Cursor::new(write_archive(hash, None, &Specs::new()));
+        let mut expected = Files::new();
+        for (layer_hash, specs) in &layers {
+            let mut w = ContainerWriter::append(&mut cursor).expect("append");
+            add_files_with(&mut w, *layer_hash, specs);
+            w.finish().expect("finish");
+            expected.extend(data_of(specs));
+        }
+        prop_assert_eq!(read_all(cursor.get_ref()).expect("read back"), expected);
+        let mut r = ContainerReader::open(Cursor::new(cursor.get_ref())).expect("open");
+        let want = Digest::of(hash, &header(hash).to_der().expect("header"));
+        prop_assert_eq!(&r.manifest().header_digest, &want);
+        prop_assert_eq!(r.check_chain().expect("chain").len(), layers.len() + 1);
+    }
+
+    /// The manifest binds the header, so a changed header byte is always
+    /// refused: either the header no longer decodes or its digest differs.
+    #[test]
+    fn a_changed_header_byte_is_always_refused(
+        hash in any_hash(),
+        specs in any_specs(),
+        at in any::<prop::sample::Index>(),
+        mask in 1u8..=255,
+    ) {
+        let mut bytes = write_archive(hash, None, &specs);
+        let header_len = walk_records(&mut Cursor::new(&bytes[..])).expect("walk")[0].len;
+        let i = at.index(usize::try_from(header_len).expect("small"));
+        bytes[i] ^= mask;
+        prop_assert!(ContainerReader::open(Cursor::new(&bytes[..])).is_err());
+        exercise_reader(&bytes);
+    }
+
     #[test]
     fn an_archive_reads_back_what_was_written(
         hash in any_hash(),
@@ -320,7 +368,7 @@ proptest! {
         prop_assert_eq!(m.previous, None);
         prop_assert_eq!(&m.files, &files);
         for c in &m.contents {
-            prop_assert_eq!(Some(c), contents.get(c.original_digest.bytes()));
+            prop_assert_eq!(Some(c), contents.get(&c.original_digest.der_key()));
         }
         prop_assert_eq!(m.contents.len(), contents.len());
     }
@@ -400,9 +448,9 @@ proptest! {
         let mut original = ContainerReader::open(Cursor::new(&good[..])).expect("open");
         for blob in &manifest.blobs {
             let mut got = Vec::new();
-            if r.read_payload(blob.key.bytes(), &mut got).is_ok() {
+            if r.read_payload(&blob.key, &mut got).is_ok() {
                 let mut want = Vec::new();
-                original.read_payload(blob.key.bytes(), &mut want).expect("payload");
+                original.read_payload(&blob.key, &mut want).expect("payload");
                 prop_assert_eq!(got, want);
             }
         }
@@ -436,10 +484,11 @@ proptest! {
         prop_assert_eq!(trailer.trailer_offset, spans[spans.len() - 1].offset);
         prop_assert_eq!(trailer.manifest_offset, spans[spans.len() - 2].offset);
         let mut r = ContainerReader::open(Cursor::new(&bytes[..])).expect("open");
+        prop_assert_eq!(r.check_chain().expect("chain"), vec![trailer.manifest_offset]);
         let keys: Vec<Digest> = r.manifest().blobs.iter().map(|b| b.key.clone()).collect();
         for key in keys {
             let mut out = Vec::new();
-            let info = r.read_payload(key.bytes(), &mut out).expect("payload");
+            let info = r.read_payload(&key, &mut out).expect("payload");
             prop_assert_eq!(hash.digest(&out), info.payload_digest.bytes());
             prop_assert_eq!(Digest::of(hash, &out), key);
         }

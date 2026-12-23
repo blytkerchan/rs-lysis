@@ -5,6 +5,7 @@ use std::io::{Cursor, Read, Seek, SeekFrom};
 
 use cucumber::{World, given, then, when};
 use der::asn1::GeneralizedTime;
+use der::{Decode, Encode};
 use lysis::HashAlgorithm;
 use lysis::container::{ContainerReader, ContainerWriter, TrailerInfo, read_trailer, walk_records};
 use lysis::format::{
@@ -23,6 +24,7 @@ struct LibWorld {
     error: Option<String>,
     trailer: Option<TrailerInfo>,
     bytes_read: u64,
+    last_data: Vec<u8>,
 }
 
 /// A reader that counts the bytes it hands out.
@@ -75,10 +77,32 @@ fn stored() -> CodecInfo {
     }
 }
 
+fn hash_name(hash: HashAlgorithm) -> &'static str {
+    match hash {
+        HashAlgorithm::Sha2_256 => "SHA-2-256",
+        HashAlgorithm::Sha2_384 => "SHA-2-384",
+        HashAlgorithm::Sha2_512 => "SHA-2-512",
+        HashAlgorithm::Sha3_256 => "SHA-3-256",
+        HashAlgorithm::Sha3_384 => "SHA-3-384",
+        HashAlgorithm::Sha3_512 => "SHA-3-512",
+    }
+}
+
 /// Store `data` uncompressed as one blob, until the codec pipeline exists.
 fn try_add_stored(w: &mut Writer, path: &str, data: &[u8]) -> lysis::Result<()> {
-    let key = Digest::of(w.hash(), data);
-    if !w.has_blob(key.bytes()) {
+    let hash = w.hash();
+    try_add_stored_with(w, hash, path, data)
+}
+
+/// Store `data` as one blob keyed with `hash`.
+fn try_add_stored_with(
+    w: &mut Writer,
+    hash: HashAlgorithm,
+    path: &str,
+    data: &[u8],
+) -> lysis::Result<()> {
+    let key = Digest::of(hash, data);
+    if !w.has_blob(&key) {
         w.write_blob(
             key.clone(),
             stored(),
@@ -86,7 +110,7 @@ fn try_add_stored(w: &mut Writer, path: &str, data: &[u8]) -> lysis::Result<()> 
             &mut Cursor::new(data),
         )?;
     }
-    if !w.has_content(key.bytes()) {
+    if !w.has_content(&key) {
         w.add_content(Content {
             original_digest: key.clone(),
             original_size: data.len() as u64,
@@ -156,7 +180,7 @@ fn read_back(archive: &[u8], path: &str) -> lysis::Result<Vec<u8>> {
         .clone();
     let mut out = Vec::new();
     for part in &content.parts {
-        r.read_payload(part.bytes(), &mut out)?;
+        r.read_payload(part, &mut out)?;
     }
     Ok(out)
 }
@@ -196,6 +220,7 @@ fn archive_holding(world: &mut LibWorld, path: String, data: String) {
 
 #[when(expr = "I add the file {string} containing {string}")]
 fn add_file(world: &mut LibWorld, path: String, data: String) {
+    world.last_data = data.clone().into_bytes();
     add_stored(
         world.writer.as_mut().expect("no archive open"),
         &path,
@@ -446,6 +471,178 @@ fn archive_with_size(world: &mut LibWorld, path: String, size: usize) {
         .expect("create");
     add_stored(&mut w, &path, &data);
     world.archive = w.finish().expect("finish").into_inner();
+}
+
+/// Replace the newest manifest with `f` applied to it, with a new trailer
+/// that matches, as a writer that meant it would.
+fn rewrite_newest(world: &mut LibWorld, f: impl FnOnce(&mut Manifest)) {
+    let r = ContainerReader::open(Cursor::new(world.archive.clone())).expect("open");
+    let offset = r.manifest_offset();
+    let mut m = r.manifest().clone();
+    f(&mut m);
+    let hash = r.header().digest_algorithm;
+    let rec = encode_record(RecordKind::Manifest, &m).expect("manifest");
+    let mut bytes = world.archive[..usize::try_from(offset).expect("small")].to_vec();
+    bytes.extend(&rec);
+    bytes.extend(Trailer::record(offset, Digest::of(hash, &rec)).expect("trailer"));
+    world.archive = bytes;
+}
+
+fn first_span(world: &LibWorld, kind: RecordKind) -> lysis::container::RecordSpan {
+    walk_records(&mut Cursor::new(world.archive.clone()))
+        .expect("walk")
+        .into_iter()
+        .find(|s| s.kind == kind)
+        .expect("record present")
+}
+
+#[then(expr = "the manifest's header digest is the {string} digest of the header")]
+fn header_digest_is(world: &mut LibWorld, hash: String) {
+    let r = ContainerReader::open(Cursor::new(world.archive.clone())).expect("open");
+    let want = Digest::of(hash_named(&hash), &r.header().to_der().expect("header"));
+    assert_eq!(r.manifest().header_digest, want);
+    assert_eq!(r.header_digest(), &want);
+}
+
+#[when("the header's tool string is changed to one of the same length")]
+fn change_tool(world: &mut LibWorld) {
+    let needle = b"lysis ";
+    let pos = world
+        .archive
+        .windows(needle.len())
+        .position(|w| w == needle)
+        .expect("tool string present");
+    world.archive[pos + 2] = b'x';
+}
+
+#[when(expr = "the manifest's header digest is rewritten with {string}")]
+fn rewrite_header_digest(world: &mut LibWorld, hash: String) {
+    let r = ContainerReader::open(Cursor::new(world.archive.clone())).expect("open");
+    let der = r.header().to_der().expect("header");
+    rewrite_newest(world, |m| {
+        m.header_digest = Digest::of(hash_named(&hash), &der)
+    });
+}
+
+#[then("the manifest has no previous manifest")]
+fn no_previous(world: &mut LibWorld) {
+    let r = ContainerReader::open(Cursor::new(world.archive.clone())).expect("open");
+    assert_eq!(r.manifest().previous, None);
+}
+
+#[then(expr = "checking the chain of manifests succeeds with {int} manifest(s)")]
+fn chain_ok(world: &mut LibWorld, n: usize) {
+    let mut r = ContainerReader::open(Cursor::new(world.archive.clone())).expect("open");
+    let chain = r.check_chain().expect("chain");
+    assert_eq!(chain.len(), n);
+    assert_eq!(chain.last(), Some(&r.manifest_offset()));
+}
+
+#[then(expr = "checking the chain of manifests fails, saying {string}")]
+fn chain_fails(world: &mut LibWorld, want: String) {
+    let mut r = ContainerReader::open(Cursor::new(world.archive.clone())).expect("open");
+    let err = r.check_chain().expect_err("should fail");
+    contains(&err.to_string(), &want);
+}
+
+#[when("the newest manifest's previous manifest is removed")]
+fn remove_previous(world: &mut LibWorld) {
+    rewrite_newest(world, |m| m.previous = None);
+}
+
+#[when("the newest manifest's previous manifest is set to the first manifest")]
+fn previous_to_first(world: &mut LibWorld) {
+    let first = first_span(world, RecordKind::Manifest).offset;
+    rewrite_newest(world, |m| m.previous = Some(first));
+}
+
+#[when("the newest manifest's previous manifest is set to the first blob")]
+fn previous_to_blob(world: &mut LibWorld) {
+    let blob = first_span(world, RecordKind::Blob).offset;
+    rewrite_newest(world, |m| m.previous = Some(blob));
+}
+
+#[when("the first manifest's header digest is changed and its trailer rewritten to match")]
+fn change_first_header_digest(world: &mut LibWorld) {
+    let spans = walk_records(&mut Cursor::new(world.archive.clone())).expect("walk");
+    let i = spans
+        .iter()
+        .position(|s| s.kind == RecordKind::Manifest)
+        .expect("manifest");
+    let (ms, ts) = (spans[i], spans[i + 1]);
+    let range = |s: lysis::container::RecordSpan| {
+        usize::try_from(s.offset).expect("small")..usize::try_from(s.offset + s.len).expect("small")
+    };
+    let rec = &world.archive[range(ms)];
+    let value_at = if rec[1] < 0x80 {
+        2
+    } else {
+        2 + usize::from(rec[1] & 0x7f)
+    };
+    let mut m = Manifest::from_der(&rec[value_at..]).expect("manifest");
+    let hash = m.header_digest.check_plain("header digest").expect("plain");
+    let mut bytes = m.header_digest.bytes().to_vec();
+    bytes[0] ^= 1;
+    m.header_digest = Digest::from_bytes(hash, bytes);
+    let new_rec = encode_record(RecordKind::Manifest, &m).expect("manifest");
+    assert_eq!(new_rec.len(), rec.len());
+    let new_trailer = Trailer::record(ms.offset, Digest::of(hash, &new_rec)).expect("trailer");
+    assert_eq!(new_trailer.len() as u64, ts.len);
+    world.archive.splice(range(ts), new_trailer);
+    world.archive.splice(range(ms), new_rec);
+}
+
+#[then("opening the archive succeeds")]
+fn open_ok(world: &mut LibWorld) {
+    ContainerReader::open(Cursor::new(world.archive.clone())).expect("open");
+}
+
+#[when(expr = "I append the file {string} containing {string} using {string}")]
+fn append_with(world: &mut LibWorld, path: String, data: String, hash: String) {
+    let mut w = ContainerWriter::append(Cursor::new(world.archive.clone())).expect("append");
+    try_add_stored_with(&mut w, hash_named(&hash), &path, data.as_bytes()).expect("add");
+    world.archive = w.finish().expect("finish").into_inner();
+}
+
+#[then(expr = "the archive uses the hashes {string}")]
+fn uses_hashes(world: &mut LibWorld, want: String) {
+    let r = ContainerReader::open(Cursor::new(world.archive.clone())).expect("open");
+    let m = r.manifest();
+    let mut used = std::collections::BTreeSet::new();
+    let digests = m
+        .blobs
+        .iter()
+        .map(|b| &b.key)
+        .chain(m.contents.iter().map(|c| &c.original_digest))
+        .chain(m.files.iter().map(|f| &f.content));
+    for d in digests {
+        used.insert(hash_name(d.check_plain("digest").expect("plain")));
+    }
+    assert_eq!(used.into_iter().collect::<Vec<_>>().join(", "), want);
+}
+
+#[when(expr = "I try to add a file entry naming that content's octets under {string}")]
+fn add_entry_other_hash(world: &mut LibWorld, hash: String) {
+    let w = world.writer.as_mut().expect("no archive open");
+    let octets = Digest::of(w.hash(), &world.last_data).bytes().to_vec();
+    world.error = w
+        .add_file(FileEntry {
+            path: "other.txt".into(),
+            content: Digest::from_bytes(hash_named(&hash), octets),
+            modified: None,
+            mode: None,
+        })
+        .err()
+        .map(|e| e.to_string());
+}
+
+#[when(expr = "a manifest blob key is cut to {int} octets")]
+fn cut_blob_key(world: &mut LibWorld, n: usize) {
+    rewrite_newest(world, |m| {
+        let hash = m.blobs[0].key.check_plain("key").expect("plain");
+        let bytes = m.blobs[0].key.bytes()[..n].to_vec();
+        m.blobs[0].key = Digest::from_bytes(hash, bytes);
+    });
 }
 
 #[tokio::main]
