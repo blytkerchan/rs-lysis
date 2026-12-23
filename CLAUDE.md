@@ -40,7 +40,7 @@ Claude Code session must do.
 4. **Untrusted input.** Code that reads archive bytes must be exercised by
    a fuzz target in `fuzz/` (behind the digest and CRC checks too, as the
    `sealed_*` targets do) and covered by a property in
-   `crates/lysis/tests/properties.rs`. Before pushing a change to the reader,
+   `crates/lysis/tests/properties.rs` or `archive_properties.rs`. Before pushing a change to the reader,
    run the affected fuzz targets for at least ten minutes (see
    `CONTRIBUTING.md`) and turn every crash into a failing test first.
 5. **Checks.** `cargo fmt --all --check`, `cargo clippy --workspace

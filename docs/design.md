@@ -70,6 +70,7 @@ Decided by Ronald (2026-12-19): the CLI takes a YAML config file, and each layer
   zstd-ultra-level: 22
   zstd-window-log-max: 27
   xz-preset: 9e
+  xz-dict-max: 64MiB
   jobs: 8
   segment-size: 1MiB
   # Reader limits can only be tightened here; see "Configurable values".
@@ -80,7 +81,7 @@ Decided by Ronald (2026-12-19): the CLI takes a YAML config file, and each layer
   ```
 
 - **Configurable values** (Ronald, 2026-12-20: "I don't like hard-coded values"). Every tunable the writer or reader uses is a setting with a built-in default, with a config key and a long flag of the same name, and `lysis config` shows where each came from.
-  - **Writer choices:** `hash`, `exclude-codec`, `experimental-margin` (10%), the chunking sizes (4 MiB, 256 KiB, 1 MiB, 4 MiB), `incompressible-check` (on), `incompressible-sample` (4 MiB), `incompressible-threshold` (1%), `zstd-level` (19), `zstd-ultra-level` (22), `zstd-window-log-max` (27), `xz-preset` (9e), `jobs` (the number of cores), `segment-size` (1 MiB; at 4 KiB the 16-octet tags add 0.4%), `aead`, and the Argon2id profile or parameters.
+  - **Writer choices:** `hash`, `exclude-codec`, `experimental-margin` (10%), the chunking sizes (4 MiB, 256 KiB, 1 MiB, 4 MiB), `incompressible-check` (on), `incompressible-sample` (4 MiB), `incompressible-threshold` (1%), `zstd-level` (19), `zstd-ultra-level` (22), `zstd-window-log-max` (27), `xz-preset` (9e), `xz-dict-max` (64 MiB, what preset 9 uses), `jobs` (the number of cores), `segment-size` (1 MiB; at 4 KiB the 16-octet tags add 0.4%), `aead`, and the Argon2id profile or parameters.
   - **Reader limits on untrusted archives**, each with its default and the implementation's hard ceiling:
 
     | Setting | Default | Ceiling |
@@ -338,6 +339,14 @@ Choices for Ronald, with my recommendation:
 - In `inflate-only` mode, compare against the `restoredDigest` instead, and also check that inflating the original and the restored file gives identical content.
 - On any mismatch: rewrite that content with the next-best candidate and check again; if all fail, store it as `stored`. Log every fallback, because a mismatch means a codec or prep bug.
 - `lysis verify` runs the same check on any existing archive.
+
+### In the code (2026-12-23)
+
+- **Candidates.** `stored`, zstd at `zstd-level`, zstd at `zstd-ultra-level` with long-distance matching, and xz at `xz-preset`, minus any excluded codec (`stored` can't be excluded). They run `jobs` at a time, each into its own temp file. The zstd window and the xz dictionary are the smallest power of two that holds the content, up to `zstd-window-log-max` and `xz-dict-max`, so small files never ask a reader for a large window. The incompressible short-circuit, prep and chunking come in later steps.
+- **Recorded.** Each blob's `CodecInfo` names the C library and its exact version (`zstd 1.6.0`, `xz 5.8.5`; the xz version is read from the bundled header at build time) and holds `ZstdParams` or `XzParams` as DER.
+- **Round trip.** Each candidate is decoded and checked against the original's digest before it is written, in the order of the winner rule; one that fails is recorded in the report and the next one is tried, down to `stored`. After `finish()`, the writer opens the finished archive with the default reader limits and reads back every content written in that run, the way extract does.
+- **Reading.** Before decoding, the reader checks the parameters against `max-zstd-window-log` and `max-xz-memory`; libzstd and liblzma are given the same limits, so parameters that understate them don't help. A payload must decode to exactly its recorded size, with nothing after its frame. Each part is decoded to a temp file and checked against its key before any of it is written out; the whole is checked against the content digest at the end.
+- **Library API.** `archive::ArchiveWriter` (`create`, `append`, `add_file`, `add_reader`, `finish -> Report`) and `archive::ArchiveReader` (`open` with `ReaderLimits`, `entries`, `extract`, `verify`). `ReaderLimits` holds `max-header`, `max-blob-prefix`, `max-manifest`, `max-records`, `max-zstd-window-log` and `max-xz-memory`, each with its default and ceiling.
 
 ## File format (DER)
 
@@ -709,7 +718,21 @@ CodecInfo ::= SEQUENCE {
     codec   Codec,
     impl    UTF8String (SIZE (1..128)),  -- library and exact version, printable ASCII;
                                          -- for OpenZL "openzl <ver>; <crate> <ver>" (required)
-    params  OCTET STRING OPTIONAL        -- e.g. level, window log
+    params  OCTET STRING OPTIONAL        -- the DER of the codec's parameters below;
+                                         -- absent for stored
+}
+
+-- What a reader checks against its limits before decoding (2026-12-23).
+ZstdParams ::= SEQUENCE {
+    level        INTEGER (1..22),
+    windowLog    INTEGER (10..31),       -- the frame's window is at most 2^windowLog
+    longDistance BOOLEAN
+}
+
+XzParams ::= SEQUENCE {
+    preset   INTEGER (0..9),
+    extreme  BOOLEAN,
+    dictSize INTEGER (4096..1610612736)  -- LZMA2 dictionary: about the decode memory
 }
 
 Codec ::= ENUMERATED {

@@ -72,3 +72,17 @@ path = "fuzz_targets/sealed_chain.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "extract"
+path = "fuzz_targets/extract.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "decode"
+path = "fuzz_targets/decode.rs"
+test = false
+doc = false
+bench = false
