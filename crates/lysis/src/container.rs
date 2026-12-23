@@ -14,13 +14,15 @@ use crate::format::{
 };
 use crate::hash::HashAlgorithm;
 
-/// Largest header record a reader accepts.
-const MAX_HEADER_RECORD: u64 = 64 * 1024;
-/// Largest part of a blob record before its payload that a reader accepts.
-const MAX_BLOB_PREFIX: u64 = 64 * 1024;
-/// Largest manifest record a reader accepts (1 GiB).
-const MAX_MANIFEST_RECORD: u64 = 1 << 30;
-/// Most records `walk_records` lists before it gives up.
+use crate::limits::{self, ReaderLimits};
+
+/// Largest part of a blob record before its payload that the writer
+/// produces: the default reader limit, so a default reader can read it.
+const MAX_BLOB_PREFIX: u64 = limits::MAX_BLOB_PREFIX.default;
+/// Largest manifest record the writer produces, for the same reason.
+const MAX_MANIFEST_RECORD: u64 = limits::MAX_MANIFEST.default;
+/// Most records `walk_records` lists before it gives up: the default
+/// `max-records`.
 pub const MAX_WALK_RECORDS: usize = 1 << 24;
 /// Copy buffer size.
 const BUF: usize = 64 * 1024;
@@ -429,13 +431,16 @@ struct ReaderState {
     max_manifest: u64,
     /// Most records [`ReaderState::check_chain`] walks before it gives up.
     max_records: usize,
+    max_blob_prefix: u64,
 }
 
 impl ReaderState {
-    fn open(inner: &mut dyn ReadSeek, max_manifest: u64) -> Result<Self> {
+    fn open(inner: &mut dyn ReadSeek, limits: &ReaderLimits) -> Result<Self> {
+        limits.check()?;
+        let max_manifest = limits.max_manifest;
         let end = inner.seek(SeekFrom::End(0))?;
         let (hhdr, hlen) = read_record_head_at(inner, 0, RecordKind::ArchiveHeader)?;
-        if hlen > MAX_HEADER_RECORD || hhdr + hlen > end {
+        if hlen > limits.max_header || hhdr + hlen > end {
             return format_err("the header record is too large or runs past the end");
         }
         let value = read_value(inner, hlen)?;
@@ -498,7 +503,8 @@ impl ReaderState {
             manifest_digest: trailer.manifest_digest,
             blob_index,
             max_manifest,
-            max_records: MAX_WALK_RECORDS,
+            max_records: usize::try_from(limits.max_records).unwrap_or(usize::MAX),
+            max_blob_prefix: limits.max_blob_prefix,
         })
     }
 
@@ -533,7 +539,7 @@ impl ReaderState {
             last_was_group = false;
             match span.kind {
                 RecordKind::Blob => {
-                    let buf = read_value(inner, (span.len - hdr).min(MAX_BLOB_PREFIX))?;
+                    let buf = read_value(inner, (span.len - hdr).min(self.max_blob_prefix))?;
                     let info = parse_blob_prefix(&buf, span.len - hdr)?;
                     blobs.insert(offset, info.key.der_key());
                 }
@@ -662,7 +668,7 @@ impl ReaderState {
         if offset.saturating_add(rhdr).saturating_add(rlen) > self.manifest_offset {
             return format_err(format!("the blob at {offset} runs into the manifest"));
         }
-        let take = rlen.min(MAX_BLOB_PREFIX);
+        let take = rlen.min(self.max_blob_prefix);
         let buf = read_value(inner, take)?;
         let mut info = parse_blob_prefix(&buf, rlen)?;
         if info.key != *key {
@@ -723,12 +729,28 @@ impl<R: Read + Seek> ContainerReader<R> {
     /// # Errors
     /// If the file isn't a valid Lysis archive this version can read.
     pub fn open(inner: R) -> Result<Self> {
-        Self::open_limited(inner, MAX_MANIFEST_RECORD)
+        Self::open_with_limits(inner, &ReaderLimits::default())
     }
 
-    fn open_limited(mut inner: R, max_manifest: u64) -> Result<Self> {
-        let state = ReaderState::open(&mut inner, max_manifest)?;
+    /// Open an archive as [`Self::open`] does, with the given limits.
+    ///
+    /// # Errors
+    /// As [`Self::open`], and [`Error::Usage`] when a limit is above its
+    /// ceiling.
+    pub fn open_with_limits(mut inner: R, limits: &ReaderLimits) -> Result<Self> {
+        let state = ReaderState::open(&mut inner, limits)?;
         Ok(Self { inner, state })
+    }
+
+    #[cfg(test)]
+    fn open_limited(inner: R, max_manifest: u64) -> Result<Self> {
+        Self::open_with_limits(
+            inner,
+            &ReaderLimits {
+                max_manifest,
+                ..ReaderLimits::default()
+            },
+        )
     }
 
     /// The archive header.
@@ -1127,7 +1149,7 @@ impl<F: Read + Write + Seek> ContainerWriter<F> {
     /// # Errors
     /// If the archive can't be read.
     pub fn append(mut file: F) -> Result<Self> {
-        let reader = ReaderState::open(&mut file, MAX_MANIFEST_RECORD)?;
+        let reader = ReaderState::open(&mut file, &ReaderLimits::default())?;
         let pos = file.seek(SeekFrom::End(0))?;
         let state = WriterState::for_append(&reader, pos);
         Ok(Self { out: file, state })
@@ -1149,7 +1171,7 @@ fn tlv_header(buf: &[u8], pos: usize) -> Result<(u8, u64, u64)> {
 }
 
 /// Parse a blob record's value up to its payload. `buf` holds the first
-/// octets of the value (at most [`MAX_BLOB_PREFIX`]); `rlen` is the whole
+/// octets of the value (at most the `max-blob-prefix` limit); `rlen` is the whole
 /// value's length. The returned `payload_offset` is relative to the value.
 fn parse_blob_prefix(buf: &[u8], rlen: u64) -> Result<BlobInfo> {
     let (tag, seq_hdr, seq_len) = tlv_header(buf, 0)?;

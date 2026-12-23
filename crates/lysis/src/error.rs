@@ -20,6 +20,8 @@ pub enum Error {
     DigestMismatch(String),
     /// The caller asked for something the archive doesn't allow.
     Usage(String),
+    /// Reading the archive would go past a limit the reader was given.
+    Limit(String),
 }
 
 impl fmt::Display for Error {
@@ -31,6 +33,7 @@ impl fmt::Display for Error {
             Self::Unsupported(m) => write!(f, "needs a newer lysis: {m}"),
             Self::DigestMismatch(m) => write!(f, "digest mismatch: {m}"),
             Self::Usage(m) => write!(f, "{m}"),
+            Self::Limit(m) => write!(f, "over a reader limit: {m}"),
         }
     }
 }
@@ -88,6 +91,10 @@ mod tests {
             "digest mismatch: z"
         );
         assert_eq!(Error::Usage("u".into()).to_string(), "u");
+        assert_eq!(
+            Error::Limit("l".into()).to_string(),
+            "over a reader limit: l"
+        );
         assert!(format_err::<()>("m").is_err());
     }
 }

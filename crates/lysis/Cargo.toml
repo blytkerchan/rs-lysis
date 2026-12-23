@@ -14,9 +14,13 @@ der.workspace = true
 sha2.workspace = true
 sha3.workspace = true
 unicode-normalization.workspace = true
+tempfile.workspace = true
+zstd.workspace = true
+liblzma.workspace = true
+# Only so the build script can read the bundled xz version (DEP_LZMA_INCLUDE).
+liblzma-sys.workspace = true
 
 [dev-dependencies]
-tempfile.workspace = true
 proptest.workspace = true
 cucumber.workspace = true
 tokio.workspace = true

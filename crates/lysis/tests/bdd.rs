@@ -7,11 +7,14 @@ use cucumber::{World, given, then, when};
 use der::asn1::GeneralizedTime;
 use der::{Decode, Encode};
 use lysis::HashAlgorithm;
+use lysis::archive::{ArchiveReader, ArchiveWriter, FileMeta, Options, Outcome, Report};
+use lysis::codec::{CandidateSize, XzParams, ZstdParams};
 use lysis::container::{ContainerReader, ContainerWriter, TrailerInfo, read_trailer, walk_records};
 use lysis::format::{
     ArchiveHeader, Codec, CodecInfo, Content, Digest, FileEntry, Manifest, RecordKind, Trailer,
     VERSION_V1, encode_record,
 };
+use lysis::limits::ReaderLimits;
 
 type Writer = ContainerWriter<Cursor<Vec<u8>>>;
 
@@ -25,6 +28,11 @@ struct LibWorld {
     trailer: Option<TrailerInfo>,
     bytes_read: u64,
     last_data: Vec<u8>,
+    archive_writer: Option<ArchiveWriter<Cursor<Vec<u8>>>>,
+    added: std::collections::BTreeMap<String, Vec<u8>>,
+    report: Option<Report>,
+    sizes: Vec<CandidateSize>,
+    winner: Option<usize>,
 }
 
 /// A reader that counts the bytes it hands out.
@@ -643,6 +651,339 @@ fn cut_blob_key(world: &mut LibWorld, n: usize) {
         let bytes = m.blobs[0].key.bytes()[..n].to_vec();
         m.blobs[0].key = Digest::from_bytes(hash, bytes);
     });
+}
+
+fn repeated_text(n: usize) -> Vec<u8> {
+    b"Lysis keeps the smallest of every codec it tries. "
+        .iter()
+        .copied()
+        .cycle()
+        .take(n)
+        .collect()
+}
+
+/// Bytes no codec can shrink, the same every run (xorshift64*).
+fn random_bytes(n: usize) -> Vec<u8> {
+    let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+    (0..n)
+        .map(|_| {
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            (x.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 56) as u8
+        })
+        .collect()
+}
+
+fn options_excluding(list: &str) -> Options {
+    Options {
+        exclude_codecs: list
+            .split(',')
+            .map(|c| lysis::codec::by_name(c.trim()).expect("codec"))
+            .collect(),
+        ..Options::default()
+    }
+}
+
+fn add_bytes(world: &mut LibWorld, path: &str, data: Vec<u8>) {
+    world
+        .archive_writer
+        .as_mut()
+        .expect("no archive open")
+        .add_reader(path, &mut &data[..], FileMeta::default())
+        .expect("add");
+    world.added.insert(path.into(), data);
+}
+
+fn finish_new(world: &mut LibWorld) {
+    let (cur, report) = world
+        .archive_writer
+        .take()
+        .expect("no archive open")
+        .finish()
+        .expect("finish");
+    world.archive = cur.into_inner();
+    world.report = Some(report);
+}
+
+fn reader(world: &LibWorld) -> ArchiveReader<Cursor<Vec<u8>>> {
+    ArchiveReader::open(Cursor::new(world.archive.clone()), ReaderLimits::default()).expect("open")
+}
+
+fn blob_of(world: &LibWorld, path: &str) -> lysis::container::BlobInfo {
+    let mut r = ContainerReader::open(Cursor::new(world.archive.clone())).expect("open");
+    let file = r
+        .manifest()
+        .files
+        .iter()
+        .find(|f| f.path == path)
+        .expect("file")
+        .clone();
+    let content = r
+        .manifest()
+        .contents
+        .iter()
+        .find(|c| c.original_digest == file.content)
+        .expect("content")
+        .clone();
+    r.blob_info(&content.parts[0]).expect("blob")
+}
+
+#[given("a new archive with the default options")]
+fn new_default(world: &mut LibWorld) {
+    world.archive_writer =
+        Some(ArchiveWriter::create(Cursor::new(Vec::new()), Options::default()).expect("create"));
+}
+
+#[given(expr = "a new archive excluding {string}")]
+fn new_excluding(world: &mut LibWorld, list: String) {
+    world.archive_writer = Some(
+        ArchiveWriter::create(Cursor::new(Vec::new()), options_excluding(&list)).expect("create"),
+    );
+}
+
+#[when(expr = "I try to start an archive excluding {string}")]
+fn try_excluding(world: &mut LibWorld, list: String) {
+    world.error = ArchiveWriter::create(Cursor::new(Vec::new()), options_excluding(&list))
+        .err()
+        .map(|e| e.to_string());
+}
+
+#[then(expr = "starting the archive fails, saying {string}")]
+fn start_fails(world: &mut LibWorld, want: String) {
+    contains(world.error.as_deref().expect("it did not fail"), &want);
+}
+
+#[when(expr = "I add {string} holding {int} bytes of repeated text")]
+fn add_text(world: &mut LibWorld, path: String, n: usize) {
+    add_bytes(world, &path, repeated_text(n));
+}
+
+#[when(expr = "I add {string} holding {int} random bytes")]
+fn add_random(world: &mut LibWorld, path: String, n: usize) {
+    add_bytes(world, &path, random_bytes(n));
+}
+
+#[when(expr = "I add {string} holding the same bytes as {string}")]
+fn add_same(world: &mut LibWorld, path: String, other: String) {
+    let data = world.added[&other].clone();
+    add_bytes(world, &path, data);
+}
+
+#[when("I finish the new archive")]
+fn finish_new_step(world: &mut LibWorld) {
+    finish_new(world);
+}
+
+#[given(expr = "an archive written with {string} holding {int} bytes of repeated text")]
+fn written_with(world: &mut LibWorld, path: String, n: usize) {
+    new_default(world);
+    add_bytes(world, &path, repeated_text(n));
+    finish_new(world);
+}
+
+#[when(expr = "I append {string} holding the same bytes as {string}")]
+fn append_same(world: &mut LibWorld, path: String, other: String) {
+    world.archive_writer = Some(
+        ArchiveWriter::append(Cursor::new(world.archive.clone()), Options::default())
+            .expect("append"),
+    );
+    add_same(world, path, other);
+    finish_new(world);
+}
+
+#[then(expr = "{string} is kept with a codec other than {string}")]
+fn kept_other(world: &mut LibWorld, path: String, codec: String) {
+    assert_ne!(lysis::codec::name(blob_of(world, &path).codec.codec), codec);
+}
+
+#[then(expr = "{string} is kept with the codec {string}")]
+fn kept_with(world: &mut LibWorld, path: String, codec: String) {
+    assert_eq!(lysis::codec::name(blob_of(world, &path).codec.codec), codec);
+}
+
+#[then(expr = "the payload for {string} is smaller than {int} bytes")]
+fn payload_smaller(world: &mut LibWorld, path: String, n: u64) {
+    assert!(blob_of(world, &path).payload_len < n);
+}
+
+#[then(expr = "extracting {string} gives back what was added")]
+fn extract_same(world: &mut LibWorld, path: String) {
+    let mut out = Vec::new();
+    reader(world).extract(&path, &mut out).expect("extract");
+    assert_eq!(out, world.added[&path]);
+}
+
+#[then(expr = "the report tried only {string} for {string}")]
+fn tried_only(world: &mut LibWorld, codec: String, path: String) {
+    let report = world.report.as_ref().expect("no report");
+    let f = report.files.iter().find(|f| f.path == path).expect("file");
+    let Outcome::Written { candidates, .. } = &f.outcome else {
+        panic!("{path} wasn't written");
+    };
+    let names: Vec<&str> = candidates
+        .iter()
+        .map(|c| lysis::codec::name(c.codec))
+        .collect();
+    assert_eq!(names, [codec.as_str()]);
+}
+
+#[then(expr = "the archive holds {int} content(s) for {int} files")]
+fn contents_for_files(world: &mut LibWorld, contents: usize, files: usize) {
+    let r = reader(world);
+    assert_eq!(r.container().manifest().contents.len(), contents);
+    assert_eq!(r.entries().len(), files);
+}
+
+#[then(expr = "the report counts {int} file(s) found already in the archive")]
+fn found_count(world: &mut LibWorld, n: usize) {
+    assert_eq!(world.report.as_ref().expect("no report").found(), n);
+}
+
+#[then(expr = "the codec of {string} names its library and version")]
+fn codec_names_version(world: &mut LibWorld, path: String) {
+    let info = blob_of(world, &path).codec;
+    let name = lysis::codec::name(info.codec);
+    let rest = info
+        .implementation
+        .strip_prefix(&format!("{name} "))
+        .expect("starts with the codec's name");
+    assert!(
+        rest.split('.').count() == 3 && rest.split('.').all(|p| p.parse::<u32>().is_ok()),
+        "{}",
+        info.implementation
+    );
+}
+
+#[then(expr = "the codec of {string} records its level and window")]
+fn codec_records_params(world: &mut LibWorld, path: String) {
+    let info = blob_of(world, &path).codec;
+    let params = info.params.expect("params");
+    match info.codec {
+        Codec::Zstd => {
+            let p = ZstdParams::from_der(params.as_bytes()).expect("zstd params");
+            assert!(p.level >= 1 && p.window_log >= 10, "{p:?}");
+        }
+        Codec::Xz => {
+            let p = XzParams::from_der(params.as_bytes()).expect("xz params");
+            assert!(p.dict_size >= 4096, "{p:?}");
+        }
+        other => panic!("unexpected codec {other:?}"),
+    }
+}
+
+#[then("the report says every content was checked after writing")]
+fn all_checked(world: &mut LibWorld) {
+    let report = world.report.as_ref().expect("no report");
+    let written = report
+        .files
+        .iter()
+        .filter(|f| matches!(f.outcome, Outcome::Written { .. }))
+        .count();
+    assert_eq!(report.checked, written);
+    assert!(written > 0);
+}
+
+#[then("verifying the archive succeeds")]
+fn verify_ok(world: &mut LibWorld) {
+    let v = reader(world).verify().expect("verify");
+    assert_eq!(
+        v.contents,
+        reader(world).container().manifest().contents.len()
+    );
+}
+
+#[when(expr = "one byte in the middle of the payload for {string} is changed")]
+fn damage_payload(world: &mut LibWorld, path: String) {
+    let info = blob_of(world, &path);
+    let at = usize::try_from(info.payload_offset + info.payload_len / 2).expect("small");
+    world.archive[at] ^= 0x40;
+}
+
+#[then(expr = "extracting {string} fails, saying {string}")]
+fn extract_fails(world: &mut LibWorld, path: String, want: String) {
+    let err = reader(world)
+        .extract(&path, &mut Vec::new())
+        .expect_err("should fail");
+    contains(&err.to_string(), &want);
+}
+
+#[then(expr = "verifying the archive fails, saying {string}")]
+fn verify_fails(world: &mut LibWorld, want: String) {
+    let err = reader(world).verify().expect_err("should fail");
+    contains(&err.to_string(), &want);
+}
+
+#[given(
+    expr = "the best stable candidate is {int} bytes and the best experimental one {int} bytes"
+)]
+fn candidates_sized(world: &mut LibWorld, stable: u64, experimental: u64) {
+    world.sizes = vec![
+        CandidateSize {
+            codec: Codec::Zstd,
+            size: stable,
+        },
+        CandidateSize {
+            codec: Codec::OpenZl,
+            size: experimental,
+        },
+    ];
+}
+
+#[when(expr = "the winner is picked with a margin of {int}%")]
+fn pick(world: &mut LibWorld, margin: u32) {
+    world.winner = Some(lysis::codec::pick_winner(&world.sizes, margin));
+}
+
+#[then(expr = "the {word} candidate wins")]
+fn candidate_wins(world: &mut LibWorld, which: String) {
+    let w = world.sizes[world.winner.expect("no winner")].codec;
+    assert_eq!(lysis::codec::is_experimental(w), which == "experimental");
+}
+
+fn extract_with(world: &LibWorld, path: &str, limits: ReaderLimits) -> String {
+    ArchiveReader::open(Cursor::new(world.archive.clone()), limits)
+        .expect("open")
+        .extract(path, &mut Vec::new())
+        .expect_err("should fail")
+        .to_string()
+}
+
+#[then(expr = "extracting {string} with a zstd window limit of 2^{int} fails, saying {string}")]
+fn extract_zstd_limit(world: &mut LibWorld, path: String, log: u64, want: String) {
+    let limits = ReaderLimits {
+        max_zstd_window_log: log,
+        ..ReaderLimits::default()
+    };
+    contains(&extract_with(world, &path, limits), &want);
+}
+
+#[then(expr = "extracting {string} with an xz memory limit of {int} MiB fails, saying {string}")]
+fn extract_xz_limit(world: &mut LibWorld, path: String, mib: u64, want: String) {
+    let limits = ReaderLimits {
+        max_xz_memory: mib << 20,
+        ..ReaderLimits::default()
+    };
+    contains(&extract_with(world, &path, limits), &want);
+}
+
+#[when(expr = "I try to open an archive with a zstd window limit of 2^{int}")]
+fn open_over_ceiling(world: &mut LibWorld, log: u64) {
+    archive_holding(world, "a.txt".into(), "one".into());
+    world.error = ArchiveReader::open(
+        Cursor::new(world.archive.clone()),
+        ReaderLimits {
+            max_zstd_window_log: log,
+            ..ReaderLimits::default()
+        },
+    )
+    .err()
+    .map(|e| e.to_string());
+}
+
+#[then(expr = "opening fails, saying {string}")]
+fn opening_fails(world: &mut LibWorld, want: String) {
+    contains(world.error.as_deref().expect("it did not fail"), &want);
 }
 
 #[tokio::main]
