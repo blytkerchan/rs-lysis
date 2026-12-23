@@ -140,6 +140,61 @@ pub fn sealed_manifest(data: &[u8]) {
     open_archive(&archive);
 }
 
+/// A valid archive with three manifests (the last append using another
+/// hash), cut into its groups: for each, the blob records before the
+/// manifest. The trailer after the last group ends the file.
+fn chain_base() -> &'static Vec<Vec<u8>> {
+    static BASE: OnceLock<Vec<Vec<u8>>> = OnceLock::new();
+    BASE.get_or_init(|| {
+        let bytes = include_bytes!("../seeds/archives/mixed.lys");
+        let spans = walk_records(&mut Cursor::new(&bytes[..])).expect("seed archive records");
+        let mut groups = vec![bytes[..usize::try_from(spans[0].len).expect("small")].to_vec()];
+        let mut blobs = Vec::new();
+        for s in &spans[1..] {
+            let rec = &bytes[usize::try_from(s.offset).expect("small")..]
+                [..usize::try_from(s.len).expect("small")];
+            match s.kind {
+                RecordKind::Blob => blobs.extend_from_slice(rec),
+                RecordKind::Manifest => groups.push(std::mem::take(&mut blobs)),
+                _ => {}
+            }
+        }
+        groups
+    })
+}
+
+/// Use the input as the three manifests of a valid archive (the first two
+/// each behind a two-octet big-endian length, the third the rest), with
+/// every trailer's offset, digest and CRC recomputed, so the older manifests
+/// and the links between them get fuzzed by the chain check.
+pub fn sealed_chain(data: &[u8]) {
+    let groups = chain_base();
+    let mut values = Vec::new();
+    let mut rest = data;
+    for _ in 0..2 {
+        let Some((len, tail)) = rest.split_first_chunk::<2>() else {
+            return;
+        };
+        let len = usize::from(u16::from_be_bytes(*len));
+        if tail.len() < len {
+            return;
+        }
+        values.push(&tail[..len]);
+        rest = &tail[len..];
+    }
+    values.push(rest);
+    let mut archive = groups[0].clone();
+    for (blobs, value) in groups[1..].iter().zip(values) {
+        archive.extend(blobs);
+        let offset = archive.len() as u64;
+        let record = wrap_record(RecordKind::Manifest, value);
+        let digest = Digest::of(lysis::HashAlgorithm::Sha2_256, &record);
+        archive.extend(&record);
+        archive.extend(Trailer::record(offset, digest).expect("trailer"));
+    }
+    open_archive(&archive);
+}
+
 /// Replace the trailer of a valid archive with one that points anywhere,
 /// with a correct CRC. The first byte chooses whether the manifest digest
 /// is the right one for the real manifest; the next eight are the offset.

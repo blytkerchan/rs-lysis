@@ -339,8 +339,10 @@ fn check_manifest(m: &Manifest, hash: HashAlgorithm, header_digest: &Digest) -> 
     Ok(())
 }
 
-/// Read the record at `offset` and check that it is a manifest record that
-/// lies wholly between `lo` and `hi`. Used for a manifest's `previous`.
+/// Check a manifest's `previous`: the record at `offset` must be a plain
+/// manifest record, at or after `lo`, followed by a trailer that points back
+/// at it, both ending before `hi` (the newest manifest). Reads at most the
+/// two record headers and the trailer.
 fn check_previous(r: &mut dyn ReadSeek, offset: u64, lo: u64, hi: u64) -> Result<()> {
     if offset < lo || offset >= hi {
         return format_err("the previous manifest's offset is out of bounds");
@@ -352,10 +354,54 @@ fn check_previous(r: &mut dyn ReadSeek, offset: u64, lo: u64, hi: u64) -> Result
         return format_err("a plain manifest can't follow a sealed one");
     }
     let (hdr, len) = read_record_head_at(r, offset, RecordKind::Manifest)?;
-    if offset.checked_add(hdr).and_then(|e| e.checked_add(len)) > Some(hi) {
-        return format_err("the previous manifest runs into the newest one");
+    let mend = offset
+        .checked_add(hdr)
+        .and_then(|e| e.checked_add(len))
+        .filter(|e| *e < hi)
+        .ok_or_else(|| Error::Format("the previous manifest runs into the newest one".into()))?;
+    let no_trailer = || Error::Format("the previous manifest isn't followed by its trailer".into());
+    let (thdr, tlen) =
+        read_record_head_at(r, mend, RecordKind::Trailer).map_err(|_| no_trailer())?;
+    let total = thdr
+        .checked_add(tlen)
+        .filter(|t| *t <= MAX_TRAILER_RECORD && mend + t <= hi)
+        .ok_or_else(no_trailer)?;
+    r.seek(SeekFrom::Start(mend))?;
+    let t = parse_trailer_record(&read_value(r, total)?)?;
+    if t.offset()? != offset {
+        return format_err("the trailer after the previous manifest doesn't point at it");
     }
     Ok(())
+}
+
+/// The record at `offset`, which must end by `end`, and the length of
+/// its identifier and length octets. Leaves the stream after them.
+fn span_at(inner: &mut dyn ReadSeek, offset: u64, end: u64) -> Result<(RecordSpan, u64)> {
+    inner.seek(SeekFrom::Start(offset))?;
+    let (kind, hdr, len) = read_record_header(inner)?
+        .ok_or_else(|| Error::Format(format!("no record at offset {offset}")))?;
+    let total = hdr
+        .checked_add(len)
+        .filter(|t| offset.checked_add(*t).is_some_and(|e| e <= end))
+        .ok_or_else(|| Error::Format(format!("record at {offset} runs past the end")))?;
+    Ok((
+        RecordSpan {
+            kind,
+            offset,
+            len: total,
+        },
+        hdr,
+    ))
+}
+
+/// The digest of a record, from its kind and value, without copying the
+/// value into a buffer with its tag and length.
+fn record_digest(hash: HashAlgorithm, kind: RecordKind, value: &[u8]) -> Vec<u8> {
+    let mut h = hash.hasher();
+    h.update(&[kind.tag_byte()]);
+    h.update(&encode_length(value.len() as u64));
+    h.update(value);
+    h.finalize()
 }
 
 /// Reads an existing archive.
@@ -372,23 +418,17 @@ struct ReaderState {
     header: ArchiveHeader,
     /// Digest of the DER header, with the header's hash.
     header_digest: Digest,
+    /// Offset of the first record after the header.
+    header_end: u64,
     manifest: Manifest,
     manifest_offset: u64,
+    /// The newest manifest's digest, as the trailer gave it and as checked.
+    manifest_digest: Digest,
     /// Blob offsets by the DER of their key.
     blob_index: BTreeMap<Vec<u8>, u64>,
     max_manifest: u64,
-}
-
-/// Read a manifest record of at most `max` content octets at `offset`,
-/// returning the whole record's bytes and the decoded manifest.
-fn read_manifest_at(r: &mut dyn ReadSeek, offset: u64, max: u64) -> Result<(Vec<u8>, Manifest)> {
-    let (_, mlen) = read_record_head_at(r, offset, RecordKind::Manifest)?;
-    if mlen > max {
-        return format_err("the manifest is too large");
-    }
-    let mvalue = read_value(r, mlen)?;
-    let manifest = Manifest::from_der(&mvalue)?;
-    Ok((wrap_record(RecordKind::Manifest, &mvalue), manifest))
+    /// Most records [`ReaderState::check_chain`] walks before it gives up.
+    max_records: usize,
 }
 
 impl ReaderState {
@@ -429,8 +469,7 @@ impl ReaderState {
             return format_err("the manifest is too large");
         }
         let mvalue = read_value(inner, mlen)?;
-        let record = wrap_record(RecordKind::Manifest, &mvalue);
-        if hash.digest(&record) != trailer.manifest_digest.bytes() {
+        if record_digest(hash, RecordKind::Manifest, &mvalue) != trailer.manifest_digest.bytes() {
             return Err(Error::DigestMismatch("manifest".into()));
         }
         let manifest = Manifest::from_der(&mvalue)?;
@@ -453,79 +492,103 @@ impl ReaderState {
         Ok(Self {
             header,
             header_digest,
+            header_end,
             manifest,
             manifest_offset,
+            manifest_digest: trailer.manifest_digest,
             blob_index,
             max_manifest,
+            max_records: MAX_WALK_RECORDS,
         })
     }
 
     /// Walk every record and check the whole chain of manifests: the file is
-    /// the header and then groups of blobs, a manifest and its trailer; each
-    /// older trailer points at its manifest and digests it; every manifest
-    /// passes the same checks as the newest, with its blobs among the blob
-    /// records before it; the first manifest has no `previous` and every
-    /// later one points at the manifest just before it. Returns the
-    /// manifests' offsets, oldest first.
+    /// the header and then groups of blobs, a manifest and its trailer; every
+    /// blob record is well formed; each older trailer points at its manifest
+    /// and digests it; every manifest passes the same checks as the newest,
+    /// and each blob it lists is a blob record before it holding that key;
+    /// the first manifest has no `previous` and every later one points at
+    /// the manifest just before it. The header and the newest manifest must
+    /// be the ones `open` read. Returns the manifests' offsets, oldest first.
+    ///
+    /// The walk keeps one entry per blob record (its offset and key), not
+    /// one per record, and stops after `max_records` records.
     fn check_chain(&self, inner: &mut dyn ReadSeek) -> Result<Vec<u64>> {
-        let spans = walk_records_up_to(inner, MAX_WALK_RECORDS)?;
-        let mut blob_offsets = Vec::new();
+        let end = inner.seek(SeekFrom::End(0))?;
+        let (hhdr, hlen) = read_record_head_at(inner, 0, RecordKind::ArchiveHeader)?;
+        if hhdr.checked_add(hlen) != Some(self.header_end) {
+            return format_err("the header changed since the archive was opened");
+        }
+        let mut blobs: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
         let mut manifests: Vec<u64> = Vec::new();
-        let mut i = 1;
-        while let Some(s) = spans.get(i) {
-            match s.kind {
+        let mut offset = self.header_end;
+        let mut records = 1usize;
+        let mut last_was_group = false;
+        while offset < end {
+            if records >= self.max_records {
+                return format_err(format!("more than {} records", self.max_records));
+            }
+            let (span, hdr) = span_at(inner, offset, end)?;
+            records += 1;
+            last_was_group = false;
+            match span.kind {
                 RecordKind::Blob => {
-                    blob_offsets.push(s.offset);
-                    i += 1;
+                    let buf = read_value(inner, (span.len - hdr).min(MAX_BLOB_PREFIX))?;
+                    let info = parse_blob_prefix(&buf, span.len - hdr)?;
+                    blobs.insert(offset, info.key.der_key());
                 }
                 RecordKind::Manifest => {
-                    let t = spans
-                        .get(i + 1)
+                    let trailer = span_at(inner, offset + span.len, end)
+                        .ok()
+                        .map(|(t, _)| t)
                         .filter(|t| t.kind == RecordKind::Trailer)
                         .ok_or_else(|| {
                             Error::Format(format!(
-                                "the manifest at {} isn't followed by its trailer",
-                                s.offset
+                                "the manifest at {offset} isn't followed by its trailer"
                             ))
                         })?;
-                    self.check_group(inner, s.offset, *t, &blob_offsets, manifests.last())?;
-                    manifests.push(s.offset);
-                    i += 2;
+                    records += 1;
+                    self.check_group(inner, (span, hdr), trailer, &blobs, manifests.last())?;
+                    manifests.push(offset);
+                    last_was_group = true;
+                    offset = trailer.offset + trailer.len;
+                    continue;
                 }
                 RecordKind::Trailer | RecordKind::ArchiveHeader => {
                     return format_err(format!(
-                        "a {:?} record at {} is out of place",
-                        s.kind, s.offset
+                        "a {:?} record at {offset} is out of place",
+                        span.kind
                     ));
                 }
                 RecordKind::KeyEpoch | RecordKind::SealedManifest => {
                     return Err(Error::Unsupported("encrypted records".into()));
                 }
             }
+            offset += span.len;
         }
-        let ends_with_trailer = spans.last().map(|s| s.kind) == Some(RecordKind::Trailer);
-        if manifests.last() != Some(&self.manifest_offset) || !ends_with_trailer {
+        if manifests.last() != Some(&self.manifest_offset) || !last_was_group {
             return format_err("the archive doesn't end with the newest manifest and its trailer");
         }
         Ok(manifests)
     }
 
     /// Check one manifest and the trailer after it, for [`Self::check_chain`].
+    /// `blobs` maps each blob record before it to the DER of its key.
     fn check_group(
         &self,
         inner: &mut dyn ReadSeek,
-        offset: u64,
+        (manifest, hdr): (RecordSpan, u64),
         trailer: RecordSpan,
-        blob_offsets: &[u64],
+        blobs: &BTreeMap<u64, Vec<u8>>,
         before: Option<&u64>,
     ) -> Result<()> {
         let hash = self.header.digest_algorithm;
+        let offset = manifest.offset;
         if trailer.len > MAX_TRAILER_RECORD {
             return format_err(format!("the trailer at {} is too large", trailer.offset));
         }
         inner.seek(SeekFrom::Start(trailer.offset))?;
-        let trec = read_value(inner, trailer.len)?;
-        let t = parse_trailer_record(&trec)?;
+        let t = parse_trailer_record(&read_value(inner, trailer.len)?)?;
         if t.offset()? != offset {
             return format_err(format!(
                 "the trailer at {} doesn't point at its manifest",
@@ -534,18 +597,42 @@ impl ReaderState {
         }
         t.manifest_digest
             .check(hash, "a trailer's manifest digest")?;
-        let (record, m) = read_manifest_at(inner, offset, self.max_manifest)?;
-        if hash.digest(&record) != t.manifest_digest.bytes() {
-            return Err(Error::DigestMismatch(format!("the manifest at {offset}")));
-        }
-        check_manifest(&m, hash, &self.header_digest)?;
-        if m.blobs
-            .iter()
-            .any(|b| blob_offsets.binary_search(&b.offset).is_err())
-        {
-            return format_err(format!(
-                "the manifest at {offset} lists a blob that isn't a blob record before it"
-            ));
+        let decoded;
+        let m = if offset == self.manifest_offset {
+            // Already decoded and checked by `open`; make sure it is the same.
+            if t.manifest_digest != self.manifest_digest {
+                return format_err("the newest manifest changed since the archive was opened");
+            }
+            &self.manifest
+        } else {
+            let mlen = manifest.len - hdr;
+            if mlen > self.max_manifest {
+                return format_err("the manifest is too large");
+            }
+            inner.seek(SeekFrom::Start(offset + hdr))?;
+            let mvalue = read_value(inner, mlen)?;
+            if record_digest(hash, RecordKind::Manifest, &mvalue) != t.manifest_digest.bytes() {
+                return Err(Error::DigestMismatch(format!("the manifest at {offset}")));
+            }
+            decoded = Manifest::from_der(&mvalue)?;
+            check_manifest(&decoded, hash, &self.header_digest)?;
+            &decoded
+        };
+        for b in &m.blobs {
+            match blobs.get(&b.offset) {
+                None => {
+                    return format_err(format!(
+                        "the manifest at {offset} lists a blob that isn't a blob record before it"
+                    ));
+                }
+                Some(key) if *key != b.key.der_key() => {
+                    return format_err(format!(
+                        "the blob record at {} holds another key than the manifest at {offset} lists",
+                        b.offset
+                    ));
+                }
+                Some(_) => {}
+            }
         }
         match (before, m.previous) {
             (None, None) => Ok(()),
@@ -2168,8 +2255,17 @@ mod tests {
         // Encryption records aren't read yet.
         let err = chain_err(&bytes, &splice(&bytes, header_len, 0, &[0xa4, 0x00]));
         assert!(err.contains("encrypted records"), "{err}");
-        // A blob after the last trailer.
-        let err = chain_err(&bytes, &[&bytes[..], &[0xa1, 0x00][..]].concat());
+        // A malformed blob record.
+        let err = chain_err(&bytes, &splice(&bytes, header_len, 0, &[0xa1, 0x00]));
+        assert!(err.contains("cut short"), "{err}");
+        // A record that runs past the end.
+        let err = chain_err(&bytes, &[&bytes[..], &[0xa1, 0x05][..]].concat());
+        assert!(err.contains("runs past the end"), "{err}");
+        // A well-formed blob after the last trailer.
+        let blob = walk_records(&mut Cursor::new(&bytes[..])).expect("walk")[1];
+        let blob_rec = &bytes[usize::try_from(blob.offset).expect("s")..]
+            [..usize::try_from(blob.len).expect("s")];
+        let err = chain_err(&bytes, &[&bytes[..], blob_rec].concat());
         assert!(
             err.contains("doesn't end with the newest manifest"),
             "{err}"
@@ -2222,12 +2318,165 @@ mod tests {
         let mut r = ContainerReader::open(Cursor::new(odd)).expect("open");
         let err = r.check_chain().expect_err("blob").to_string();
         assert!(err.contains("isn't a blob record before it"), "{err}");
-        // The first manifest may not name a previous one.
-        let single = sample(HashAlgorithm::Sha2_256);
-        let blob = walk_records(&mut Cursor::new(&single[..])).expect("walk")[1].offset;
-        let named = with_manifest(&single, |m| m.previous = Some(blob));
-        let err = chain_err(&single, &named);
+        // The first manifest may not name a previous one: check the newest
+        // group as if it were the first.
+        let mut r = ContainerReader::open(Cursor::new(bytes.clone())).expect("open");
+        let spans = walk_records(&mut Cursor::new(&bytes[..])).expect("walk");
+        let n = spans.len();
+        let blobs: BTreeMap<u64, Vec<u8>> = r
+            .manifest()
+            .blobs
+            .iter()
+            .map(|b| (b.offset, b.key.der_key()))
+            .collect();
+        let hdr = spans[n - 2].len - (r.manifest().to_der().expect("der").len() as u64);
+        let err = r
+            .state
+            .check_group(
+                &mut r.inner,
+                (spans[n - 2], hdr),
+                spans[n - 1],
+                &blobs,
+                None,
+            )
+            .expect_err("first")
+            .to_string();
         assert!(err.contains("names a previous manifest"), "{err}");
+        // Blob offsets swapped: each is a blob record, but with another key.
+        let swapped = with_manifest(&bytes, |m| {
+            let o = m.blobs[0].offset;
+            m.blobs[0].offset = m.blobs[1].offset;
+            m.blobs[1].offset = o;
+        });
+        let mut r = ContainerReader::open(Cursor::new(swapped)).expect("open");
+        let err = r.check_chain().expect_err("swapped").to_string();
+        assert!(err.contains("holds another key"), "{err}");
+        // The record limit.
+        let mut r = ContainerReader::open(Cursor::new(bytes.clone())).expect("open");
+        r.state.max_records = 3;
+        let err = r.check_chain().expect_err("records").to_string();
+        assert!(err.contains("more than 3 records"), "{err}");
+    }
+
+    #[test]
+    fn the_chain_check_wants_the_archive_that_was_opened() {
+        let bytes = sample(HashAlgorithm::Sha2_256);
+        let err = chain_err(&bytes, &sample(HashAlgorithm::Sha3_512));
+        assert!(err.contains("header changed"), "{err}");
+        let other = with_manifest(&bytes, |m| m.files[0].mode = Some(0o600));
+        let err = chain_err(&bytes, &other);
+        assert!(err.contains("newest manifest changed"), "{err}");
+    }
+
+    #[test]
+    fn an_older_manifest_must_bind_the_header_with_the_headers_hash() {
+        let (bytes, first, t) = two_groups();
+        let at = usize::try_from(first).expect("s");
+        let end = usize::try_from(t.offset).expect("s");
+        let hdr = if bytes[at + 1] < 0x80 {
+            2
+        } else {
+            2 + usize::from(bytes[at + 1] & 0x7f)
+        };
+        let mut m = Manifest::from_der(&bytes[at + hdr..end]).expect("manifest");
+        let header_der = ContainerReader::open(Cursor::new(bytes.clone()))
+            .expect("open")
+            .header()
+            .to_der()
+            .expect("der");
+        m.header_digest = Digest::of(HashAlgorithm::Sha3_256, &header_der);
+        let rec = encode_record(RecordKind::Manifest, &m).expect("manifest");
+        assert_eq!(rec.len(), end - at);
+        let trec = Trailer::record(first, Digest::of(HashAlgorithm::Sha2_256, &rec)).expect("t");
+        let edited = splice(
+            &splice(&bytes, t.offset, t.len, &trec),
+            first,
+            rec.len() as u64,
+            &rec,
+        );
+        let mut r = ContainerReader::open(Cursor::new(edited)).expect("open");
+        let err = r.check_chain().expect_err("hash").to_string();
+        assert!(err.contains("header's hash"), "{err}");
+    }
+
+    #[test]
+    fn a_previous_manifest_needs_its_own_trailer() {
+        let base = sample(HashAlgorithm::Sha2_256);
+        let mo = ContainerReader::open(Cursor::new(base.clone()))
+            .expect("open")
+            .manifest_offset();
+        let with_records_before = |recs: &[u8]| {
+            let at = usize::try_from(mo).expect("small");
+            let mut bytes = base[..at].to_vec();
+            bytes.extend(recs);
+            let r = ContainerReader::open(Cursor::new(base.clone())).expect("open");
+            let mut m = r.manifest().clone();
+            m.previous = Some(mo);
+            let new_mo = mo + recs.len() as u64;
+            let mrec = encode_record(RecordKind::Manifest, &m).expect("manifest");
+            bytes.extend(&mrec);
+            bytes.extend(
+                Trailer::record(new_mo, Digest::of(HashAlgorithm::Sha2_256, &mrec)).expect("t"),
+            );
+            ContainerReader::open(Cursor::new(bytes)).map(|_| ())
+        };
+        // A length that overflows u64 when added to the offset.
+        let mut huge = vec![0xa2, 0x88];
+        huge.extend([0xff; 8]);
+        let err = with_records_before(&huge)
+            .expect_err("overflow")
+            .to_string();
+        assert!(err.contains("runs into the newest one"), "{err}");
+        // A manifest that ends exactly where the newest starts has no trailer.
+        let err = with_records_before(&[0xa2, 0x00])
+            .expect_err("edge")
+            .to_string();
+        assert!(err.contains("runs into the newest one"), "{err}");
+        let err = with_records_before(&[0xa2, 0x00, 0xa1, 0x00])
+            .expect_err("blob")
+            .to_string();
+        assert!(err.contains("isn't followed by its trailer"), "{err}");
+        let err = with_records_before(&[0xa2, 0x00, 0xa3, 0x05])
+            .expect_err("long")
+            .to_string();
+        assert!(err.contains("isn't followed by its trailer"), "{err}");
+        let mut pointing_elsewhere = vec![0xa2, 0x00];
+        pointing_elsewhere
+            .extend(Trailer::record(0, Digest::of(HashAlgorithm::Sha2_256, b"x")).expect("t"));
+        let err = with_records_before(&pointing_elsewhere)
+            .expect_err("elsewhere")
+            .to_string();
+        assert!(err.contains("doesn't point at it"), "{err}");
+        let mut good = vec![0xa2, 0x00];
+        good.extend(Trailer::record(mo, Digest::of(HashAlgorithm::Sha2_256, b"x")).expect("t"));
+        with_records_before(&good).expect("a manifest followed by its trailer is accepted");
+    }
+
+    #[test]
+    fn the_reader_orders_and_matches_digests_by_their_der() {
+        let base = sample(HashAlgorithm::Sha2_256);
+        // Sorted by octets (00… before ff…) but not by DER: a SHA-2-256
+        // digest's DER is shorter, so it sorts before any SHA-2-512 one.
+        let k512 = Digest::from_bytes(HashAlgorithm::Sha2_512, vec![0; 64]);
+        let k256 = Digest::from_bytes(HashAlgorithm::Sha2_256, vec![0xff; 32]);
+        let err = open_err(with_manifest(&base, |m| {
+            let offset = m.blobs[0].offset;
+            m.blobs = vec![
+                BlobLocation { key: k512, offset },
+                BlobLocation { key: k256, offset },
+            ];
+        }));
+        assert!(err.contains("blobs are not sorted"), "{err}");
+        // The same octets under another hash name nothing in the manifest.
+        let other = |d: &Digest| Digest::from_bytes(HashAlgorithm::Sha3_256, d.bytes().to_vec());
+        let err = open_err(with_manifest(&base, |m| {
+            m.contents[0].parts[0] = other(&m.contents[0].parts[0]);
+        }));
+        assert!(err.contains("a blob the manifest doesn't list"), "{err}");
+        let err = open_err(with_manifest(&base, |m| {
+            m.files[0].content = other(&m.files[0].content);
+        }));
+        assert!(err.contains("a content the manifest doesn't list"), "{err}");
     }
 
     #[test]

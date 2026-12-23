@@ -609,7 +609,6 @@ fn uses_hashes(world: &mut LibWorld, want: String) {
     let r = ContainerReader::open(Cursor::new(world.archive.clone())).expect("open");
     let m = r.manifest();
     let mut used = std::collections::BTreeSet::new();
-    used.insert(hash_name(r.header().digest_algorithm));
     let digests = m
         .blobs
         .iter()
