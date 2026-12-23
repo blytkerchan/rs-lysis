@@ -7,14 +7,16 @@
 
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use der::asn1::GeneralizedTime;
 
 use crate::codec::{self, CandidateSize, CodecSettings, Plan};
-use crate::container::{ContainerReader, ContainerWriter};
+use crate::container::{BlobInfo, ContainerReader, ContainerWriter, PayloadReader};
 use crate::error::{Error, Result, format_err};
-use crate::format::{ArchiveHeader, Codec, CodecInfo, Content, Digest, FileEntry, VERSION_V1};
+use crate::format::{
+    ArchiveHeader, Codec, CodecInfo, Content, Digest, FileEntry, Manifest, VERSION_V1,
+};
 use crate::hash::{HashAlgorithm, Hasher};
 use crate::limits::ReaderLimits;
 
@@ -33,6 +35,10 @@ pub struct Options {
     pub codec_settings: CodecSettings,
     /// How many candidates run at once.
     pub jobs: usize,
+    /// Where temporary files go: the source of a file added from a reader,
+    /// and each candidate's output, so about the file's size times the
+    /// number of candidates at once. `None` means the system's temp folder.
+    pub temp_dir: Option<PathBuf>,
 }
 
 impl Default for Options {
@@ -43,6 +49,7 @@ impl Default for Options {
             experimental_margin: 10,
             codec_settings: CodecSettings::default(),
             jobs: std::thread::available_parallelism().map_or(1, std::num::NonZero::get),
+            temp_dir: None,
         }
     }
 }
@@ -69,6 +76,15 @@ impl Options {
     }
 }
 
+/// A temp file, unnamed where the platform allows it, in `dir` or the
+/// system's temp folder.
+fn temp_file(dir: Option<&Path>) -> io::Result<File> {
+    match dir {
+        Some(d) => tempfile::tempfile_in(d),
+        None => tempfile::tempfile(),
+    }
+}
+
 /// A file's modification time and permission bits, recorded when given.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct FileMeta {
@@ -83,16 +99,21 @@ pub struct FileMeta {
 pub enum Outcome {
     /// The archive already held this content; only the path was added.
     Found,
+    /// The archive already held a blob with these bytes (and no content for
+    /// it yet); the content was added and points at that blob, nothing was
+    /// compressed.
+    BlobFound,
     /// The content was compressed and written.
     Written {
         /// The codec that won.
         codec: Codec,
         /// The payload's size.
         payload_size: u64,
-        /// Every candidate tried, with its size.
+        /// Every candidate that encoded, with its size.
         candidates: Vec<CandidateSize>,
-        /// Candidates that won on size but failed their round-trip check,
-        /// with the reason. Each one means a codec bug.
+        /// Candidates that failed to encode, or won on size but failed their
+        /// round-trip check, with the reason. Each one means a codec bug or
+        /// a resource problem (memory, temp space).
         fallbacks: Vec<(Codec, String)>,
     },
 }
@@ -129,11 +150,38 @@ impl Report {
     }
 }
 
+/// Why [`ArchiveWriter::finish`] failed, with the file when the failure
+/// came after the new records were written, so the caller can cut it back
+/// to `start` (where this run's records begin) or keep it for a look.
+#[derive(Debug)]
+pub struct FinishError<F> {
+    /// What went wrong.
+    pub error: Error,
+    /// The file, when it is still at hand.
+    pub file: Option<F>,
+    /// The offset where this run's records begin: 0 for a new archive, the
+    /// old length for an append.
+    pub start: u64,
+}
+
+impl<F> std::fmt::Display for FinishError<F> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.error.fmt(f)
+    }
+}
+
+impl<F: std::fmt::Debug> std::error::Error for FinishError<F> {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.error)
+    }
+}
+
 /// Writes a new archive, or appends to one.
 #[derive(Debug)]
 pub struct ArchiveWriter<F: Read + Write + Seek> {
     inner: ContainerWriter<F>,
     core: WriterCore,
+    start: u64,
 }
 
 /// What the writer's logic needs from the container writer. The logic takes
@@ -178,6 +226,15 @@ struct HashWriter {
     len: u64,
 }
 
+impl HashWriter {
+    fn new(hash: HashAlgorithm) -> Self {
+        Self {
+            hasher: hash.hasher(),
+            len: 0,
+        }
+    }
+}
+
 impl Write for HashWriter {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         self.hasher.update(buf);
@@ -191,10 +248,7 @@ impl Write for HashWriter {
 }
 
 fn hash_reader(hash: HashAlgorithm, r: &mut dyn Read) -> Result<(Digest, u64)> {
-    let mut w = HashWriter {
-        hasher: hash.hasher(),
-        len: 0,
-    };
+    let mut w = HashWriter::new(hash);
     io::copy(r, &mut w)?;
     Ok((Digest::from_bytes(hash, w.hasher.finalize()), w.len))
 }
@@ -209,6 +263,7 @@ fn encode_plan(
     settings: &CodecSettings,
     size: u64,
     open: &Opener<'_>,
+    temp_dir: Option<&Path>,
 ) -> Result<Encoded> {
     if plan == Plan::Stored {
         return Ok(Encoded {
@@ -218,7 +273,7 @@ fn encode_plan(
         });
     }
     let mut src = open()?;
-    let mut out = tempfile::tempfile()?;
+    let mut out = temp_file(temp_dir)?;
     let info = codec::encode(plan, settings, size, &mut src, &mut out)?;
     let len = out.stream_position()?;
     Ok(Encoded {
@@ -253,6 +308,7 @@ impl<F: Read + Write + Seek> ArchiveWriter<F> {
         Ok(Self {
             inner: ContainerWriter::create(file, &header)?,
             core: WriterCore::new(opts),
+            start: 0,
         })
     }
 
@@ -261,11 +317,13 @@ impl<F: Read + Write + Seek> ArchiveWriter<F> {
     ///
     /// # Errors
     /// If the options are out of range or the archive can't be read.
-    pub fn append(file: F, opts: Options) -> Result<Self> {
+    pub fn append(mut file: F, opts: Options) -> Result<Self> {
         opts.check()?;
+        let start = file.seek(SeekFrom::End(0))?;
         Ok(Self {
             inner: ContainerWriter::append(file)?,
             core: WriterCore::new(opts),
+            start,
         })
     }
 
@@ -286,7 +344,10 @@ impl<F: Read + Write + Seek> ArchiveWriter<F> {
     /// # Errors
     /// As [`Self::add_file`].
     pub fn add_reader(&mut self, path: &str, reader: &mut dyn Read, meta: FileMeta) -> Result<()> {
-        let mut spool = tempfile::NamedTempFile::new()?;
+        let mut spool = match &self.core.opts.temp_dir {
+            Some(d) => tempfile::NamedTempFile::new_in(d)?,
+            None => tempfile::NamedTempFile::new()?,
+        };
         io::copy(reader, &mut spool)?;
         spool.flush()?;
         // Each reopen has its own position, so candidates can run at once.
@@ -298,22 +359,41 @@ impl<F: Read + Write + Seek> ArchiveWriter<F> {
     /// written in this run the way extract does.
     ///
     /// # Errors
-    /// If writing fails, or a content doesn't read back.
-    pub fn finish(self) -> Result<(F, Report)> {
-        let Self { inner, core } = self;
+    /// If writing fails, or a content doesn't read back. When the records
+    /// were written, the error holds the file and the offset to cut it back
+    /// to.
+    pub fn finish(self) -> std::result::Result<(F, Report), FinishError<F>> {
+        let Self { inner, core, start } = self;
         let WriterCore {
             mut report,
             written,
-            ..
+            opts,
         } = core;
-        let mut file = inner.finish()?;
-        file.seek(SeekFrom::Start(0))?;
-        let mut reader = ArchiveReader::open(file, ReaderLimits::default())?;
-        for d in &written {
-            reader.check_content(d)?;
+        let mut file = inner.finish().map_err(|error| FinishError {
+            error,
+            file: None,
+            start,
+        })?;
+        let check = (|| {
+            file.seek(SeekFrom::Start(0))?;
+            let mut src = ContainerReader::open(&mut file)?;
+            let limits = ReaderLimits::default();
+            for d in &written {
+                restore(&mut src, &limits, opts.temp_dir.as_deref(), d, None)?;
+            }
+            Ok(())
+        })();
+        match check {
+            Ok(()) => {
+                report.checked = written.len();
+                Ok((file, report))
+            }
+            Err(error) => Err(FinishError {
+                error,
+                file: Some(file),
+                start,
+            }),
         }
-        report.checked = written.len();
-        Ok((reader.into_inner(), report))
     }
 }
 
@@ -334,13 +414,6 @@ impl WriterCore {
         meta: FileMeta,
     ) -> Result<()> {
         crate::container::check_path(path).map_err(|e| Error::Usage(e.to_string()))?;
-        let hash = self.opts.hash;
-        let (digest, size) = hash_reader(hash, &mut open()?)?;
-        let outcome = if sink.has_content(&digest) {
-            Outcome::Found
-        } else {
-            self.write_content(sink, &digest, size, open)?
-        };
         let modified = meta
             .modified
             .map(|t| {
@@ -348,6 +421,23 @@ impl WriterCore {
                     .map_err(|e| Error::Usage(format!("the modification time of {path:?}: {e}")))
             })
             .transpose()?;
+        let hash = self.opts.hash;
+        let (digest, size) = hash_reader(hash, &mut open()?)?;
+        let outcome = if sink.has_content(&digest) {
+            Outcome::Found
+        } else if size > 0 && sink.has_blob(&digest) {
+            sink.add_content(Content {
+                original_digest: digest.clone(),
+                original_size: size,
+                prep: vec![],
+                parts: vec![digest.clone()],
+                restored_digest: None,
+            })?;
+            self.written.push(digest.clone());
+            Outcome::BlobFound
+        } else {
+            self.write_content(sink, path, &digest, size, open)?
+        };
         sink.add_file(FileEntry {
             path: path.into(),
             content: digest,
@@ -365,26 +455,38 @@ impl WriterCore {
     fn write_content(
         &mut self,
         sink: &mut dyn Sink,
+        path: &str,
         digest: &Digest,
         size: u64,
         open: &Opener<'_>,
     ) -> Result<Outcome> {
-        let plans = codec::plans(&self.opts.codec_settings, &self.opts.exclude_codecs);
+        let plans = if size == 0 {
+            vec![Plan::Stored]
+        } else {
+            codec::plans(&self.opts.codec_settings, &self.opts.exclude_codecs)
+        };
         let settings = &self.opts.codec_settings;
+        let temp_dir = self.opts.temp_dir.as_deref();
         let mut encoded = Vec::with_capacity(plans.len());
+        let mut fallbacks = Vec::new();
         for batch in plans.chunks(self.opts.jobs) {
             let results: Vec<Result<Encoded>> = std::thread::scope(|scope| {
                 let handles: Vec<_> = batch
                     .iter()
-                    .map(|&plan| scope.spawn(move || encode_plan(plan, settings, size, open)))
+                    .map(|&plan| {
+                        scope.spawn(move || encode_plan(plan, settings, size, open, temp_dir))
+                    })
                     .collect();
                 handles
                     .into_iter()
                     .map(|h| h.join().unwrap_or_else(|p| std::panic::resume_unwind(p)))
                     .collect()
             });
-            for r in results {
-                encoded.push(r?);
+            for (plan, r) in batch.iter().zip(results) {
+                match r {
+                    Ok(e) => encoded.push(e),
+                    Err(e) => fallbacks.push((plan.codec(), format!("encoding failed: {e}"))),
+                }
             }
         }
         let sizes: Vec<CandidateSize> = encoded
@@ -394,25 +496,34 @@ impl WriterCore {
                 size: e.size,
             })
             .collect();
-        let (i, fallbacks) = choose(
+        let (i, failed) = choose(
             &mut encoded,
             &sizes,
             self.opts.experimental_margin,
             digest,
             size,
         )?;
+        fallbacks.extend(failed);
         let winner = encoded.swap_remove(i);
+        if winner.info.codec == Codec::Stored && !fallbacks.is_empty() {
+            // Every compressed candidate failed: more likely the file
+            // changed while it was read than every codec at once.
+            let (now, _) = hash_reader(digest.check_plain("the content digest")?, &mut open()?)?;
+            if now != *digest {
+                return Err(Error::Io(io::Error::other(format!(
+                    "{path:?} changed while it was read"
+                ))));
+            }
+        }
         let parts = if size == 0 {
             Vec::new()
         } else {
-            if !sink.has_blob(digest) {
-                let mut payload = match winner.file {
-                    Some(f) => f,
-                    None => open()?,
-                };
-                payload.seek(SeekFrom::Start(0))?;
-                sink.write_blob(digest.clone(), winner.info.clone(), size, &mut payload)?;
-            }
+            let mut payload = match winner.file {
+                Some(f) => f,
+                None => open()?,
+            };
+            payload.seek(SeekFrom::Start(0))?;
+            sink.write_blob(digest.clone(), winner.info.clone(), size, &mut payload)?;
             vec![digest.clone()]
         };
         sink.add_content(Content {
@@ -463,10 +574,7 @@ fn round_trip(e: &mut Encoded, digest: &Digest, size: u64) -> Result<()> {
     };
     file.seek(SeekFrom::Start(0))?;
     let hash = digest.check_plain("the content digest")?;
-    let mut w = HashWriter {
-        hasher: hash.hasher(),
-        len: 0,
-    };
+    let mut w = HashWriter::new(hash);
     codec::decode(
         &e.info,
         size,
@@ -499,26 +607,27 @@ pub struct VerifyReport {
 pub struct ArchiveReader<R: Read + Seek> {
     inner: ContainerReader<R>,
     limits: ReaderLimits,
+    temp_dir: Option<PathBuf>,
 }
 
 /// What the reader's logic needs from the container reader, as a trait
 /// object (see [`Sink`]).
 trait Source {
-    fn manifest(&self) -> &crate::format::Manifest;
-    fn blob_info(&mut self, key: &Digest) -> Result<crate::container::BlobInfo>;
-    fn read_payload(&mut self, key: &Digest, out: &mut File) -> Result<()>;
+    fn manifest(&self) -> &Manifest;
+    fn blob_info(&mut self, key: &Digest) -> Result<BlobInfo>;
+    fn open_payload(&mut self, key: &Digest) -> Result<(BlobInfo, PayloadReader<'_>)>;
     fn check_chain(&mut self) -> Result<Vec<u64>>;
 }
 
 impl<R: Read + Seek> Source for ContainerReader<R> {
-    fn manifest(&self) -> &crate::format::Manifest {
+    fn manifest(&self) -> &Manifest {
         Self::manifest(self)
     }
-    fn blob_info(&mut self, key: &Digest) -> Result<crate::container::BlobInfo> {
+    fn blob_info(&mut self, key: &Digest) -> Result<BlobInfo> {
         Self::blob_info(self, key)
     }
-    fn read_payload(&mut self, key: &Digest, out: &mut File) -> Result<()> {
-        Self::read_payload(self, key, out).map(|_| ())
+    fn open_payload(&mut self, key: &Digest) -> Result<(BlobInfo, PayloadReader<'_>)> {
+        Self::open_payload(self, key)
     }
     fn check_chain(&mut self) -> Result<Vec<u64>> {
         Self::check_chain(self)
@@ -527,7 +636,7 @@ impl<R: Read + Seek> Source for ContainerReader<R> {
 
 /// The content with this original digest, by binary search on the DER the
 /// manifest is sorted by.
-fn content_of<'a>(m: &'a crate::format::Manifest, digest: &Digest) -> Option<&'a Content> {
+fn content_of<'a>(m: &'a Manifest, digest: &Digest) -> Option<&'a Content> {
     let key = digest.der_key();
     m.contents
         .binary_search_by(|c| c.original_digest.der_key().cmp(&key))
@@ -535,14 +644,18 @@ fn content_of<'a>(m: &'a crate::format::Manifest, digest: &Digest) -> Option<&'a
         .map(|i| &m.contents[i])
 }
 
-/// Write the content with `digest` to `out`, checking each part against its
-/// key before any of it reaches `out`, and the whole against the content
-/// digest at the end.
+/// Restore the content with `digest`, checked, and write it to `out` if
+/// given. Before anything is decoded, the parts' recorded sizes must add up
+/// to the content's size, so the content's size bounds the work and the
+/// output. With `out`, each part is decoded into a temp file and checked
+/// against its key before any of it is written there; without, parts are
+/// decoded straight into the check.
 fn restore(
     src: &mut dyn Source,
     limits: &ReaderLimits,
+    temp_dir: Option<&Path>,
     digest: &Digest,
-    out: &mut dyn Write,
+    mut out: Option<&mut dyn Write>,
 ) -> Result<u64> {
     let content = content_of(src.manifest(), digest)
         .ok_or_else(|| Error::Usage("no such content in the archive".into()))?
@@ -550,21 +663,36 @@ fn restore(
     if !content.prep.is_empty() {
         return Err(Error::Unsupported("prep steps".into()));
     }
-    let hash = content.original_digest.check_plain("a content digest")?;
-    let mut whole = HashWriter {
-        hasher: hash.hasher(),
-        len: 0,
-    };
+    let mut total = 0u64;
     for part in &content.parts {
-        let mut decoded = decode_part(src, limits, part)?;
-        let mut tee = Tee {
-            a: out,
-            b: &mut whole,
-        };
-        io::copy(&mut decoded, &mut tee)?;
+        let info = src.blob_info(part)?;
+        codec::check_decodable(&info.codec, limits)?;
+        total = total
+            .checked_add(info.decoded_size)
+            .filter(|t| *t <= content.original_size)
+            .ok_or_else(|| {
+                Error::Format("a content's parts add up to more than its size".into())
+            })?;
     }
-    if whole.len != content.original_size {
-        return format_err("a content's parts don't add up to its size");
+    if total != content.original_size {
+        return format_err("a content's parts add up to less than its size");
+    }
+    let hash = content.original_digest.check_plain("a content digest")?;
+    let mut whole = HashWriter::new(hash);
+    for part in &content.parts {
+        match out.as_deref_mut() {
+            Some(out) => {
+                let mut staged = temp_file(temp_dir)?;
+                decode_part(src, limits, part, &mut staged)?;
+                staged.seek(SeekFrom::Start(0))?;
+                let mut tee = Tee {
+                    a: out,
+                    b: &mut whole,
+                };
+                io::copy(&mut staged, &mut tee)?;
+            }
+            None => decode_part(src, limits, part, &mut whole)?,
+        }
     }
     if whole.hasher.finalize() != content.original_digest.bytes() {
         return Err(Error::DigestMismatch("a restored file".into()));
@@ -572,22 +700,22 @@ fn restore(
     Ok(whole.len)
 }
 
-/// Decode one blob into a temp file and check it against its key.
-fn decode_part(src: &mut dyn Source, limits: &ReaderLimits, key: &Digest) -> Result<File> {
-    let info = src.blob_info(key)?;
-    codec::check_decodable(&info.codec, limits)?;
-    let mut payload = tempfile::tempfile()?;
-    src.read_payload(key, &mut payload)?;
-    payload.seek(SeekFrom::Start(0))?;
-    let mut decoded = tempfile::tempfile()?;
+/// Decode one blob straight from the archive into `out`, and check the
+/// payload against its digest and the decoded bytes against the key. A
+/// damaged payload is reported as a digest mismatch even when the decoder
+/// trips over it first. `out` is unverified until this returns `Ok`.
+fn decode_part(
+    src: &mut dyn Source,
+    limits: &ReaderLimits,
+    key: &Digest,
+    out: &mut dyn Write,
+) -> Result<()> {
     let hash = key.check_plain("a blob key")?;
-    let mut check = HashWriter {
-        hasher: hash.hasher(),
-        len: 0,
-    };
-    {
+    let mut check = HashWriter::new(hash);
+    let (info, mut payload) = src.open_payload(key)?;
+    let decoded = {
         let mut tee = Tee {
-            a: &mut decoded,
+            a: out,
             b: &mut check,
         };
         codec::decode(
@@ -596,17 +724,23 @@ fn decode_part(src: &mut dyn Source, limits: &ReaderLimits, key: &Digest) -> Res
             &mut payload,
             &mut tee,
             limits,
-        )?;
-    }
+        )
+    };
+    let digest = payload.finish();
+    digest?;
+    decoded?;
     if check.hasher.finalize() != key.bytes() {
         return Err(Error::DigestMismatch("a decoded blob".into()));
     }
-    decoded.seek(SeekFrom::Start(0))?;
-    Ok(decoded)
+    Ok(())
 }
 
 /// The chain of manifests, then every content read back.
-fn verify(src: &mut dyn Source, limits: &ReaderLimits) -> Result<VerifyReport> {
+fn verify(
+    src: &mut dyn Source,
+    limits: &ReaderLimits,
+    temp_dir: Option<&Path>,
+) -> Result<VerifyReport> {
     let manifests = src.check_chain()?.len();
     let digests: Vec<Digest> = src
         .manifest()
@@ -616,7 +750,7 @@ fn verify(src: &mut dyn Source, limits: &ReaderLimits) -> Result<VerifyReport> {
         .collect();
     let mut bytes = 0;
     for d in &digests {
-        bytes += restore(src, limits, d, &mut io::sink())?;
+        bytes += restore(src, limits, temp_dir, d, None)?;
     }
     Ok(VerifyReport {
         manifests,
@@ -629,12 +763,19 @@ impl<R: Read + Seek> ArchiveReader<R> {
     /// Open an archive with the given limits.
     ///
     /// # Errors
-    /// If a limit is above its ceiling, or the archive isn't valid.
+    /// If a limit is out of range, or the archive isn't valid.
     pub fn open(source: R, limits: ReaderLimits) -> Result<Self> {
         Ok(Self {
             inner: ContainerReader::open_with_limits(source, &limits)?,
             limits,
+            temp_dir: None,
         })
+    }
+
+    /// Put the temp files [`Self::extract`] stages each part in under `dir`
+    /// instead of the system's temp folder. Each holds one decoded part.
+    pub fn set_temp_dir(&mut self, dir: Option<PathBuf>) {
+        self.temp_dir = dir;
     }
 
     /// The files in the archive, sorted by path.
@@ -661,10 +802,12 @@ impl<R: Read + Seek> ArchiveReader<R> {
         self.inner.into_inner()
     }
 
-    /// Write the file at `path` to `out`, and return its size. Each part is
-    /// decoded and checked against its key before any of it reaches `out`;
-    /// the whole is checked against the content digest at the end, so treat
-    /// what `out` holds as unverified until this returns `Ok`.
+    /// Write the file at `path` to `out`, and return its size. At most the
+    /// file's recorded size is written. Each part is decoded and checked
+    /// against its key before any of it reaches `out`; a file of several
+    /// parts is checked as a whole only at the end, so a caller writing to
+    /// its destination should write to a temp file and move it into place
+    /// only after `Ok`.
     ///
     /// # Errors
     /// If no file has that path, a payload is damaged or over a limit, or a
@@ -677,20 +820,22 @@ impl<R: Read + Seek> ArchiveReader<R> {
             .ok_or_else(|| Error::Usage(format!("no file {path:?} in the archive")))?
             .content
             .clone();
-        restore(&mut self.inner, &self.limits, &entry, out)
-    }
-
-    fn check_content(&mut self, digest: &Digest) -> Result<u64> {
-        restore(&mut self.inner, &self.limits, digest, &mut io::sink())
+        restore(
+            &mut self.inner,
+            &self.limits,
+            self.temp_dir.as_deref(),
+            &entry,
+            Some(out),
+        )
     }
 
     /// Check the whole archive: the chain of manifests, then every content
-    /// read back the way extract reads it.
+    /// read back the way extract reads it, without writing it anywhere.
     ///
     /// # Errors
     /// The first problem found.
     pub fn verify(&mut self) -> Result<VerifyReport> {
-        verify(&mut self.inner, &self.limits)
+        verify(&mut self.inner, &self.limits, self.temp_dir.as_deref())
     }
 }
 
@@ -899,7 +1044,9 @@ mod tests {
         let mut w = ArchiveWriter::append(Cursor::new(base), Options::default()).expect("append");
         w.add_reader("a", &mut &data[..], FileMeta::default())
             .expect("add");
-        let (c, _) = w.finish().expect("finish");
+        let (c, report) = w.finish().expect("finish");
+        assert_eq!(report.files[0].outcome, Outcome::BlobFound);
+        assert_eq!(report.checked, 1);
         let bytes = c.into_inner();
         assert_eq!(open(&bytes).container().manifest().blobs.len(), 1);
         assert_eq!(extract(&bytes, "a").expect("a"), data);
@@ -1045,6 +1192,15 @@ mod tests {
             );
             file(
                 cw,
+                "short",
+                plain(Digest::of(HashAlgorithm::Sha2_256, b"hell"), 4),
+            );
+            // The same blob many times, for a content that claims 5 bytes.
+            let mut repeated = plain(Digest::of(HashAlgorithm::Sha2_256, b"bomb?"), 5);
+            repeated.parts = vec![k.clone(); 1000];
+            file(cw, "repeated", repeated);
+            file(
+                cw,
                 "digest",
                 plain(Digest::of(HashAlgorithm::Sha2_256, b"jello"), 5),
             );
@@ -1058,14 +1214,16 @@ mod tests {
             file(cw, "prep", prepped);
         });
         let err = |p: &str| extract(&bytes, p).expect_err(p).to_string();
-        assert!(err("size").contains("don't add up"));
+        assert!(err("size").contains("add up to less than its size"));
+        assert!(err("short").contains("add up to more than its size"));
+        assert!(err("repeated").contains("add up to more than its size"));
         assert!(err("digest").contains("a restored file"));
         assert!(err("prep").contains("prep steps"));
         assert!(err("none").contains("no file"));
         assert!(open(&bytes).verify().is_err());
         let mut r = open(&bytes);
         let missing = Digest::of(HashAlgorithm::Sha2_256, b"nothing");
-        assert!(r.check_content(&missing).is_err());
+        assert!(restore(&mut r.inner, &ReaderLimits::default(), None, &missing, None).is_err());
     }
 
     #[test]
@@ -1143,5 +1301,132 @@ mod tests {
             panic!("a was written");
         };
         assert_eq!(candidates.len(), 4);
+    }
+
+    /// A stream that can be made to fail writes or to garble reads.
+    #[derive(Debug)]
+    struct Flaky {
+        inner: Mem,
+        garble: std::rc::Rc<std::cell::Cell<bool>>,
+        fail_writes: std::rc::Rc<std::cell::Cell<bool>>,
+    }
+
+    impl Read for Flaky {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = self.inner.read(buf)?;
+            if self.garble.get() {
+                buf[..n].iter_mut().for_each(|b| *b ^= 0xff);
+            }
+            Ok(n)
+        }
+    }
+
+    impl Write for Flaky {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if self.fail_writes.get() {
+                return Err(io::Error::other("disk full"));
+            }
+            self.inner.write(buf)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Seek for Flaky {
+        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+            self.inner.seek(pos)
+        }
+    }
+
+    #[test]
+    fn a_failed_finish_hands_back_the_file_and_where_to_cut_it() {
+        let garble = std::rc::Rc::new(std::cell::Cell::new(false));
+        let fail = std::rc::Rc::new(std::cell::Cell::new(false));
+        let base = write(Options::default(), &[("a", &text(1000))]).0;
+        let start = base.len() as u64;
+        let mut f = Flaky {
+            inner: Cursor::new(base),
+            garble: garble.clone(),
+            fail_writes: fail.clone(),
+        };
+        f.seek(SeekFrom::End(0)).expect("end");
+        let mut w = ArchiveWriter::append(f, Options::default()).expect("append");
+        w.add_reader("b", &mut &text(2000)[..], FileMeta::default())
+            .expect("add");
+        garble.set(true);
+        let e = w.finish().expect_err("read-back fails");
+        assert_eq!(e.start, start);
+        let file = e.file.as_ref().expect("file handed back");
+        assert!(file.inner.get_ref().len() as u64 > start);
+        assert!(!e.to_string().is_empty());
+        assert!(std::error::Error::source(&e).is_some());
+        garble.set(false);
+        let mut w = ArchiveWriter::create(
+            Flaky {
+                inner: Cursor::new(Vec::new()),
+                garble: garble.clone(),
+                fail_writes: fail.clone(),
+            },
+            Options::default(),
+        )
+        .expect("create");
+        w.add_reader("c", &mut &b"x"[..], FileMeta::default())
+            .expect("add");
+        fail.set(true);
+        let e = w.finish().expect_err("write fails");
+        assert!(e.file.is_none());
+        assert_eq!(e.start, 0);
+    }
+
+    #[test]
+    fn a_candidate_that_cant_encode_is_reported_and_skipped() {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("a.txt");
+        std::fs::write(&path, text(3000)).expect("write");
+        let opts = Options {
+            temp_dir: Some(dir.path().join("missing")),
+            ..Options::default()
+        };
+        let mut w = ArchiveWriter::create(Cursor::new(Vec::new()), opts).expect("create");
+        w.add_file("a.txt", &path, FileMeta::default())
+            .expect("add");
+        let (c, report) = w.finish().expect("finish");
+        let Outcome::Written {
+            codec, fallbacks, ..
+        } = &report.files[0].outcome
+        else {
+            panic!("written");
+        };
+        assert_eq!(*codec, Codec::Stored);
+        assert_eq!(fallbacks.len(), 3);
+        assert!(fallbacks.iter().all(|(_, m)| m.contains("encoding failed")));
+        assert_eq!(extract(c.get_ref(), "a.txt").expect("a"), text(3000));
+    }
+
+    #[test]
+    fn a_file_that_changes_while_it_is_read_is_refused_by_name() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+        std::fs::write(&a, text(3000)).expect("a");
+        std::fs::write(&b, &text(3001)[1..]).expect("b");
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let open = || {
+            let n = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(File::open(if n == 0 { &a } else { &b })?)
+        };
+        let header = ArchiveHeader {
+            version: VERSION_V1,
+            digest_algorithm: HashAlgorithm::Sha2_256,
+            created: GeneralizedTime::from_unix_duration(Duration::from_secs(1)).expect("time"),
+            tool: None,
+        };
+        let mut cw = ContainerWriter::create(Cursor::new(Vec::new()), &header).expect("create");
+        let mut core = WriterCore::new(Options::default());
+        let err = core
+            .add(&mut cw, "a", &open, FileMeta::default())
+            .expect_err("changed")
+            .to_string();
+        assert!(err.contains("changed while it was read"), "{err}");
     }
 }

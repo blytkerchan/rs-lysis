@@ -256,6 +256,16 @@ pub fn extract(data: &[u8]) {
     let Ok(mut r) = lysis::archive::ArchiveReader::open(Cursor::new(data), fuzz_limits()) else {
         return;
     };
+    // A content's size bounds what restoring it does, so keep claims small
+    // enough for a fuzz run's memory.
+    if r.container()
+        .manifest()
+        .contents
+        .iter()
+        .any(|c| c.original_size > 16 << 20)
+    {
+        return;
+    }
     let verified = r.verify().is_ok();
     let entries = r.entries().to_vec();
     for e in &entries {

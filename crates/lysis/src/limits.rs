@@ -6,11 +6,14 @@
 
 use crate::error::{Error, Result};
 
-/// One limit's name, default and ceiling.
+/// One limit's name, floor, default and ceiling.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct LimitSpec {
     /// The setting's name, as in the config file and on the command line.
     pub name: &'static str,
+    /// The lowest value that still lets the smallest valid archive be read.
+    /// A lower one is refused, never taken as "no limit" or "the default".
+    pub floor: u64,
     /// The built-in default.
     pub default: u64,
     /// The highest value this implementation accepts.
@@ -24,36 +27,43 @@ const GIB: u64 = 1 << 30;
 /// `max-header`: largest header record.
 pub const MAX_HEADER: LimitSpec = LimitSpec {
     name: "max-header",
+    floor: KIB,
     default: 64 * KIB,
     ceiling: MIB,
 };
 /// `max-blob-prefix`: largest part of a blob record read before its payload.
 pub const MAX_BLOB_PREFIX: LimitSpec = LimitSpec {
     name: "max-blob-prefix",
+    floor: KIB,
     default: 64 * KIB,
     ceiling: MIB,
 };
 /// `max-manifest`: largest manifest record.
 pub const MAX_MANIFEST: LimitSpec = LimitSpec {
     name: "max-manifest",
+    floor: KIB,
     default: GIB,
     ceiling: 16 * GIB,
 };
 /// `max-records`: most records a walk of the file visits.
 pub const MAX_RECORDS: LimitSpec = LimitSpec {
     name: "max-records",
+    floor: 3,
     default: 1 << 24,
     ceiling: 1 << 32,
 };
 /// `max-zstd-window-log`: largest zstd window, as a power of two, per decode.
 pub const MAX_ZSTD_WINDOW_LOG: LimitSpec = LimitSpec {
     name: "max-zstd-window-log",
+    floor: 10,
     default: 27,
     ceiling: 31,
 };
-/// `max-xz-memory`: most memory one xz decode may use.
+/// `max-xz-memory`: most memory one xz decode may use. The floor leaves room
+/// for the smallest dictionary and the decoder's overhead.
 pub const MAX_XZ_MEMORY: LimitSpec = LimitSpec {
     name: "max-xz-memory",
+    floor: 2 * MIB,
     default: GIB,
     ceiling: 4 * GIB,
 };
@@ -112,12 +122,18 @@ impl ReaderLimits {
         ]
     }
 
-    /// Check that no limit is above its ceiling.
+    /// Check that every limit is between its floor and its ceiling.
     ///
     /// # Errors
-    /// [`Error::Usage`] naming the first limit above its ceiling.
+    /// [`Error::Usage`] naming the first limit out of range.
     pub fn check(&self) -> Result<()> {
         for (spec, value) in self.values() {
+            if value < spec.floor {
+                return Err(Error::Usage(format!(
+                    "{} is {value}, below its floor of {}",
+                    spec.name, spec.floor
+                )));
+            }
             if value > spec.ceiling {
                 return Err(Error::Usage(format!(
                     "{} is {value}, above its ceiling of {}",
@@ -140,7 +156,11 @@ mod tests {
         d.check().expect("defaults pass");
         for (spec, value) in d.values() {
             assert_eq!(value, spec.default, "{}", spec.name);
-            assert!(spec.default <= spec.ceiling, "{}", spec.name);
+            assert!(
+                spec.floor <= spec.default && spec.default <= spec.ceiling,
+                "{}",
+                spec.name
+            );
         }
         assert_eq!(ALL.map(|s| s.name), d.values().map(|(s, _)| s.name));
     }
@@ -154,5 +174,11 @@ mod tests {
         let err = l.check().expect_err("ceiling").to_string();
         assert!(err.contains("max-zstd-window-log"), "{err}");
         assert!(err.contains("ceiling"), "{err}");
+        let zero = ReaderLimits {
+            max_zstd_window_log: 0,
+            ..ReaderLimits::default()
+        };
+        let err = zero.check().expect_err("floor").to_string();
+        assert!(err.contains("below its floor of 10"), "{err}");
     }
 }

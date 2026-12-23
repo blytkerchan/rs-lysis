@@ -986,6 +986,50 @@ fn opening_fails(world: &mut LibWorld, want: String) {
     contains(world.error.as_deref().expect("it did not fail"), &want);
 }
 
+#[given(expr = "an archive whose {int}-byte content names the same compressed blob {int} times")]
+fn bomb_archive(world: &mut LibWorld, size: u64, times: usize) {
+    let zeros = vec![0u8; 1 << 20];
+    let mut payload = Vec::new();
+    let info = lysis::codec::encode(
+        lysis::codec::Plan::Zstd {
+            level: 3,
+            long_distance: false,
+        },
+        &lysis::codec::CodecSettings::default(),
+        zeros.len() as u64,
+        &mut &zeros[..],
+        &mut payload,
+    )
+    .expect("encode");
+    let mut w = ContainerWriter::create(Cursor::new(Vec::new()), &header(HashAlgorithm::default()))
+        .expect("create");
+    let key = Digest::of(w.hash(), &zeros);
+    w.write_blob(
+        key.clone(),
+        info,
+        zeros.len() as u64,
+        &mut Cursor::new(payload),
+    )
+    .expect("blob");
+    let original = Digest::of(w.hash(), b"x");
+    w.add_content(Content {
+        original_digest: original.clone(),
+        original_size: size,
+        prep: vec![],
+        parts: vec![key; times],
+        restored_digest: None,
+    })
+    .expect("content");
+    w.add_file(FileEntry {
+        path: "bomb".into(),
+        content: original,
+        modified: None,
+        mode: None,
+    })
+    .expect("file");
+    world.archive = w.finish().expect("finish").into_inner();
+}
+
 #[tokio::main]
 async fn main() {
     LibWorld::cucumber()

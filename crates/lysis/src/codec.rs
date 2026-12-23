@@ -24,6 +24,10 @@ const ZSTD_MAX_LEVEL: u32 = 22;
 const XZ_DICT_MIN: u32 = 4096;
 /// The largest LZMA2 dictionary liblzma accepts (1.5 GiB).
 const XZ_DICT_CEILING: u32 = 1536 << 20;
+/// Memory liblzma's xz decoder needs beyond the dictionary, with room to
+/// spare: 66,200 bytes for xz 5.8.5, measured. A property of the library,
+/// not a setting.
+pub const XZ_DECODER_OVERHEAD: u64 = 1 << 20;
 
 /// Whether a codec is experimental: one only wins by the margin (see
 /// [`pick_winner`]).
@@ -141,9 +145,9 @@ impl CodecSettings {
                 "xz-dict-max must be {XZ_DICT_MIN} to {XZ_DICT_CEILING} bytes"
             ));
         }
-        if u64::from(self.xz_dict_max) > reader.max_xz_memory {
+        if u64::from(self.xz_dict_max) + XZ_DECODER_OVERHEAD > reader.max_xz_memory {
             return usage(format!(
-                "xz-dict-max {} is above the readers' max-xz-memory {}",
+                "xz-dict-max {} needs more than the readers' max-xz-memory {} to decode",
                 self.xz_dict_max, reader.max_xz_memory
             ));
         }
@@ -234,6 +238,14 @@ fn fit_log2(size: u64, min: u32, max: u32) -> u32 {
     need.clamp(min, max)
 }
 
+/// The LZMA2 dictionary for a content of `size` bytes: the smallest power
+/// of two that holds it, but never more than `xz-dict-max` (which need not
+/// be a power of two).
+fn xz_dict_for(settings: &CodecSettings, size: u64) -> u32 {
+    let fit = 1u64 << fit_log2(size, XZ_DICT_MIN.ilog2(), 32);
+    u32::try_from(fit.min(u64::from(settings.xz_dict_max))).expect("xz-dict-max is a u32")
+}
+
 /// The `impl` string of a zstd blob: the library and its exact version.
 #[must_use]
 pub fn zstd_impl() -> String {
@@ -298,8 +310,7 @@ pub fn encode(
         }
         Plan::Xz => {
             let preset = settings.xz_preset;
-            let dict_log = fit_log2(size, XZ_DICT_MIN.ilog2(), settings.xz_dict_max.ilog2());
-            let dict_size = (1u32 << dict_log).min(settings.xz_dict_max);
+            let dict_size = xz_dict_for(settings, size);
             let flags = if preset.extreme {
                 liblzma::stream::PRESET_EXTREME
             } else {
@@ -378,6 +389,11 @@ pub fn check_decodable(info: &CodecInfo, limits: &ReaderLimits) -> Result<()> {
         }
         Codec::Zstd => {
             let p: ZstdParams = params(info, "zstd")?;
+            if !(1..=ZSTD_MAX_LEVEL).contains(&p.level)
+                || !(ZSTD_WINDOW_LOG_MIN..=31).contains(&p.window_log)
+            {
+                return format_err("zstd parameters out of range");
+            }
             if u64::from(p.window_log) > limits.max_zstd_window_log {
                 return Err(Error::Limit(format!(
                     "the zstd window is 2^{}, above max-zstd-window-log {}",
@@ -387,10 +403,14 @@ pub fn check_decodable(info: &CodecInfo, limits: &ReaderLimits) -> Result<()> {
         }
         Codec::Xz => {
             let p: XzParams = params(info, "xz")?;
-            if u64::from(p.dict_size) > limits.max_xz_memory {
+            if p.preset > 9 || !(XZ_DICT_MIN..=XZ_DICT_CEILING).contains(&p.dict_size) {
+                return format_err("xz parameters out of range");
+            }
+            let need = u64::from(p.dict_size) + XZ_DECODER_OVERHEAD;
+            if need > limits.max_xz_memory {
                 return Err(Error::Limit(format!(
-                    "the xz dictionary needs {} bytes of memory, above max-xz-memory {}",
-                    p.dict_size, limits.max_xz_memory
+                    "the xz dictionary needs about {need} bytes of memory, above max-xz-memory {}",
+                    limits.max_xz_memory
                 )));
             }
         }
@@ -465,7 +485,9 @@ pub fn decode(
     Ok(())
 }
 
-/// Map a decoder's result to the library's errors.
+/// Map a decoder's result to the library's errors. A memory limit is told
+/// apart by the libraries' own error codes: liblzma's `MemLimit`, and the
+/// message libzstd gives for `frameParameter_windowTooLarge`.
 fn decoded(r: io::Result<u64>, capped: &Capped<'_>, what: &str, zstd: bool) -> Result<()> {
     let Err(e) = r else { return Ok(()) };
     let text = e.to_string();
@@ -473,9 +495,11 @@ fn decoded(r: io::Result<u64>, capped: &Capped<'_>, what: &str, zstd: bool) -> R
         return format_err(format!("a {what} payload {text}"));
     }
     let memory = if zstd {
-        text.contains("too much memory") || text.contains("window")
+        text == zstd_window_too_large()
     } else {
-        text.contains("memory limit")
+        e.get_ref()
+            .and_then(|i| i.downcast_ref::<liblzma::stream::Error>())
+            .is_some_and(|x| matches!(x, liblzma::stream::Error::MemLimit))
     };
     if memory {
         return Err(Error::Limit(format!(
@@ -483,6 +507,13 @@ fn decoded(r: io::Result<u64>, capped: &Capped<'_>, what: &str, zstd: bool) -> R
         )));
     }
     format_err(format!("a {what} payload doesn't decode: {text}"))
+}
+
+/// libzstd's message for a frame whose window is over the decoder's limit.
+fn zstd_window_too_large() -> &'static str {
+    let code = zstd::zstd_safe::zstd_sys::ZSTD_ErrorCode::ZSTD_error_frameParameter_windowTooLarge;
+    // libzstd returns an error as the negated code in a size_t.
+    zstd::zstd_safe::get_error_name(0usize.wrapping_sub(code as usize))
 }
 
 /// Count what is left in a payload after its frame.
@@ -501,36 +532,38 @@ pub struct CandidateSize {
 
 /// The order of candidates from best to worst, by the winner rule in
 /// "Picking the winner": the smallest stable candidate is S, the smallest
-/// experimental one E, and E is first only if E <= S x (1 - margin/100).
-/// Among equal sizes, earlier candidates come first. The rest follow by
-/// size, so a candidate that fails its round-trip check falls back to the
-/// next one.
+/// experimental one E, and E comes first only if E <= S x (1 - margin/100).
+/// The rule is applied again to what is left after each pick, so the order
+/// is also the fallback order when a candidate fails its round-trip check.
+/// Among equal sizes, earlier candidates come first.
 ///
 /// # Panics
 /// If `margin_percent` is above 100.
 #[must_use]
 pub fn rank(candidates: &[CandidateSize], margin_percent: u32) -> Vec<usize> {
     assert!(margin_percent <= 100, "the margin is a percentage");
-    let mut order: Vec<usize> = (0..candidates.len()).collect();
-    order.sort_by_key(|&i| (candidates[i].size, i));
-    let best = |experimental: bool| {
-        order
-            .iter()
-            .copied()
-            .find(|&i| is_experimental(candidates[i].codec) == experimental)
-    };
-    if let (Some(s), Some(e)) = (best(false), best(true)) {
-        let (s_size, e_size) = (
-            u128::from(candidates[s].size),
-            u128::from(candidates[e].size),
-        );
-        let first = if e_size * 100 <= s_size * u128::from(100 - margin_percent) {
-            e
-        } else {
-            s
+    let mut left: Vec<usize> = (0..candidates.len()).collect();
+    left.sort_by_key(|&i| (candidates[i].size, i));
+    let mut order = Vec::with_capacity(left.len());
+    while !left.is_empty() {
+        let best = |experimental: bool| {
+            left.iter()
+                .position(|&i| is_experimental(candidates[i].codec) == experimental)
         };
-        order.retain(|&i| i != first);
-        order.insert(0, first);
+        let at = match (best(false), best(true)) {
+            (Some(s), Some(e)) => {
+                let s_size = u128::from(candidates[left[s]].size);
+                let e_size = u128::from(candidates[left[e]].size);
+                if e_size * 100 <= s_size * u128::from(100 - margin_percent) {
+                    e
+                } else {
+                    s
+                }
+            }
+            (Some(only), None) | (None, Some(only)) => only,
+            (None, None) => unreachable!("left is not empty"),
+        };
+        order.push(left.remove(at));
     }
     order
 }
@@ -671,6 +704,16 @@ mod tests {
         assert!(bad(|s| s.zstd_window_log_max = 28).contains("readers'"));
         assert!(bad(|s| s.xz_preset.level = 10).contains("xz-preset"));
         assert!(bad(|s| s.xz_dict_max = 1).contains("xz-dict-max"));
+        // xz-dict-max need not be a power of two: an 80 MiB content gets
+        // the full 96 MiB, not 64 MiB.
+        let s96 = CodecSettings {
+            xz_dict_max: 96 << 20,
+            ..CodecSettings::default()
+        };
+        s96.check(&r).expect("96 MiB");
+        assert_eq!(xz_dict_for(&s96, 80 << 20), 96 << 20);
+        assert_eq!(xz_dict_for(&s96, 5000), 8192);
+        assert_eq!(xz_dict_for(&s96, 1 << 40), 96 << 20);
         let small = ReaderLimits {
             max_xz_memory: 1 << 20,
             ..r
@@ -754,7 +797,7 @@ mod tests {
         );
         let small = ReaderLimits {
             max_zstd_window_log: 12,
-            max_xz_memory: 4096,
+            max_xz_memory: crate::limits::MAX_XZ_MEMORY.floor,
             ..lim
         };
         assert!(matches!(
@@ -781,9 +824,11 @@ mod tests {
             decode_err(&lying, data.len() as u64, &zout, &small),
             Error::Limit(_)
         ));
-        let (xinfo, xout) = round_trip(Plan::Xz, &data);
+        // A 2 MiB dictionary plus the decoder's overhead is over the floor.
+        let big = text(1_100_000);
+        let (xinfo, xout) = round_trip(Plan::Xz, &big);
         assert!(matches!(
-            decode_err(&xinfo, data.len() as u64, &xout, &small),
+            decode_err(&xinfo, big.len() as u64, &xout, &small),
             Error::Limit(m) if m.contains("memory")
         ));
         let xlying = CodecInfo {
@@ -802,7 +847,7 @@ mod tests {
             ..xinfo
         };
         assert!(matches!(
-            decode_err(&xlying, data.len() as u64, &xout, &small),
+            decode_err(&xlying, big.len() as u64, &xout, &small),
             Error::Limit(_)
         ));
     }
@@ -832,6 +877,50 @@ mod tests {
             ..junk.clone()
         };
         assert!(check_decodable(&stored_with, &lim).is_err());
+        let zp = |level, window_log| CodecInfo {
+            codec: Codec::Zstd,
+            implementation: zstd_impl(),
+            params: Some(
+                crate::container::octets(
+                    ZstdParams {
+                        level,
+                        window_log,
+                        long_distance: false,
+                    }
+                    .to_der()
+                    .expect("der"),
+                )
+                .expect("octets"),
+            ),
+        };
+        for (l, w) in [(0, 20), (23, 20), (3, 9), (3, 32)] {
+            assert!(
+                matches!(check_decodable(&zp(l, w), &lim), Err(Error::Format(m)) if m.contains("out of range")),
+                "{l} {w}"
+            );
+        }
+        let xp = |preset, dict_size| CodecInfo {
+            codec: Codec::Xz,
+            implementation: xz_impl(),
+            params: Some(
+                crate::container::octets(
+                    XzParams {
+                        preset,
+                        extreme: false,
+                        dict_size,
+                    }
+                    .to_der()
+                    .expect("der"),
+                )
+                .expect("octets"),
+            ),
+        };
+        for (p, d) in [(10, 4096), (6, 4095), (6, XZ_DICT_CEILING + 1)] {
+            assert!(
+                matches!(check_decodable(&xp(p, d), &lim), Err(Error::Format(m)) if m.contains("out of range")),
+                "{p} {d}"
+            );
+        }
         let openzl = CodecInfo {
             codec: Codec::OpenZl,
             ..junk
@@ -855,9 +944,18 @@ mod tests {
             sized(Codec::OpenZl, 360),
         ];
         assert_eq!(rank(&c, 10), [3, 1, 2, 0]);
-        // The stable winner first, then the rest by size.
-        assert_eq!(rank(&c, 11), [1, 3, 2, 0]);
+        // The stable winner first; then the rule again: OpenZL (360) isn't
+        // 11% below xz (400), so xz comes next, and OpenZL beats stored.
+        assert_eq!(rank(&c, 11), [1, 2, 3, 0]);
         assert_eq!(pick_winner(&c[..3], 10), 1);
+        // Two experimental candidates: after the first, the second must
+        // still beat the best stable one by the margin.
+        let two = [
+            sized(Codec::OpenZl, 300),
+            sized(Codec::Cmix, 390),
+            sized(Codec::Zstd, 400),
+        ];
+        assert_eq!(rank(&two, 10), [0, 2, 1]);
         assert_eq!(pick_winner(&[sized(Codec::OpenZl, 5)], 50), 0);
         assert_eq!(pick_winner(&[sized(Codec::Stored, 0)], 100), 0);
     }
