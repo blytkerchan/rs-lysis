@@ -88,18 +88,43 @@ impl Digest {
         self.digest.as_bytes()
     }
 
-    /// Check that this is a plain digest made with `hash`.
+    /// Check that this is a plain digest with a supported hash and the
+    /// length that hash gives, and return the hash. Content and blob digests
+    /// may each use any supported hash.
     ///
     /// # Errors
-    /// `Format` when the algorithm or the length differ.
-    pub fn check(&self, hash: HashAlgorithm, what: &str) -> crate::Result<()> {
-        if HashAlgorithm::from_identifier(&self.algorithm)? != hash {
-            return crate::error::format_err(format!("{what} uses another hash than the header"));
-        }
+    /// `Unsupported` for an unknown hash, `Format` when parameters are
+    /// present or the length is wrong.
+    pub fn check_plain(&self, what: &str) -> crate::Result<HashAlgorithm> {
+        let hash = HashAlgorithm::from_identifier(&self.algorithm)?;
         if self.bytes().len() != hash.output_len() {
             return crate::error::format_err(format!("{what} has the wrong length"));
         }
+        Ok(hash)
+    }
+
+    /// Check that this is a plain digest made with `hash`, the header's
+    /// hash. Digests of structures (the trailer's manifest digest and the
+    /// manifest's header digest) always use it.
+    ///
+    /// # Errors
+    /// As [`Digest::check_plain`], and `Format` when the hash isn't `hash`.
+    pub fn check(&self, hash: HashAlgorithm, what: &str) -> crate::Result<()> {
+        if self.check_plain(what)? != hash {
+            return crate::error::format_err(format!("{what} must use the header's hash"));
+        }
         Ok(())
+    }
+
+    /// The DER encoding, which is how digests are ordered and compared:
+    /// as whole values, algorithm included, so digests with the same octets
+    /// under different hashes never match.
+    ///
+    /// # Panics
+    /// Never: a digest always encodes.
+    #[must_use]
+    pub fn der_key(&self) -> Vec<u8> {
+        self.to_der().expect("a digest encodes")
     }
 }
 
@@ -341,17 +366,21 @@ impl ChunkingParams {
 }
 
 /// The dictionary: every blob, content and path in the archive.
-#[derive(Clone, Debug, Default, Eq, PartialEq, Sequence)]
+#[derive(Clone, Debug, Eq, PartialEq, Sequence)]
 pub struct Manifest {
-    /// Offset of the manifest this one supersedes.
+    /// Digest of the DER `ArchiveHeader` (the value inside its record),
+    /// with the header's hash. Binds the header to every manifest.
+    pub header_digest: Digest,
+    /// Offset of the manifest this one supersedes. Required in every
+    /// manifest after the first.
     #[asn1(context_specific = "0", optional = "true")]
     pub previous: Option<u64>,
     /// Chunking parameters, if anything was chunked.
     #[asn1(context_specific = "1", optional = "true")]
     pub chunking: Option<ChunkingParams>,
-    /// Blob locations, sorted by key.
+    /// Blob locations, sorted by the DER of their key.
     pub blobs: Vec<BlobLocation>,
-    /// Contents, sorted by original digest.
+    /// Contents, sorted by the DER of their original digest.
     pub contents: Vec<Content>,
     /// Files, sorted by path.
     pub files: Vec<FileEntry>,
@@ -650,6 +679,7 @@ mod tests {
         let hash = HashAlgorithm::Sha2_256;
         let key = Digest::of(hash, b"chunk");
         let m = Manifest {
+            header_digest: Digest::of(hash, b"header"),
             previous: Some(42),
             chunking: Some(ChunkingParams {
                 algorithm: ChunkingAlgorithm::FastCdc2020,

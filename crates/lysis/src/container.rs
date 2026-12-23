@@ -92,21 +92,7 @@ fn read_trailer_dyn(r: &mut dyn ReadSeek) -> Result<TrailerInfo> {
     r.seek(SeekFrom::Start(trailer_offset))?;
     let mut rec = vec![0u8; usize::try_from(n).expect("at most 1024")];
     r.read_exact(&mut rec)?;
-    let Ok(Some((kind, hdr, body))) = read_record_header(&mut rec.as_slice()) else {
-        return no_trailer();
-    };
-    if kind != RecordKind::Trailer || hdr.checked_add(body) != Some(n) {
-        return no_trailer();
-    }
-    let Ok(t) = Trailer::from_der(&rec[usize::try_from(hdr).expect("small")..]) else {
-        return no_trailer();
-    };
-    if t.format_id != ID_LYSIS_ARCHIVE || t.trailer_length.as_bytes() != len {
-        return no_trailer();
-    }
-    if t.check.as_bytes() != t.compute_check()? {
-        return Err(Error::DigestMismatch("trailer checksum".into()));
-    }
+    let t = parse_trailer_record(&rec)?;
     let manifest_offset = t.offset()?;
     if manifest_offset >= trailer_offset {
         return format_err("trailer points past itself");
@@ -117,6 +103,36 @@ fn read_trailer_dyn(r: &mut dyn ReadSeek) -> Result<TrailerInfo> {
         manifest_offset,
         manifest_digest: t.manifest_digest,
     })
+}
+
+/// Decode a complete trailer record and check its framing, magic number,
+/// length field and CRC. The caller has bounded `rec` to
+/// [`MAX_TRAILER_RECORD`] octets.
+///
+/// # Errors
+/// `Format` when the bytes aren't a Lysis trailer, `DigestMismatch` when the
+/// CRC is wrong.
+fn parse_trailer_record(rec: &[u8]) -> Result<Trailer> {
+    let n = rec.len() as u64;
+    let Ok(Some((kind, hdr, body))) = read_record_header(&mut &rec[..]) else {
+        return no_trailer();
+    };
+    if kind != RecordKind::Trailer || hdr.checked_add(body) != Some(n) {
+        return no_trailer();
+    }
+    let Ok(t) = Trailer::from_der(&rec[usize::try_from(hdr).expect("small")..]) else {
+        return no_trailer();
+    };
+    let len = u16::try_from(n)
+        .expect("at most MAX_TRAILER_RECORD")
+        .to_be_bytes();
+    if t.format_id != ID_LYSIS_ARCHIVE || t.trailer_length.as_bytes() != len {
+        return no_trailer();
+    }
+    if t.check.as_bytes() != t.compute_check()? {
+        return Err(Error::DigestMismatch("trailer checksum".into()));
+    }
+    Ok(t)
 }
 
 /// What a blob record says about its payload.
@@ -255,16 +271,32 @@ pub fn check_path(path: &str) -> Result<()> {
     }
 }
 
-fn check_manifest(m: &Manifest, hash: HashAlgorithm) -> Result<()> {
-    for w in m.blobs.windows(2) {
-        if w[0].key.bytes() >= w[1].key.bytes() {
-            return format_err("manifest blobs are not sorted and unique");
-        }
+/// Check that a list of DER keys is strictly increasing.
+fn sorted_unique(keys: &[Vec<u8>]) -> bool {
+    keys.windows(2).all(|w| w[0] < w[1])
+}
+
+/// Check a manifest's own rules: its header digest, the order of its lists,
+/// the form of every digest, and that every reference resolves. Digests are
+/// compared as whole values (the DER of the `Digest`), so the same octets
+/// under two hashes never match.
+fn check_manifest(m: &Manifest, hash: HashAlgorithm, header_digest: &Digest) -> Result<()> {
+    m.header_digest
+        .check(hash, "the manifest's header digest")?;
+    if m.header_digest != *header_digest {
+        return Err(Error::DigestMismatch("the manifest's header digest".into()));
     }
-    for w in m.contents.windows(2) {
-        if w[0].original_digest.bytes() >= w[1].original_digest.bytes() {
-            return format_err("manifest contents are not sorted and unique");
-        }
+    let blob_keys: Vec<Vec<u8>> = m.blobs.iter().map(|b| b.key.der_key()).collect();
+    if !sorted_unique(&blob_keys) {
+        return format_err("manifest blobs are not sorted and unique");
+    }
+    let content_keys: Vec<Vec<u8>> = m
+        .contents
+        .iter()
+        .map(|c| c.original_digest.der_key())
+        .collect();
+    if !sorted_unique(&content_keys) {
+        return format_err("manifest contents are not sorted and unique");
     }
     for w in m.files.windows(2) {
         if w[0].path.as_bytes() >= w[1].path.as_bytes() {
@@ -272,21 +304,18 @@ fn check_manifest(m: &Manifest, hash: HashAlgorithm) -> Result<()> {
         }
     }
     for b in &m.blobs {
-        b.key.check(hash, "a blob key")?;
+        b.key.check_plain("a blob key")?;
     }
     for c in &m.contents {
-        c.original_digest.check(hash, "a content digest")?;
+        c.original_digest.check_plain("a content digest")?;
         for p in &c.parts {
-            p.check(hash, "a content part")?;
-            if m.blobs
-                .binary_search_by(|b| b.key.bytes().cmp(p.bytes()))
-                .is_err()
-            {
+            p.check_plain("a content part")?;
+            if blob_keys.binary_search(&p.der_key()).is_err() {
                 return format_err("a content refers to a blob the manifest doesn't list");
             }
         }
         if let Some(r) = &c.restored_digest {
-            r.check(hash, "a restored digest")?;
+            r.check_plain("a restored digest")?;
         }
     }
     if m.chunking.as_ref().is_some_and(|c| !c.sizes_ok()) {
@@ -299,16 +328,32 @@ fn check_manifest(m: &Manifest, hash: HashAlgorithm) -> Result<()> {
     }
     for f in &m.files {
         check_path(&f.path)?;
-        f.content.check(hash, "a file entry")?;
-        if m.contents
-            .binary_search_by(|c| c.original_digest.bytes().cmp(f.content.bytes()))
-            .is_err()
-        {
+        f.content.check_plain("a file entry")?;
+        if content_keys.binary_search(&f.content.der_key()).is_err() {
             return format_err(format!(
                 "file {:?} refers to a content the manifest doesn't list",
                 f.path
             ));
         }
+    }
+    Ok(())
+}
+
+/// Read the record at `offset` and check that it is a manifest record that
+/// lies wholly between `lo` and `hi`. Used for a manifest's `previous`.
+fn check_previous(r: &mut dyn ReadSeek, offset: u64, lo: u64, hi: u64) -> Result<()> {
+    if offset < lo || offset >= hi {
+        return format_err("the previous manifest's offset is out of bounds");
+    }
+    r.seek(SeekFrom::Start(offset))?;
+    let mut tag = [0u8; 1];
+    r.read_exact(&mut tag)?;
+    if tag[0] == RecordKind::SealedManifest.tag_byte() {
+        return format_err("a plain manifest can't follow a sealed one");
+    }
+    let (hdr, len) = read_record_head_at(r, offset, RecordKind::Manifest)?;
+    if offset.checked_add(hdr).and_then(|e| e.checked_add(len)) > Some(hi) {
+        return format_err("the previous manifest runs into the newest one");
     }
     Ok(())
 }
@@ -325,9 +370,25 @@ pub struct ContainerReader<R> {
 #[derive(Debug)]
 struct ReaderState {
     header: ArchiveHeader,
+    /// Digest of the DER header, with the header's hash.
+    header_digest: Digest,
     manifest: Manifest,
     manifest_offset: u64,
+    /// Blob offsets by the DER of their key.
     blob_index: BTreeMap<Vec<u8>, u64>,
+    max_manifest: u64,
+}
+
+/// Read a manifest record of at most `max` content octets at `offset`,
+/// returning the whole record's bytes and the decoded manifest.
+fn read_manifest_at(r: &mut dyn ReadSeek, offset: u64, max: u64) -> Result<(Vec<u8>, Manifest)> {
+    let (_, mlen) = read_record_head_at(r, offset, RecordKind::Manifest)?;
+    if mlen > max {
+        return format_err("the manifest is too large");
+    }
+    let mvalue = read_value(r, mlen)?;
+    let manifest = Manifest::from_der(&mvalue)?;
+    Ok((wrap_record(RecordKind::Manifest, &mvalue), manifest))
 }
 
 impl ReaderState {
@@ -350,6 +411,7 @@ impl ReaderState {
             _ => Error::Der(e),
         })?;
         let hash = header.digest_algorithm;
+        let header_digest = Digest::of(hash, &value);
         let trailer = read_trailer_dyn(inner)?;
         trailer
             .manifest_digest
@@ -372,48 +434,151 @@ impl ReaderState {
             return Err(Error::DigestMismatch("manifest".into()));
         }
         let manifest = Manifest::from_der(&mvalue)?;
-        check_manifest(&manifest, hash)?;
-        let in_bounds = |o: u64| o >= header_end && o < manifest_offset;
-        if manifest.blobs.iter().any(|b| !in_bounds(b.offset)) {
+        check_manifest(&manifest, hash, &header_digest)?;
+        if manifest
+            .blobs
+            .iter()
+            .any(|b| b.offset < header_end || b.offset >= manifest_offset)
+        {
             return format_err("a blob offset points outside the records before the manifest");
         }
         if let Some(prev) = manifest.previous {
-            if !in_bounds(prev) {
-                return format_err("the previous manifest's offset is out of bounds");
-            }
-            read_record_head_at(inner, prev, RecordKind::Manifest)?;
+            check_previous(inner, prev, header_end, manifest_offset)?;
         }
         let blob_index = manifest
             .blobs
             .iter()
-            .map(|b| (b.key.bytes().to_vec(), b.offset))
+            .map(|b| (b.key.der_key(), b.offset))
             .collect();
         Ok(Self {
             header,
+            header_digest,
             manifest,
             manifest_offset,
             blob_index,
+            max_manifest,
         })
+    }
+
+    /// Walk every record and check the whole chain of manifests: the file is
+    /// the header and then groups of blobs, a manifest and its trailer; each
+    /// older trailer points at its manifest and digests it; every manifest
+    /// passes the same checks as the newest, with its blobs among the blob
+    /// records before it; the first manifest has no `previous` and every
+    /// later one points at the manifest just before it. Returns the
+    /// manifests' offsets, oldest first.
+    fn check_chain(&self, inner: &mut dyn ReadSeek) -> Result<Vec<u64>> {
+        let spans = walk_records_up_to(inner, MAX_WALK_RECORDS)?;
+        let mut blob_offsets = Vec::new();
+        let mut manifests: Vec<u64> = Vec::new();
+        let mut i = 1;
+        while let Some(s) = spans.get(i) {
+            match s.kind {
+                RecordKind::Blob => {
+                    blob_offsets.push(s.offset);
+                    i += 1;
+                }
+                RecordKind::Manifest => {
+                    let t = spans
+                        .get(i + 1)
+                        .filter(|t| t.kind == RecordKind::Trailer)
+                        .ok_or_else(|| {
+                            Error::Format(format!(
+                                "the manifest at {} isn't followed by its trailer",
+                                s.offset
+                            ))
+                        })?;
+                    self.check_group(inner, s.offset, *t, &blob_offsets, manifests.last())?;
+                    manifests.push(s.offset);
+                    i += 2;
+                }
+                RecordKind::Trailer | RecordKind::ArchiveHeader => {
+                    return format_err(format!(
+                        "a {:?} record at {} is out of place",
+                        s.kind, s.offset
+                    ));
+                }
+                RecordKind::KeyEpoch | RecordKind::SealedManifest => {
+                    return Err(Error::Unsupported("encrypted records".into()));
+                }
+            }
+        }
+        let ends_with_trailer = spans.last().map(|s| s.kind) == Some(RecordKind::Trailer);
+        if manifests.last() != Some(&self.manifest_offset) || !ends_with_trailer {
+            return format_err("the archive doesn't end with the newest manifest and its trailer");
+        }
+        Ok(manifests)
+    }
+
+    /// Check one manifest and the trailer after it, for [`Self::check_chain`].
+    fn check_group(
+        &self,
+        inner: &mut dyn ReadSeek,
+        offset: u64,
+        trailer: RecordSpan,
+        blob_offsets: &[u64],
+        before: Option<&u64>,
+    ) -> Result<()> {
+        let hash = self.header.digest_algorithm;
+        if trailer.len > MAX_TRAILER_RECORD {
+            return format_err(format!("the trailer at {} is too large", trailer.offset));
+        }
+        inner.seek(SeekFrom::Start(trailer.offset))?;
+        let trec = read_value(inner, trailer.len)?;
+        let t = parse_trailer_record(&trec)?;
+        if t.offset()? != offset {
+            return format_err(format!(
+                "the trailer at {} doesn't point at its manifest",
+                trailer.offset
+            ));
+        }
+        t.manifest_digest
+            .check(hash, "a trailer's manifest digest")?;
+        let (record, m) = read_manifest_at(inner, offset, self.max_manifest)?;
+        if hash.digest(&record) != t.manifest_digest.bytes() {
+            return Err(Error::DigestMismatch(format!("the manifest at {offset}")));
+        }
+        check_manifest(&m, hash, &self.header_digest)?;
+        if m.blobs
+            .iter()
+            .any(|b| blob_offsets.binary_search(&b.offset).is_err())
+        {
+            return format_err(format!(
+                "the manifest at {offset} lists a blob that isn't a blob record before it"
+            ));
+        }
+        match (before, m.previous) {
+            (None, None) => Ok(()),
+            (Some(_), None) => format_err(format!(
+                "the manifest at {offset} has no previous manifest, but isn't the first"
+            )),
+            (None, Some(_)) => format_err(format!(
+                "the first manifest, at {offset}, names a previous manifest"
+            )),
+            (Some(want), Some(got)) if *want != got => format_err(format!(
+                "the manifest at {offset} doesn't point at the manifest before it"
+            )),
+            (Some(_), Some(_)) => Ok(()),
+        }
     }
 
     /// Read a blob record's fields, up to its payload.
     ///
     /// # Errors
     /// If the key isn't in the manifest or the record is malformed.
-    fn blob_info(&self, inner: &mut dyn ReadSeek, key: &[u8]) -> Result<BlobInfo> {
+    fn blob_info(&self, inner: &mut dyn ReadSeek, key: &Digest) -> Result<BlobInfo> {
         let offset = *self
             .blob_index
-            .get(key)
+            .get(&key.der_key())
             .ok_or_else(|| Error::Usage("no blob with that key in the archive".into()))?;
-        let hash = self.header.digest_algorithm;
         let (rhdr, rlen) = read_record_head_at(inner, offset, RecordKind::Blob)?;
         if offset.saturating_add(rhdr).saturating_add(rlen) > self.manifest_offset {
             return format_err(format!("the blob at {offset} runs into the manifest"));
         }
         let take = rlen.min(MAX_BLOB_PREFIX);
         let buf = read_value(inner, take)?;
-        let mut info = parse_blob_prefix(&buf, rlen, hash)?;
-        if info.key.bytes() != key {
+        let mut info = parse_blob_prefix(&buf, rlen)?;
+        if info.key != *key {
             return format_err("blob record's key doesn't match the manifest");
         }
         info.payload_offset += offset + rhdr;
@@ -433,12 +598,15 @@ impl ReaderState {
     fn read_payload(
         &self,
         inner: &mut dyn ReadSeek,
-        key: &[u8],
+        key: &Digest,
         out: &mut dyn Write,
     ) -> Result<BlobInfo> {
         let info = self.blob_info(inner, key)?;
         inner.seek(SeekFrom::Start(info.payload_offset))?;
-        let mut hasher = self.header.digest_algorithm.hasher();
+        let mut hasher = info
+            .payload_digest
+            .check_plain("a payload digest")?
+            .hasher();
         let mut left = info.payload_len;
         let mut buf = vec![0u8; BUF];
         while left > 0 {
@@ -459,6 +627,12 @@ impl<R: Read + Seek> ContainerReader<R> {
     /// Open an archive: read the header, find the trailer, check and read
     /// the newest manifest.
     ///
+    /// This reads the header, the trailer and the newest manifest only. It
+    /// checks that `previous`, when present, points at a manifest record
+    /// before the newest one, but it can't tell whether a manifest without
+    /// `previous` is really the first: [`Self::check_chain`] walks every
+    /// record to check that.
+    ///
     /// # Errors
     /// If the file isn't a valid Lysis archive this version can read.
     pub fn open(inner: R) -> Result<Self> {
@@ -474,6 +648,13 @@ impl<R: Read + Seek> ContainerReader<R> {
     #[must_use]
     pub fn header(&self) -> &ArchiveHeader {
         &self.state.header
+    }
+
+    /// The digest of the DER header, with the header's hash, as every
+    /// manifest records it.
+    #[must_use]
+    pub fn header_digest(&self) -> &Digest {
+        &self.state.header_digest
     }
 
     /// The newest manifest.
@@ -493,11 +674,25 @@ impl<R: Read + Seek> ContainerReader<R> {
         self.inner
     }
 
+    /// Walk every record and check the whole chain of manifests, as
+    /// `lysis verify` does. It reads every record header and every manifest
+    /// (each up to the manifest size limit), but no payload. Returns the
+    /// manifests' offsets, oldest first.
+    ///
+    /// # Errors
+    /// If the records aren't the header followed by groups of blobs, a
+    /// manifest and its trailer; if an older trailer or manifest is damaged
+    /// or breaks a manifest rule; or if a manifest after the first lacks
+    /// `previous` or doesn't point at the manifest just before it.
+    pub fn check_chain(&mut self) -> Result<Vec<u64>> {
+        self.state.check_chain(&mut self.inner)
+    }
+
     /// Read a blob record's fields, up to its payload.
     ///
     /// # Errors
     /// If the key isn't in the manifest or the record is malformed.
-    pub fn blob_info(&mut self, key: &[u8]) -> Result<BlobInfo> {
+    pub fn blob_info(&mut self, key: &Digest) -> Result<BlobInfo> {
         self.state.blob_info(&mut self.inner, key)
     }
 
@@ -511,7 +706,7 @@ impl<R: Read + Seek> ContainerReader<R> {
     ///
     /// # Errors
     /// If reading fails or the payload digest doesn't match.
-    pub fn read_payload(&mut self, key: &[u8], out: &mut impl Write) -> Result<BlobInfo> {
+    pub fn read_payload(&mut self, key: &Digest, out: &mut impl Write) -> Result<BlobInfo> {
         self.state.read_payload(&mut self.inner, key, out)
     }
 }
@@ -528,9 +723,13 @@ pub struct ContainerWriter<W> {
 #[derive(Debug)]
 struct WriterState {
     pos: u64,
+    /// The header's hash: used for the digests of structures, and the
+    /// default for callers.
     hash: HashAlgorithm,
+    header_digest: Digest,
     previous: Option<u64>,
-    manifest: Manifest,
+    chunking: Option<crate::format::ChunkingParams>,
+    /// Maps keyed by the DER of the digest.
     blobs: BTreeMap<Vec<u8>, BlobLocation>,
     contents: BTreeMap<Vec<u8>, Content>,
     files: BTreeMap<String, FileEntry>,
@@ -557,13 +756,15 @@ impl WriterState {
         if header.version != crate::format::VERSION_V1 {
             return Err(Error::Usage("only format v1 can be written".into()));
         }
-        let rec = encode_record(RecordKind::ArchiveHeader, header)?;
+        let value = header.to_der()?;
+        let rec = wrap_record(RecordKind::ArchiveHeader, &value);
         out.write_all(&rec)?;
         Ok(Self {
             pos: rec.len() as u64,
             hash: header.digest_algorithm,
+            header_digest: Digest::of(header.digest_algorithm, &value),
             previous: None,
-            manifest: Manifest::default(),
+            chunking: None,
             blobs: BTreeMap::new(),
             contents: BTreeMap::new(),
             files: BTreeMap::new(),
@@ -572,12 +773,12 @@ impl WriterState {
         })
     }
 
-    fn has_blob(&self, key: &[u8]) -> bool {
-        self.blobs.contains_key(key)
+    fn has_blob(&self, key: &Digest) -> bool {
+        self.blobs.contains_key(&key.der_key())
     }
 
-    fn has_content(&self, original_digest: &[u8]) -> bool {
-        self.contents.contains_key(original_digest)
+    fn has_content(&self, original_digest: &Digest) -> bool {
+        self.contents.contains_key(&original_digest.der_key())
     }
 
     fn write_blob(
@@ -589,14 +790,14 @@ impl WriterState {
         payload: &mut dyn ReadSeek,
     ) -> Result<u64> {
         self.usable()?;
-        key.check(self.hash, "the blob key")?;
-        if self.has_blob(key.bytes()) {
+        let key_hash = key.check_plain("the blob key")?;
+        if self.has_blob(&key) {
             return Err(Error::Usage(
                 "a blob with that key is already in the archive".into(),
             ));
         }
         let start = payload.stream_position()?;
-        let mut hasher = self.hash.hasher();
+        let mut hasher = key_hash.hasher();
         let mut buf = vec![0u8; BUF];
         let mut payload_len = 0u64;
         loop {
@@ -607,7 +808,7 @@ impl WriterState {
             hasher.update(&buf[..n]);
             payload_len += n as u64;
         }
-        let payload_digest = Digest::from_bytes(self.hash, hasher.finalize());
+        let payload_digest = Digest::from_bytes(key_hash, hasher.finalize());
         if codec.codec == Codec::Stored && (payload_digest != key || decoded_size != payload_len) {
             return Err(Error::Usage(
                 "the key doesn't match the stored payload".into(),
@@ -639,7 +840,7 @@ impl WriterState {
         out.write_all(&seq_hdr)?;
         out.write_all(&prefix)?;
         payload.seek(SeekFrom::Start(start))?;
-        let mut hasher = self.hash.hasher();
+        let mut hasher = key_hash.hasher();
         let copied = copy_hashed(payload, out, &mut hasher, &mut buf)?;
         if copied != payload_len || hasher.finalize() != payload_digest.bytes() {
             return Err(Error::Io(io::Error::other(
@@ -649,7 +850,7 @@ impl WriterState {
         self.pos += rec_hdr.len() as u64 + rec_len;
         self.failed = false;
         self.blobs
-            .insert(key.bytes().to_vec(), BlobLocation { key, offset });
+            .insert(key.der_key(), BlobLocation { key, offset });
         Ok(offset)
     }
 
@@ -658,21 +859,19 @@ impl WriterState {
         if content.parts.is_empty() && content.original_size != 0 {
             return Err(Error::Usage("a non-empty content needs parts".into()));
         }
-        content
-            .original_digest
-            .check(self.hash, "the content digest")?;
+        content.original_digest.check_plain("the content digest")?;
         for p in &content.parts {
-            p.check(self.hash, "a content part")?;
-            if !self.has_blob(p.bytes()) {
+            p.check_plain("a content part")?;
+            if !self.has_blob(p) {
                 return Err(Error::Usage(
                     "a content part is not a blob in the archive".into(),
                 ));
             }
         }
         if let Some(r) = &content.restored_digest {
-            r.check(self.hash, "the restored digest")?;
+            r.check_plain("the restored digest")?;
         }
-        let k = content.original_digest.bytes().to_vec();
+        let k = content.original_digest.der_key();
         if self.contents.contains_key(&k) {
             return Err(Error::Usage(
                 "that content is already in the archive".into(),
@@ -685,31 +884,25 @@ impl WriterState {
     fn add_file(&mut self, entry: FileEntry) -> Result<()> {
         self.usable()?;
         check_path(&entry.path).map_err(|e| Error::Usage(e.to_string()))?;
-        entry
-            .content
-            .check(self.hash, "the file's content digest")?;
-        if !self.has_content(entry.content.bytes()) {
+        entry.content.check_plain("the file's content digest")?;
+        if !self.has_content(&entry.content) {
             return Err(Error::Usage(format!("no content for {:?}", entry.path)));
         }
         self.files.insert(entry.path.clone(), entry);
         Ok(())
     }
 
-    fn finish(mut self, out: &mut dyn Write) -> Result<()> {
+    fn finish(self, out: &mut dyn Write) -> Result<()> {
         self.usable()?;
-        if self
-            .manifest
-            .chunking
-            .as_ref()
-            .is_some_and(|c| !c.sizes_ok())
-        {
+        if self.chunking.as_ref().is_some_and(|c| !c.sizes_ok()) {
             return Err(Error::Usage(
                 "chunking sizes must satisfy 1 <= min <= avg <= max".into(),
             ));
         }
         let manifest = Manifest {
+            header_digest: self.header_digest,
             previous: self.previous,
-            chunking: self.manifest.chunking.take(),
+            chunking: self.chunking,
             blobs: self.blobs.into_values().collect(),
             contents: self.contents.into_values().collect(),
             files: self.files.into_values().collect(),
@@ -727,23 +920,28 @@ impl WriterState {
     }
 
     fn for_append(reader: &ReaderState, pos: u64) -> Self {
-        let mut m = reader.manifest.clone();
+        let m = &reader.manifest;
         Self {
             pos,
             hash: reader.header.digest_algorithm,
+            header_digest: reader.header_digest.clone(),
             previous: Some(reader.manifest_offset),
+            chunking: m.chunking.clone(),
             blobs: m
                 .blobs
-                .drain(..)
-                .map(|b| (b.key.bytes().to_vec(), b))
+                .iter()
+                .map(|b| (b.key.der_key(), b.clone()))
                 .collect(),
             contents: m
                 .contents
-                .drain(..)
-                .map(|c| (c.original_digest.bytes().to_vec(), c))
+                .iter()
+                .map(|c| (c.original_digest.der_key(), c.clone()))
                 .collect(),
-            files: m.files.drain(..).map(|f| (f.path.clone(), f)).collect(),
-            manifest: m,
+            files: m
+                .files
+                .iter()
+                .map(|f| (f.path.clone(), f.clone()))
+                .collect(),
             failed: false,
             max_manifest: MAX_MANIFEST_RECORD,
         }
@@ -760,35 +958,41 @@ impl<W: Write + Seek> ContainerWriter<W> {
         Ok(Self { out, state })
     }
 
-    /// The archive's hash.
+    /// The header's hash. Structure digests use it; it is also the natural
+    /// default for new keys, though each blob, content and file digest may
+    /// use any supported hash.
     #[must_use]
     pub fn hash(&self) -> HashAlgorithm {
         self.state.hash
     }
 
-    /// Whether a blob with this key is already in the archive.
+    /// Whether a blob with this key (hash and octets) is already in the
+    /// archive.
     #[must_use]
-    pub fn has_blob(&self, key: &[u8]) -> bool {
+    pub fn has_blob(&self, key: &Digest) -> bool {
         self.state.has_blob(key)
     }
 
-    /// Whether a content with this original digest is already in the archive.
+    /// Whether a content with this original digest (hash and octets) is
+    /// already in the archive.
     #[must_use]
-    pub fn has_content(&self, original_digest: &[u8]) -> bool {
+    pub fn has_content(&self, original_digest: &Digest) -> bool {
         self.state.has_content(original_digest)
     }
 
     /// Set the chunking parameters recorded in the manifest.
     pub fn set_chunking(&mut self, chunking: Option<crate::format::ChunkingParams>) {
-        self.state.manifest.chunking = chunking;
+        self.state.chunking = chunking;
     }
 
     /// Write a blob whose payload is read from `payload` (from its current
     /// position to its end). The payload is read twice: once for its digest,
-    /// which precedes it in the record, and once to copy it.
+    /// which precedes it in the record, and once to copy it. The payload
+    /// digest uses the key's hash.
     ///
     /// # Errors
-    /// If the key is already present or uses another hash, or I/O fails.
+    /// If the key is already present or isn't a well-formed digest, or I/O
+    /// fails.
     pub fn write_blob(
         &mut self,
         key: Digest,
@@ -803,7 +1007,7 @@ impl<W: Write + Seek> ContainerWriter<W> {
     /// Record how to rebuild a content. Every part must already be a blob.
     ///
     /// # Errors
-    /// If a part is missing, a digest uses another hash, or the content is
+    /// If a part is missing, a digest is malformed, or the content is
     /// already present.
     pub fn add_content(&mut self, content: Content) -> Result<()> {
         self.state.add_content(content)
@@ -860,7 +1064,7 @@ fn tlv_header(buf: &[u8], pos: usize) -> Result<(u8, u64, u64)> {
 /// Parse a blob record's value up to its payload. `buf` holds the first
 /// octets of the value (at most [`MAX_BLOB_PREFIX`]); `rlen` is the whole
 /// value's length. The returned `payload_offset` is relative to the value.
-fn parse_blob_prefix(buf: &[u8], rlen: u64, hash: HashAlgorithm) -> Result<BlobInfo> {
+fn parse_blob_prefix(buf: &[u8], rlen: u64) -> Result<BlobInfo> {
     let (tag, seq_hdr, seq_len) = tlv_header(buf, 0)?;
     if tag != 0x30 {
         return format_err("a blob record must hold a SEQUENCE");
@@ -886,8 +1090,10 @@ fn parse_blob_prefix(buf: &[u8], rlen: u64, hash: HashAlgorithm) -> Result<BlobI
     if payload_rel.checked_add(payload_len) != Some(rlen) {
         return format_err("blob payload is not the last field of its record");
     }
-    key.check(hash, "a blob key")?;
-    payload_digest.check(hash, "a payload digest")?;
+    let key_hash = key.check_plain("a blob key")?;
+    if payload_digest.check_plain("a payload digest")? != key_hash {
+        return format_err("a blob's payload digest must use its key's hash");
+    }
     if codec.codec == Codec::Stored && (payload_digest != key || decoded_size != payload_len) {
         return format_err("a stored blob's payload doesn't match its key");
     }
@@ -960,7 +1166,7 @@ mod tests {
     /// Store `data` as one stored blob plus a content and a file entry.
     fn add_stored(w: &mut ContainerWriter<Cursor<Vec<u8>>>, path: &str, data: &[u8]) {
         let key = Digest::of(w.hash(), data);
-        if !w.has_blob(key.bytes()) {
+        if !w.has_blob(&key) {
             w.write_blob(
                 key.clone(),
                 stored(),
@@ -969,7 +1175,7 @@ mod tests {
             )
             .expect("blob");
         }
-        if !w.has_content(key.bytes()) {
+        if !w.has_content(&key) {
             w.add_content(Content {
                 original_digest: key.clone(),
                 original_size: data.len() as u64,
@@ -1005,7 +1211,7 @@ mod tests {
             .clone();
         let mut out = Vec::new();
         for p in &c.parts {
-            r.read_payload(p.bytes(), &mut out).expect("payload");
+            r.read_payload(p, &mut out).expect("payload");
         }
         out
     }
@@ -1105,7 +1311,7 @@ mod tests {
         let mut r = ContainerReader::open(Cursor::new(bytes)).expect("open");
         let key = Digest::of(HashAlgorithm::Sha2_256, b"world");
         assert!(matches!(
-            r.read_payload(key.bytes(), &mut Vec::new()),
+            r.read_payload(&key, &mut Vec::new()),
             Err(Error::DigestMismatch(_))
         ));
     }
@@ -1147,15 +1353,36 @@ mod tests {
     }
 
     #[test]
-    fn a_blob_with_another_hash_is_refused() {
+    fn a_blob_may_use_another_hash_than_the_header() {
         let mut w =
             ContainerWriter::create(Cursor::new(Vec::new()), &header(HashAlgorithm::Sha2_256))
                 .expect("create");
         let key = Digest::of(HashAlgorithm::Sha3_256, b"x");
-        assert!(
-            w.write_blob(key, stored(), 1, &mut Cursor::new(b"x"))
-                .is_err()
-        );
+        w.write_blob(key.clone(), stored(), 1, &mut Cursor::new(b"x"))
+            .expect("another hash is fine");
+        // Same octets, other algorithm: a different key.
+        let same_octets = Digest::from_bytes(HashAlgorithm::Sha2_256, key.bytes().to_vec());
+        assert!(w.has_blob(&key));
+        assert!(!w.has_blob(&same_octets));
+        let mut r = ContainerReader::open(Cursor::new(w.finish().expect("finish").into_inner()))
+            .expect("open");
+        let mut out = Vec::new();
+        let info = r.read_payload(&key, &mut out).expect("payload");
+        assert_eq!(out, b"x");
+        assert_eq!(info.payload_digest, key);
+        assert!(r.blob_info(&same_octets).is_err());
+    }
+
+    #[test]
+    fn a_key_of_the_wrong_length_is_refused() {
+        let mut w =
+            ContainerWriter::create(Cursor::new(Vec::new()), &header(HashAlgorithm::Sha2_256))
+                .expect("create");
+        let key = Digest::from_bytes(HashAlgorithm::Sha3_256, vec![0; 31]);
+        let err = w
+            .write_blob(key, stored(), 1, &mut Cursor::new(b"x"))
+            .expect_err("wrong length");
+        assert!(err.to_string().contains("wrong length"), "{err}");
     }
 
     #[test]
@@ -1371,10 +1598,10 @@ mod tests {
         let len = 5u64 << 30;
         let buf = blob_prefix(zstd, &key, &key, len);
         let rlen = buf.len() as u64 + len;
-        let info = parse_blob_prefix(&buf, rlen, h).expect("parse");
+        let info = parse_blob_prefix(&buf, rlen).expect("parse");
         assert_eq!(info.payload_len, len);
         assert_eq!(info.payload_offset, buf.len() as u64);
-        assert!(parse_blob_prefix(&buf, rlen + 1, h).is_err());
+        assert!(parse_blob_prefix(&buf, rlen + 1).is_err());
     }
 
     #[test]
@@ -1384,20 +1611,20 @@ mod tests {
         let other = Digest::of(h, b"other");
         let good = blob_prefix(stored(), &key, &key, 5);
         let rlen = good.len() as u64 + 5;
-        parse_blob_prefix(&good, rlen, h).expect("a well-formed stored blob parses");
+        parse_blob_prefix(&good, rlen).expect("a well-formed stored blob parses");
         let mut not_seq = good.clone();
         not_seq[0] = 0x31;
-        assert!(parse_blob_prefix(&not_seq, rlen, h).is_err());
-        assert!(parse_blob_prefix(&[], rlen, h).is_err());
+        assert!(parse_blob_prefix(&not_seq, rlen).is_err());
+        assert!(parse_blob_prefix(&[], rlen).is_err());
         let wrong = blob_prefix(stored(), &key, &other, 5);
-        let err = parse_blob_prefix(&wrong, wrong.len() as u64 + 5, h)
+        let err = parse_blob_prefix(&wrong, wrong.len() as u64 + 5)
             .expect_err("mismatch")
             .to_string();
         assert!(err.contains("doesn't match its key"), "{err}");
         let mut not_os = good.clone();
         let at = not_os.len() - 2;
         not_os[at] = 0x03;
-        assert!(parse_blob_prefix(&not_os, rlen, h).is_err());
+        assert!(parse_blob_prefix(&not_os, rlen).is_err());
     }
 
     #[test]
@@ -1577,14 +1804,17 @@ mod tests {
     fn blob_lookups_check_the_key_and_the_record() {
         let base = sample(HashAlgorithm::Sha2_256);
         let mut r = ContainerReader::open(Cursor::new(base.clone())).expect("open");
-        assert!(matches!(r.blob_info(b"nope"), Err(Error::Usage(_))));
+        assert!(matches!(
+            r.blob_info(&Digest::of(HashAlgorithm::Sha2_256, b"nope")),
+            Err(Error::Usage(_))
+        ));
         let swapped = with_manifest(&base, |m| {
             let o = m.blobs[0].offset;
             m.blobs[0].offset = m.blobs[1].offset;
             m.blobs[1].offset = o;
         });
         let mut r = ContainerReader::open(Cursor::new(swapped)).expect("open");
-        let key = r.manifest().blobs[0].key.bytes().to_vec();
+        let key = r.manifest().blobs[0].key.clone();
         let err = r.blob_info(&key).expect_err("mismatch").to_string();
         assert!(err.contains("doesn't match the manifest"), "{err}");
     }
@@ -1613,8 +1843,7 @@ mod tests {
             .find(|b| b.offset == last.offset)
             .expect("listed")
             .key
-            .bytes()
-            .to_vec();
+            .clone();
         let err = r.blob_info(&key).expect_err("runs over").to_string();
         assert!(err.contains("runs into the manifest"), "{err}");
     }
@@ -1737,14 +1966,14 @@ mod tests {
         buf.extend(encode_length(enc.len() as u64));
         buf.extend(&enc);
         assert!(matches!(
-            parse_blob_prefix(&buf, buf.len() as u64, h),
+            parse_blob_prefix(&buf, buf.len() as u64),
             Err(Error::Unsupported(_))
         ));
         let mut short = blob_prefix(stored(), &key, &key, 5);
         let n = short.len();
         short[n - 1] = 4;
         let rlen = n as u64 + 5;
-        let err = parse_blob_prefix(&short, rlen, h)
+        let err = parse_blob_prefix(&short, rlen)
             .expect_err("short")
             .to_string();
         assert!(err.contains("not the last field"), "{err}");
@@ -1757,7 +1986,7 @@ mod tests {
         let mut buf = vec![0x30];
         buf.extend(encode_length(wrong_size.len() as u64 + 5));
         buf.extend(&wrong_size);
-        assert!(parse_blob_prefix(&buf, buf.len() as u64 + 5, h).is_err());
+        assert!(parse_blob_prefix(&buf, buf.len() as u64 + 5).is_err());
     }
 
     #[test]
@@ -1834,13 +2063,181 @@ mod tests {
         w.finish().expect("finish");
         file.seek(SeekFrom::Start(0)).expect("rewind");
         let w = ContainerWriter::append(&mut file).expect("append");
-        assert!(w.has_blob(key.bytes()));
+        assert!(w.has_blob(&key));
         w.finish().expect("finish append");
         let names = walk_records(&mut file).expect("walk");
         assert_eq!(names.len(), 6);
         let mut r = ContainerReader::open(&mut file).expect("open");
         let mut out = Vec::new();
-        r.read_payload(key.bytes(), &mut out).expect("payload");
+        r.read_payload(&key, &mut out).expect("payload");
         assert_eq!(out, b"on disk");
+    }
+
+    /// An archive with "a.txt", then an append of "b.txt": the bytes, the
+    /// first manifest's offset and the first trailer's offset and length.
+    fn two_groups() -> (Vec<u8>, u64, RecordSpan) {
+        let mut w =
+            ContainerWriter::create(Cursor::new(Vec::new()), &header(HashAlgorithm::Sha2_256))
+                .expect("create");
+        add_stored(&mut w, "a.txt", b"one");
+        let first = w.finish().expect("finish").into_inner();
+        let mut w = ContainerWriter::append(Cursor::new(first)).expect("append");
+        add_stored(&mut w, "b.txt", b"two");
+        let bytes = w.finish().expect("finish").into_inner();
+        let spans = walk_records(&mut Cursor::new(&bytes[..])).expect("walk");
+        let m = spans
+            .iter()
+            .position(|s| s.kind == RecordKind::Manifest)
+            .expect("manifest");
+        (bytes, spans[m].offset, spans[m + 1])
+    }
+
+    fn chain_err(reader_bytes: &[u8], walked: &[u8]) -> String {
+        let r = ContainerReader::open(Cursor::new(reader_bytes.to_vec())).expect("open");
+        r.state
+            .check_chain(&mut Cursor::new(walked.to_vec()))
+            .expect_err("chain should fail")
+            .to_string()
+    }
+
+    fn splice(bytes: &[u8], at: u64, len: u64, with: &[u8]) -> Vec<u8> {
+        let at = usize::try_from(at).expect("small");
+        let mut out = bytes.to_vec();
+        out.splice(
+            at..at + usize::try_from(len).expect("small"),
+            with.iter().copied(),
+        );
+        out
+    }
+
+    #[test]
+    fn a_previous_manifest_must_be_a_plain_manifest_that_ends_in_time() {
+        let base = sample(HashAlgorithm::Sha2_256);
+        let mo = ContainerReader::open(Cursor::new(base.clone()))
+            .expect("open")
+            .manifest_offset();
+        // Put a record in front of the manifest and point `previous` at it.
+        let with_record_before = |rec: &[u8]| {
+            let at = usize::try_from(mo).expect("small");
+            let mut bytes = base[..at].to_vec();
+            bytes.extend(rec);
+            let r = ContainerReader::open(Cursor::new(base.clone())).expect("open");
+            let mut m = r.manifest().clone();
+            m.previous = Some(mo);
+            let new_mo = mo + rec.len() as u64;
+            let mrec = encode_record(RecordKind::Manifest, &m).expect("manifest");
+            bytes.extend(&mrec);
+            bytes.extend(
+                Trailer::record(new_mo, Digest::of(HashAlgorithm::Sha2_256, &mrec)).expect("t"),
+            );
+            open_err(bytes)
+        };
+        let err = with_record_before(&[0xa5, 0x00]);
+        assert!(err.contains("can't follow a sealed one"), "{err}");
+        let err = with_record_before(&[0xa2, 0x05]);
+        assert!(err.contains("runs into the newest one"), "{err}");
+        let err = with_record_before(&[0xa1, 0x00]);
+        assert!(err.contains("expected Manifest"), "{err}");
+    }
+
+    #[test]
+    fn the_chain_of_a_good_archive_lists_every_manifest() {
+        let (bytes, first, _) = two_groups();
+        let mut r = ContainerReader::open(Cursor::new(bytes)).expect("open");
+        let newest = r.manifest_offset();
+        assert_eq!(r.check_chain().expect("chain"), [first, newest]);
+    }
+
+    #[test]
+    fn the_chain_wants_header_then_groups_ending_in_a_trailer() {
+        let (bytes, _, t) = two_groups();
+        let header_len = walk_records(&mut Cursor::new(&bytes[..])).expect("walk")[0].len;
+        let header_rec = bytes[..usize::try_from(header_len).expect("small")].to_vec();
+        // A manifest with nothing after it.
+        let newest_trailer = read_trailer(&mut Cursor::new(&bytes[..])).expect("trailer");
+        let cut = &bytes[..usize::try_from(newest_trailer.trailer_offset).expect("small")];
+        let err = chain_err(&bytes, cut);
+        assert!(err.contains("isn't followed by its trailer"), "{err}");
+        // A second trailer, or a second header.
+        let trailer =
+            &bytes[usize::try_from(t.offset).expect("s")..][..usize::try_from(t.len).expect("s")];
+        let err = chain_err(&bytes, &[&bytes[..], trailer].concat());
+        assert!(err.contains("out of place"), "{err}");
+        let err = chain_err(&bytes, &[&bytes[..], &header_rec[..]].concat());
+        assert!(err.contains("out of place"), "{err}");
+        // Encryption records aren't read yet.
+        let err = chain_err(&bytes, &splice(&bytes, header_len, 0, &[0xa4, 0x00]));
+        assert!(err.contains("encrypted records"), "{err}");
+        // A blob after the last trailer.
+        let err = chain_err(&bytes, &[&bytes[..], &[0xa1, 0x00][..]].concat());
+        assert!(
+            err.contains("doesn't end with the newest manifest"),
+            "{err}"
+        );
+        // The archive as it was before the append ends with another manifest.
+        let before = &bytes[..usize::try_from(t.offset + t.len).expect("s")];
+        let err = chain_err(&bytes, before);
+        assert!(
+            err.contains("doesn't end with the newest manifest"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn an_older_trailer_must_frame_and_digest_its_manifest() {
+        let (bytes, first, t) = two_groups();
+        let h = HashAlgorithm::Sha2_256;
+        let mrec =
+            &bytes[usize::try_from(first).expect("s")..usize::try_from(t.offset).expect("s")];
+        let with_trailer = |offset: u64, d: Digest| {
+            let rec = Trailer::record(offset, d).expect("trailer");
+            assert_eq!(rec.len() as u64, t.len);
+            splice(&bytes, t.offset, t.len, &rec)
+        };
+        let err = chain_err(&bytes, &with_trailer(0, Digest::of(h, mrec)));
+        assert!(err.contains("doesn't point at its manifest"), "{err}");
+        let err = chain_err(
+            &bytes,
+            &with_trailer(first, Digest::of(HashAlgorithm::Sha3_256, mrec)),
+        );
+        assert!(err.contains("must use the header's hash"), "{err}");
+        let err = chain_err(&bytes, &with_trailer(first, Digest::of(h, b"not it")));
+        assert!(err.contains("digest mismatch: the manifest at"), "{err}");
+        let mut big = vec![0xa3, 0x82, 0x04, 0x00];
+        big.extend(vec![0u8; 1024]);
+        let err = chain_err(&bytes, &splice(&bytes, t.offset, t.len, &big));
+        assert!(err.contains("too large"), "{err}");
+    }
+
+    #[test]
+    fn every_manifest_in_the_chain_is_checked() {
+        let (bytes, first, _) = two_groups();
+        // Too large for the limit.
+        let mut r = ContainerReader::open(Cursor::new(bytes.clone())).expect("open");
+        r.state.max_manifest = 1;
+        let err = r.check_chain().expect_err("limit").to_string();
+        assert!(err.contains("too large"), "{err}");
+        // A blob offset that is a record, but not a blob.
+        let odd = with_manifest(&bytes, |m| m.blobs[0].offset = first);
+        let mut r = ContainerReader::open(Cursor::new(odd)).expect("open");
+        let err = r.check_chain().expect_err("blob").to_string();
+        assert!(err.contains("isn't a blob record before it"), "{err}");
+        // The first manifest may not name a previous one.
+        let single = sample(HashAlgorithm::Sha2_256);
+        let blob = walk_records(&mut Cursor::new(&single[..])).expect("walk")[1].offset;
+        let named = with_manifest(&single, |m| m.previous = Some(blob));
+        let err = chain_err(&single, &named);
+        assert!(err.contains("names a previous manifest"), "{err}");
+    }
+
+    #[test]
+    fn a_payload_digest_must_use_its_keys_hash() {
+        let key = Digest::of(HashAlgorithm::Sha2_256, b"hello");
+        let pd = Digest::of(HashAlgorithm::Sha3_256, b"hello");
+        let buf = blob_prefix(stored(), &key, &pd, 5);
+        let err = parse_blob_prefix(&buf, buf.len() as u64 + 5)
+            .expect_err("mixed")
+            .to_string();
+        assert!(err.contains("its key's hash"), "{err}");
     }
 }

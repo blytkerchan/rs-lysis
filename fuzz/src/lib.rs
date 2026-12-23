@@ -48,47 +48,71 @@ pub fn der_records(data: &[u8]) {
 /// - Every payload that reads back `Ok` must match the payload digest the
 ///   reader reports, and for a stored blob the blob key.
 /// - Every payload must lie before the manifest.
-/// - An archive that took an append must open afterwards.
+/// - An archive that opens has its header bound by the manifest.
+/// - A chain that checks out ends at the newest manifest, in file order.
+/// - An archive that took an append must open afterwards, and an append to
+///   a sound chain keeps it sound.
 pub fn open_archive(data: &[u8]) {
+    let mut chain_ok = false;
     if let Ok(mut r) = ContainerReader::open(Cursor::new(data)) {
-        let hash = r.header().digest_algorithm;
         let manifest_offset = r.manifest_offset();
         assert!(
             manifest_offset < data.len() as u64,
             "manifest offset past the end"
         );
-        let keys: Vec<Vec<u8>> = r
-            .manifest()
-            .blobs
-            .iter()
-            .map(|b| b.key.bytes().to_vec())
-            .collect();
+        let header = r.header().clone();
+        assert_eq!(
+            r.manifest().header_digest,
+            Digest::of(header.digest_algorithm, &header.to_der().expect("header")),
+            "an archive that opens has its header bound"
+        );
+        if let Ok(chain) = r.check_chain() {
+            chain_ok = true;
+            assert_eq!(
+                chain.last(),
+                Some(&manifest_offset),
+                "chain ends at the newest"
+            );
+            assert!(
+                chain.windows(2).all(|w| w[0] < w[1]),
+                "chain is in file order"
+            );
+        }
+        let keys: Vec<Digest> = r.manifest().blobs.iter().map(|b| b.key.clone()).collect();
         for key in keys {
             if let Ok(info) = r.blob_info(&key) {
                 assert!(
                     info.payload_offset + info.payload_len <= manifest_offset,
                     "payload runs into the manifest"
                 );
+                assert_eq!(info.key, key, "blob record matches its key");
             }
             let mut out = Vec::new();
             if let Ok(info) = r.read_payload(&key, &mut out) {
+                let hash = key.check_plain("key").expect("the reader checked the key");
                 assert_eq!(
-                    hash.digest(&out),
-                    info.payload_digest.bytes(),
-                    "payload digest"
+                    Digest::of(hash, &out),
+                    info.payload_digest,
+                    "payload digest, with the key's hash"
                 );
                 if info.codec.codec == Codec::Stored {
-                    assert_eq!(hash.digest(&out), key, "stored blob key");
+                    assert_eq!(Digest::of(hash, &out), key, "stored blob key");
                 }
             }
         }
-        let _ = r.read_payload(b"not a key", &mut sink());
+        let missing = Digest::of(header.digest_algorithm, b"not a key");
+        let _ = r.read_payload(&missing, &mut sink());
     }
     if let Ok(w) = ContainerWriter::append(Cursor::new(data.to_vec()))
         && let Ok(out) = w.finish()
     {
-        ContainerReader::open(Cursor::new(out.into_inner()))
+        let mut r = ContainerReader::open(Cursor::new(out.into_inner()))
             .expect("an archive that took an append must open afterwards");
+        let chain = r.check_chain();
+        assert!(
+            !chain_ok || chain.is_ok(),
+            "an append to a sound chain keeps it sound: {chain:?}"
+        );
     }
 }
 
