@@ -4,7 +4,15 @@
 
 use std::ffi::OsStr;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+thread_local! {
+    static START: std::cell::Cell<Instant> = std::cell::Cell::new(Instant::now());
+}
+
+fn mark() {
+    START.with(|s| s.set(Instant::now()));
+}
 
 use cucumber::{World, given, then, when};
 use der::asn1::ObjectIdentifier;
@@ -16,10 +24,13 @@ use lysis_plugin::proto::Forwarded;
 struct HostWorld {
     plugin: Option<Plugin>,
     memory: Option<u64>,
+    time: Option<Duration>,
     forwarded: Option<Forwarded>,
     error: Option<String>,
     stderr_len: usize,
     start_error: Option<String>,
+    child: Option<u32>,
+    took: Option<Duration>,
 }
 
 fn oid(s: &str) -> ObjectIdentifier {
@@ -29,7 +40,7 @@ fn oid(s: &str) -> ObjectIdentifier {
 fn limits(w: &HostWorld) -> PluginLimits {
     PluginLimits {
         max_memory: w.memory.unwrap_or(1 << 30),
-        time_per_mib: Duration::from_secs(3),
+        time_per_mib: w.time.unwrap_or(Duration::from_secs(3)),
         ..PluginLimits::default()
     }
 }
@@ -47,6 +58,9 @@ fn plugin(w: &mut HostWorld) -> &mut Plugin {
 }
 
 fn record(w: &mut HostWorld, r: lysis_plugin::Result<()>) {
+    if let Some(t) = w.took.as_mut() {
+        *t = Instant::now().duration_since(START.with(std::cell::Cell::get));
+    }
     if let Err(e) = r {
         w.stderr_len = e.stderr().len();
         w.error = Some(e.to_string());
@@ -60,11 +74,20 @@ fn hex(s: &str) -> Vec<u8> {
 #[given(expr = "the test plugin in mode {string}")]
 fn given_plugin(w: &mut HostWorld, mode: String) {
     w.plugin = Some(start(w, &mode).unwrap_or_else(|e| panic!("start: {e}")));
+    let implementation = plugin(w).hello().implementation.clone();
+    w.child = implementation
+        .strip_prefix("child ")
+        .and_then(|n| n.parse().ok());
 }
 
 #[given(expr = "the plugin memory limit is {int} MiB")]
 fn memory_limit(w: &mut HostWorld, mib: u64) {
     w.memory = Some(mib << 20);
+}
+
+#[given("the plugin time limit is too large to count")]
+fn huge_time(w: &mut HostWorld) {
+    w.time = Some(Duration::MAX);
 }
 
 #[given("the host's own environment is not empty")]
@@ -97,8 +120,47 @@ fn forwards_limit(w: &mut HostWorld, data: String, id: String, limit: u64) {
     record(w, r);
 }
 
+#[when(expr = "the host forwards {int} KiB through {string}")]
+fn forwards_kib(w: &mut HostWorld, kib: usize, id: String) {
+    let r = plugin(w)
+        .forward(&oid(&id), &vec![7u8; kib << 10], 1 << 20)
+        .map(|_| ());
+    record(w, r);
+}
+
+#[then(expr = "the request took at most {int} seconds")]
+fn took(w: &mut HostWorld, secs: u64) {
+    let t = w.took.expect("timed");
+    assert!(t <= Duration::from_secs(secs), "{t:?}");
+}
+
+#[then("the plugin's child is gone")]
+fn child_gone(w: &mut HostWorld) {
+    let pid = w.child.expect("a child");
+    let alive = || -> bool {
+        #[cfg(unix)]
+        {
+            let pid =
+                rustix::process::Pid::from_raw(i32::try_from(pid).expect("pid")).expect("pid");
+            rustix::process::test_kill_process(pid).is_ok()
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = pid;
+            false
+        }
+    };
+    let until = Instant::now() + Duration::from_secs(5);
+    while alive() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!alive(), "the child {pid} still runs");
+}
+
 #[when(expr = "the host undoes {string} through {string} format {int} to {int} octets")]
 fn undoes(w: &mut HostWorld, data: String, id: String, fv: u64, size: u64) {
+    w.took = Some(Duration::ZERO);
+    mark();
     let r = plugin(w)
         .inverse(&oid(&id), fv, b"", data.as_bytes(), size)
         .map(|_| ());
@@ -117,6 +179,9 @@ fn asks(w: &mut HostWorld, request: String) {
         "to undo 8 octets" => plugin.inverse(&x, 1, b"", b"abcdefgh", 8).map(|_| ()),
         "how much memory undoing with params \"fail\" needs" => {
             plugin.memory(&x, 1, b"fail").map(|_| ())
+        }
+        "whether it takes a file with a long head" => {
+            plugin.takes(&p, "a", &vec![0u8; 65_537]).map(|_| ())
         }
         "whether it takes a file with a long name" => {
             plugin.takes(&p, &"n".repeat(4097), b"").map(|_| ())
@@ -267,7 +332,8 @@ async fn main() {
     HostWorld::cucumber()
         .fail_on_skipped()
         .filter_run_and_exit("tests/features", |_, _, sc| {
-            cfg!(target_os = "linux") || !sc.tags.iter().any(|t| t == "linux")
+            (cfg!(target_os = "linux") || !sc.tags.iter().any(|t| t == "linux"))
+                && (cfg!(unix) || !sc.tags.iter().any(|t| t == "unix"))
         })
         .await;
 }

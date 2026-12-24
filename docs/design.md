@@ -143,6 +143,7 @@ Decided by Ronald (2026-12-19): the CLI takes a YAML config file, and each layer
     | `plugin-max-memory` (per plugin process, proposed) | 1 GiB | none built in (below) |
     | `plugin-time-per-mib` (proposed) | 60 s | none built in (below) |
     | `plugin-max-stderr` (kept of one plugin's standard error, proposed) | 64 KiB | none built in |
+    | `plugin-exit-grace` (wait for the rest of a stopped plugin's standard error, proposed) | 1 s | none built in |
 
   - **One rule for the limits.** Any limit can be lowered anywhere, except that the Argon2id memory and budget never go below what the default profile needs, so a default archive still opens. A limit goes above its default only with its flag on the command line, never from the config file or an environment variable, and never above its ceiling. So a config file, or whoever controls `LYSIS_CONFIG` and `LYSIS_HOME`, can make a reader stricter but never looser. The plugin limits are the exception, below.
   - **Plugin limits have no built-in ceiling** (Ronald, 2026-12-24: the 16 GiB was a number picked, not a fact). A plugin's memory and time are bounded by the job object or cgroup, not by what the format can describe, and a plugin like cmix can need far more than any number Lysis could pick. So the config file can raise `plugin-max-memory` and `plugin-time-per-mib` above their defaults, for all plugins or for one (`plugin-limits:` with an entry per plugin name), and can set its own ceiling for each (`plugin-max-memory-ceiling`, `plugin-time-per-mib-ceiling`) that no flag can pass. Like the trust keys, these are read only from the default config path or an explicit `--config`, never from a file that `LYSIS_CONFIG` or `LYSIS_HOME` chose. With no config, the defaults are also the ceilings, so a service that runs `--no-config` gets them and only them unless its flags say otherwise. The CLI refuses a config file that anyone but the current user can write to, since it can also name recipients and trusted signers (Ronald, 2026-12-20). On Unix the file must be owned by the current user with no group or other write permission, and so must the directory it is in (as ssh checks `~/.ssh`). On Windows its access list may grant write access only to the current user, SYSTEM and Administrators. The error names the file and what to change. A service that opens untrusted archives runs with `--no-config` and passes any limit it needs as a flag.
@@ -240,6 +241,8 @@ LysisPluginProtocol DEFINITIONS IMPLICIT TAGS ::= BEGIN
 -- more), tag and length included. A side reads the tag and the length
 -- first and refuses a longer message before reading its value. Only
 -- low-tag-number tags and definite lengths of at most four octets occur.
+-- Every SIZE on a UTF8String counts octets, not characters, and every
+-- INTEGER (0..MAX) or (1..MAX) fits in 64 bits.
 
 HostHello ::= SEQUENCE {
     versions  SEQUENCE SIZE (1..8) OF INTEGER (1..MAX)  -- interface versions
@@ -280,9 +283,11 @@ Inverse ::= SEQUENCE { id OBJECT IDENTIFIER, formatVersion INTEGER (1..MAX),
                        outputSize INTEGER (0..MAX) }
 
 -- After Forward or Inverse, the host sends exactly inputSize octets as
--- chunks and an end. The plugin answers with start (forward: the params to
--- record) and its output as chunks and an end, or with declined (forward
--- only) or failed. Either side may send failed in place of its next chunk.
+-- chunks and an end. The plugin reads all of it, through the end (or the
+-- host's failed), before it answers anything, even declined or failed. It
+-- then answers with start (forward: the params to record) and its output
+-- as chunks and an end, or with declined (forward only) or failed. The
+-- plugin may send failed in place of its next chunk.
 Data ::= CHOICE {
     chunk   [0] OCTET STRING (SIZE (1..1048576)),
     end     [1] NULL,
@@ -302,7 +307,13 @@ END
 
 - **The host checks every answer.** A message that isn't the one expected, a field out of its range, a hello offering an id twice (whether each id sits in a codec or prep arc the signer may sign is the trust checks' job, step 4c), an `impl` that isn't printable ASCII, a forward's output past `outputLimit`, or an inverse's output that is not exactly `outputSize` octets is a protocol error: the host kills the plugin and reports it, with what the plugin wrote on standard error, escaped. The host sends no request for an id the plugin doesn't offer, or an inverse for a format version it doesn't read.
 - **What a host may send is checked by the plugin too.** `lysis-plugin`'s `serve` reads the host's messages under the same rules, so a plugin built on it never answers a request it didn't offer.
-- **Limits in the code so far.** The time limit is `plugin-time-per-mib` for each MiB, or part, of the larger of a request's input and its output limit or size, at least one MiB's worth, and the same for the hellos and for exiting after `bye`. When it runs out, the host kills the plugin's whole process group (on Windows, the process; the job object comes with the sandbox, step 4d). On Linux, `plugin-max-memory` is set as the plugin's address-space limit right after it starts and before anything is sent to it; Windows gets its memory limit from the job object (step 4d), and on other systems there is none yet. Standard error is kept up to `plugin-max-stderr` (default 64 KiB) and the rest dropped. The plugin gets an empty environment and only its three pipes (Rust opens every other file and handle so that no child inherits it). These limits are settings of the host (`PluginLimits`); the config file and the command line set them once a command runs plugins (step 4e).
+- **Limits in the code so far.**
+  - **Time.** A request may take `plugin-time-per-mib` for each MiB, or part, of its input and of the output received so far, at least one MiB's worth; the hellos and exiting after `bye` get one MiB's worth. The budget grows with the output as it arrives, so a size that an archive claims never sets it. The host never blocks on a pipe: threads read and write the plugin's pipes, and the host waits on them by the deadline. When it runs out, the host kills the plugin's whole process group (on Windows, the process; the job object comes with the sandbox, step 4d) and returns, even when a process that the plugin started outside its group still holds the pipes. A plugin that answers before it has read all of a request's input is stopped as breaking the protocol.
+  - **Processes.** The plugin runs in its own process group, with its own folder as its working folder. When it exits after `bye`, or is stopped, the host kills what is left in the group before it reaps the plugin, so nothing that stayed in the group outlives it. A process that leaves the group (`setsid`) can outlive it until the sandbox (step 4d) stops a plugin from starting processes.
+  - **Memory.** On Linux, `plugin-max-memory` is set as the plugin's address-space limit right after it starts and before anything is sent to it. It applies per process, and a process the plugin started before the limit was set doesn't get it; setting it before the plugin runs needs the sandbox (step 4d), as Windows's job object does. Other systems have none yet.
+  - **Standard error.** Kept up to `plugin-max-stderr` (default 64 KiB) and the rest dropped. When the plugin is stopped, the host waits up to `plugin-exit-grace` (default 1 s) for the rest of it. It is shown with everything but printable ASCII escaped.
+  - **What the plugin gets.** An empty environment and its three pipes. Descriptors and handles that Rust opens are never inherited, but one that Lysis itself was started with and that isn't marked close-on-exec (on Windows, any inheritable handle) still reaches the plugin: closing those needs code outside the workspace's no-`unsafe` rule, in a crate like `lysis-winacl`, so it comes with the sandbox (step 4d), before any command runs a plugin.
+  - These limits are settings of the host (`PluginLimits`); the config file and the command line set them once a command runs plugins (step 4e).
 
 ### Holding a plugin to its limits
 
@@ -311,7 +322,7 @@ END
   - Linux: between fork and exec, the host sets `no_new_privs`, a Landlock rule set that allows no files, a new network namespace where unprivileged user namespaces allow it, and a seccomp-bpf filter that allows what a Rust program needs to run (memory management, futexes, reading and writing its three pipes, exit) and refuses opening files, sockets and starting processes.
   - Windows: the plugin starts in an AppContainer with no capabilities (no file system, registry or network access beyond what an AppContainer always has), or under a restricted token where AppContainers aren't available, inside a job object that caps its memory and CPU time, allows no child processes, and kills it when Lysis's handle to the job closes, so a plugin never outlives Lysis.
   - macOS: Lysis has no sandbox to offer (`sandbox-exec` is deprecated). So on macOS a plugin runs only when `plugin-sandbox-off` names it, which states that the owner accepts it running with their own rights; the docs say so plainly.
-- **Nothing leaks in.** The plugin gets an empty environment, only its three pipes (every other descriptor and handle closed, including a password file descriptor), and its standard error goes to a pipe that the host reads and shows with control characters escaped.
+- **Nothing leaks in.** The plugin gets an empty environment, only its three pipes (every other descriptor and handle closed, including a password file descriptor; for descriptors Lysis itself was started with, that comes with the sandbox, step 4d), and its standard error goes to a pipe that the host reads and shows with everything but printable ASCII escaped.
 - **Limits are settings**, in the reader-limit table with defaults and ceilings like the others: `plugin-max-memory` (default 1 GiB), `plugin-time-per-mib` (default 60 s per MiB of input or output, whichever is larger; preflate takes about 4 s per MiB), both with no built-in ceiling and raisable per plugin in the config file (see "Configurable values") and `max-expansion`, per codec and prep step (below). Memory is enforced by the job object on Windows and the cgroup or `RLIMIT_AS` on Linux; the time limit kills the whole process group (or job). Output is capped at the size the archive claims, which the expansion limit bounds.
 - **Prep has a size of its own.** `Content` gains `preppedSize [1] INTEGER (0..MAX) OPTIONAL`, present whenever `prep` isn't empty, and each `PrepStep` records its `outputSize`, the size after that step in the forward direction; the last step's is `preppedSize`. The parts' decoded sizes must add up to `preppedSize` exactly, as they add up to `originalSize` today, undoing each step must give exactly the previous step's `outputSize`, and undoing the first must give exactly `originalSize` bytes.
 - **Each step says how far it can expand** (Ronald, 2026-12-24, on the call: "something that tells Lysis what the cap should be. Per codec"). An earlier draft had one cap of 1,032 for every prep step, but that number is deflate's own limit and says nothing about other formats.

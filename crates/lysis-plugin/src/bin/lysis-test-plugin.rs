@@ -132,6 +132,11 @@ fn misbehave(mode: &str, i: &mut dyn Read, o: &mut dyn Write) {
         Request::Inverse(v) => (v.input_size, v.output_size),
         _ => (0, 0),
     };
+    if mode == "no-read" {
+        frame::write(o, &Answer::Failed("early".into())).expect("failed");
+        o.flush().expect("flush");
+        hang();
+    }
     if matches!(req, Request::Forward(_) | Request::Inverse(_)) {
         let mut got = 0;
         while got < size {
@@ -168,7 +173,9 @@ fn misbehave(mode: &str, i: &mut dyn Read, o: &mut dyn Write) {
         }
         "huge-frame" => o.write_all(&[0xa2, 0x83, 0x20, 0, 0]).expect("header"),
         "garbage" => o.write_all(&[0xa2, 0x02, 0xff, 0xff]).expect("garbage"),
-        "hang" => hang(),
+        "hang" | "escape" => hang(),
+        // Answers without reading the input past the request.
+        "no-read" => {}
         "exit" => std::process::exit(3),
         "stderr" => {
             eprint!("red \x1b[31malert");
@@ -182,14 +189,50 @@ fn misbehave(mode: &str, i: &mut dyn Read, o: &mut dyn Write) {
     hang();
 }
 
+/// Start this program again in `mode`, in this process group or (`own`)
+/// its own, inheriting standard output and error or not.
+fn spawn_self(mode: &str, own_group: bool, inherit: bool) -> u32 {
+    let mut cmd = std::process::Command::new(std::env::current_exe().expect("exe"));
+    cmd.arg(mode).stdin(std::process::Stdio::null());
+    if !inherit {
+        cmd.stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+    }
+    #[cfg(unix)]
+    if own_group {
+        std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+    }
+    #[cfg(not(unix))]
+    let _ = own_group;
+    cmd.spawn().expect("spawn").id()
+}
+
 fn main() {
     let mode = std::env::args().nth(1).unwrap_or_default();
+    match mode.as_str() {
+        // A child that outlives nothing it shouldn't: 30 s, then gone.
+        "sleep" => {
+            std::thread::sleep(Duration::from_secs(30));
+            return;
+        }
+        // A child that escapes the group and holds the pipes, 10 s.
+        "escape" => {
+            spawn_self("sleep10", true, true);
+        }
+        "sleep10" => {
+            std::thread::sleep(Duration::from_secs(10));
+            return;
+        }
+        _ => {}
+    }
     let mut i = std::io::stdin().lock();
     let mut o = std::io::stdout().lock();
     let h = good_hello();
     match mode.as_str() {
-        "good" | "env" | "stay" | "bad-exit" => {
-            let implementation = if mode == "env" {
+        "good" | "env" | "stay" | "bad-exit" | "fork" => {
+            let implementation = if mode == "fork" {
+                format!("child {}", spawn_self("sleep", false, false))
+            } else if mode == "env" {
                 let n = std::env::vars_os()
                     .filter(|(k, _)| {
                         // Coverage's own: the host passes the first under
@@ -241,6 +284,12 @@ fn main() {
                     ..h
                 },
             );
+            hang();
+        }
+        "hello-garbage" => {
+            let _: HostHello = frame::read(&mut i, "host hello").expect("host hello");
+            o.write_all(&[0x30, 0x02, 0xff, 0xff]).expect("garbage");
+            o.flush().expect("flush");
             hang();
         }
         "hello-hang" => hang(),

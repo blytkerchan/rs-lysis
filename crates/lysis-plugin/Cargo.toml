@@ -19,6 +19,10 @@ rustix = { workspace = true, features = ["process"] }
 cucumber.workspace = true
 tokio.workspace = true
 
+[target.'cfg(unix)'.dev-dependencies]
+# The tests look whether a process the plugin started is gone.
+rustix = { workspace = true, features = ["process"] }
+
 [[test]]
 name = "bdd"
 harness = false

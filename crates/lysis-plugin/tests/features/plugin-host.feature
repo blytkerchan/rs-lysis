@@ -10,6 +10,13 @@ Feature: Running a plugin as a separate program
     And undoing it with format version 1 gives "hello, plugin"
     And the plugin exits cleanly after bye
 
+  Scenario: A time limit too large to count is no limit
+    Given the plugin time limit is too large to count
+    And the test plugin in mode "good"
+    When the host forwards "hello, plugin" through "1.3.6.1.4.1.49974.1.0.1.2.99.1.1"
+    Then undoing it with format version 1 gives "hello, plugin"
+    And the plugin exits cleanly after bye
+
   Scenario: The plugin's hello says what it offers
     Given the test plugin in mode "good"
     Then the plugin speaks interface version 1
@@ -104,6 +111,7 @@ Feature: Running a plugin as a separate program
     Examples:
       | request                                   |
       | whether it takes a file with a long name  |
+      | whether it takes a file with a long head  |
       | how much memory undoing needs, with long params |
       | to undo 8 octets, with long params        |
 
@@ -114,6 +122,24 @@ Feature: Running a plugin as a separate program
   Scenario: A plugin that fails as it exits after bye is reported
     Given the test plugin in mode "bad-exit"
     Then finishing fails with "after bye"
+
+  Scenario: A plugin that answers before it reads its input is stopped
+    Given the test plugin in mode "no-read"
+    When the host forwards 200 KiB through "1.3.6.1.4.1.49974.1.0.1.2.99.1.1"
+    Then the request fails with "answered before it read all its input"
+    And the plugin is no longer running
+
+  Scenario: A process the plugin started that holds its pipes can't hold the host
+    Given the test plugin in mode "escape"
+    When the host undoes "abcdefgh" through "1.3.6.1.4.1.49974.1.0.1.2.99.1.1" format 1 to 8 octets
+    Then the request fails with "timed out"
+    And the request took at most 6 seconds
+
+  @unix
+  Scenario: What the plugin leaves in its process group is killed when it exits
+    Given the test plugin in mode "fork"
+    Then the plugin exits cleanly after bye
+    And the plugin's child is gone
 
   Scenario: A forward past its output limit is cut off
     Given the test plugin in mode "overflow"
@@ -131,6 +157,7 @@ Feature: Running a plugin as a separate program
       | hello-impl    | impl                     |
       | hello-version | interface version 9      |
       | hello-none    | offers nothing           |
+      | hello-garbage | hello is not DER         |
       | hello-hang    | timed out                |
       | hello-exit    | exited                   |
 

@@ -81,16 +81,20 @@ impl From<std::io::Error> for Error {
     }
 }
 
-/// Text from a plugin with every control character, and every octet that
-/// isn't UTF-8, escaped, so a plugin can't drive the terminal.
+/// Text from a plugin with everything but printable ASCII escaped (control
+/// characters as `\n` or `\u{1b}`, anything else as `\u{...}`, octets that
+/// aren't UTF-8 as `\u{fffd}`), so a plugin can neither drive the terminal
+/// nor reorder what it shows with bidirectional or invisible characters.
 #[must_use]
 pub fn escape(bytes: &[u8]) -> String {
     let mut out = String::new();
     for c in String::from_utf8_lossy(bytes).chars() {
-        if c.is_control() {
+        if c == ' ' || c.is_ascii_graphic() {
+            out.push(c);
+        } else if c.is_ascii() {
             out.extend(c.escape_debug());
         } else {
-            out.push(c);
+            out.extend(c.escape_unicode());
         }
     }
     out
@@ -122,7 +126,11 @@ mod tests {
 
     #[test]
     fn escape_shows_control_characters_and_bad_utf8() {
-        assert_eq!(escape(b"a\x1b[31m\n\xff'b"), "a\\u{1b}[31m\\n\u{fffd}'b");
+        assert_eq!(escape(b"a\x1b[31m\n\xff'b"), "a\\u{1b}[31m\\n\\u{fffd}'b");
+        assert_eq!(
+            escape("é\u{202e}\u{200b}".as_bytes()),
+            "\\u{e9}\\u{202e}\\u{200b}"
+        );
     }
 
     #[test]
