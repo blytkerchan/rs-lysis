@@ -1160,7 +1160,7 @@ This follows the vln-devsecops `guidance` repository (compliance scaffold, relea
 6. The `pqt-kem` crate (KeyGen, Encapsulate, Decapsulate) with vectors from the Python proof of concept, then encryption: key epochs, recipient and password slots, sealed blobs and manifest, keyed digests and keyed chunking.
 7. Signing appends: `AppendSignature`, signing key files and the reader policy, once Ronald settles the choices in "Signing appends". The header digest in the manifest, the `previous` rule and per-digest hashes are already in the code (reader catch-up, 2026-12-23).
 8. OpenZL as the `lysis-openzl` plugin, and its musl C++ build test. No archive has used OpenZL, so there is nothing to stay compatible with: step 4 drops `Codec::OpenZl` from the code (the value stays reserved, and a reader refuses it like any unknown codec).
-9. Empty folders (`emptyFolders`) in collect, the writer, extract and append, and `lysis rename` and `lysis remove`, with their scenarios first.
+9. Delta manifests (`removed`, `previousDigest`, reading the whole chain), empty folders (`emptyFolders`) in collect, the writer, extract and append, and `lysis rename` and `lysis remove`, with their scenarios first. Delta manifests change the reader's open path, so they come before step 7's signatures.
 10. A `lysis stats` report on a sample folder, to replace the rough table above with measured numbers.
 
 ## Sources
