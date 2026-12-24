@@ -25,31 +25,30 @@ fn read_exact(r: &mut dyn Read, buf: &mut [u8]) -> Result<()> {
     })
 }
 
-/// Read one message: its tag, its length and then its value, refusing a
-/// high-tag-number tag, an indefinite length, a length of more than four
-/// octets or a message longer than [`MAX_MESSAGE`] before reading the value.
-///
-/// # Errors
-/// [`ErrorKind::Exited`] when the other side closed the pipe,
-/// [`ErrorKind::Protocol`] for a bad tag or length, [`ErrorKind::Io`] for any
-/// other read error.
-pub fn read_message(r: &mut dyn Read) -> Result<Vec<u8>> {
-    let mut head = [0u8; 2];
-    read_exact(r, &mut head)?;
-    if head[0] & 0x1f == 0x1f {
+/// How long the message that starts `buf` is, tag and length included,
+/// once its tag and length are in `buf`; `None` while more of them is
+/// needed. Refuses a high-tag-number tag, an indefinite length, a length of
+/// more than four octets or a message longer than [`MAX_MESSAGE`].
+fn total_len(buf: &[u8]) -> Result<Option<usize>> {
+    let Some(&tag) = buf.first() else {
+        return Ok(None);
+    };
+    if tag & 0x1f == 0x1f {
         return Err(Error::protocol("a message with a high-tag-number tag"));
     }
-    let (len, extra) = match head[1] {
+    let Some(&first) = buf.get(1) else {
+        return Ok(None);
+    };
+    let (len, extra) = match first {
         n @ 0..=0x7f => (usize::from(n), 0),
         0x80 => return Err(Error::protocol("a message with an indefinite length")),
         n @ 0x81..=0x84 => {
             let n = usize::from(n & 0x7f);
-            let mut octets = [0u8; 4];
-            read_exact(r, &mut octets[4 - n..])?;
-            (
-                usize::try_from(u32::from_be_bytes(octets)).unwrap_or(usize::MAX),
-                n,
-            )
+            let Some(octets) = buf.get(2..2 + n) else {
+                return Ok(None);
+            };
+            let len = octets.iter().fold(0u64, |a, &o| a << 8 | u64::from(o));
+            (usize::try_from(len).unwrap_or(usize::MAX), n)
         }
         _ => return Err(Error::protocol("a message length of more than four octets")),
     };
@@ -59,14 +58,32 @@ pub fn read_message(r: &mut dyn Read) -> Result<Vec<u8>> {
             "a message of {len} octets, longer than the protocol's {MAX_MESSAGE}"
         )));
     }
-    let mut msg = Vec::with_capacity(total);
-    msg.extend_from_slice(&head);
-    if extra > 0 {
-        msg.extend_from_slice(&(u32::try_from(len).unwrap_or(0)).to_be_bytes()[4 - extra..]);
-    }
-    let start = msg.len();
+    Ok(Some(total))
+}
+
+/// Read one message: its tag, its length and then its value, refusing a
+/// high-tag-number tag, an indefinite length, a length of more than four
+/// octets or a message longer than [`MAX_MESSAGE`] before reading the value.
+///
+/// # Errors
+/// [`ErrorKind::Exited`] when the other side closed the pipe,
+/// [`ErrorKind::Protocol`] for a bad tag or length, [`ErrorKind::Io`] for any
+/// other read error.
+pub fn read_message(r: &mut dyn Read) -> Result<Vec<u8>> {
+    let mut msg = vec![0u8; 2];
+    read_exact(r, &mut msg)?;
+    let total = match total_len(&msg)? {
+        Some(t) => t,
+        None => {
+            // A long-form length, whose octets come next.
+            msg.resize(2 + usize::from(msg[1] & 0x7f), 0);
+            read_exact(r, &mut msg[2..])?;
+            total_len(&msg)?.unwrap_or(msg.len())
+        }
+    };
+    let have = msg.len();
     msg.resize(total, 0);
-    read_exact(r, &mut msg[start..])?;
+    read_exact(r, &mut msg[have..])?;
     Ok(msg)
 }
 
@@ -77,8 +94,13 @@ pub fn read_message(r: &mut dyn Read) -> Result<Vec<u8>> {
 /// # Errors
 /// [`ErrorKind::Protocol`] for a bad tag or length.
 pub fn take_message(buf: &mut Vec<u8>) -> Result<Option<Vec<u8>>> {
-    let _ = buf;
-    Err(Error::protocol("not yet"))
+    match total_len(buf)? {
+        Some(total) if buf.len() >= total => {
+            let rest = buf.split_off(total);
+            Ok(Some(std::mem::replace(buf, rest)))
+        }
+        _ => Ok(None),
+    }
 }
 
 /// Read one message and decode it as `T`, naming `what` in the error.
@@ -97,6 +119,13 @@ pub fn read<T: for<'a> Decode<'a>>(r: &mut dyn Read, what: &str) -> Result<T> {
 /// not at all), [`ErrorKind::Io`] when writing fails.
 pub fn write(w: &mut dyn Write, msg: &impl Encode) -> Result<()> {
     write_der(w, msg.to_der())
+}
+
+/// `msg` encoded, as [`write`] writes it.
+pub(crate) fn encode(msg: &impl Encode) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    write(&mut out, msg)?;
+    Ok(out)
 }
 
 fn write_der(w: &mut dyn Write, der: der::Result<Vec<u8>>) -> Result<()> {

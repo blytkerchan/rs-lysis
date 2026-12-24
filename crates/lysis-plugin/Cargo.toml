@@ -11,6 +11,9 @@ publish.workspace = true
 [dependencies]
 der.workspace = true
 
+# The loop over the plugin's pipes, one way per platform.
+lysis-spawn.workspace = true
+
 [target.'cfg(unix)'.dependencies]
 # Kill the plugin's process group; on Linux, its address-space limit.
 rustix = { workspace = true, features = ["process"] }

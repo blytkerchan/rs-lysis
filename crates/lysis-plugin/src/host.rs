@@ -1,39 +1,34 @@
 //! The host's side: start a plugin, talk to it, hold it to its limits.
 //!
-//! The host never blocks on a pipe. A reader thread owns the plugin's
-//! standard output, a writer thread its standard input, and a third thread
-//! drains its standard error; the host waits on them with a deadline, so a
-//! plugin, or a process it started that holds its pipes, can't keep the host
-//! past its time limit. On a timeout or a protocol error the host kills the
-//! plugin's process group and leaves those threads to end when the pipes
-//! close.
+//! The host never blocks on a pipe, and starts no thread. The plugin object
+//! owns the plugin's process and its three pipes; one loop drives them,
+//! waiting with a deadline until a pipe is ready, so a plugin, or a process
+//! it started that holds its pipes, can't keep the host past its time limit.
+//! On a timeout or a protocol error the host kills the plugin's process
+//! group, and closes its pipes when the plugin object is dropped.
 
 use std::ffi::OsStr;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::Path;
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, channel, sync_channel};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::process::{Child, Command};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use der::Decode;
 use der::asn1::{Null, ObjectIdentifier};
-use der::{Decode, Encode};
 
 use crate::error::{Error, ErrorKind, Result};
-use crate::frame;
+use crate::frame::{self, encode};
+use crate::pipes::Pipes;
 use crate::proto::{
-    Answer, Data, Forward, Forwarded, HostHello, Inverse, MAX_CHUNK, MAX_HEAD, MAX_NAME,
-    MAX_PARAMS, Memory, Offer, PluginHello, Request, Takes, octets,
+    Answer, Data, Forward, Forwarded, HostHello, Inverse, MAX_HEAD, MAX_NAME, MAX_PARAMS, Memory,
+    Offer, PluginHello, Request, Takes, octets,
 };
 
 const MIB: u64 = 1 << 20;
 
 /// How often the host looks whether a plugin has exited after `bye`.
 const EXIT_POLL: Duration = Duration::from_millis(5);
-
-/// How many messages the reader thread reads ahead of the host, so a plugin
-/// that floods its output can't make the host hold more than this many.
-const READ_AHEAD: usize = 2;
 
 /// The limits a host holds a plugin to (see "Holding a plugin to its
 /// limits" in `docs/design.md`).
@@ -73,77 +68,56 @@ impl PluginLimits {
     }
 }
 
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-/// The child, and whether it has been waited for (after which its process
-/// id, and so its group, may belong to someone else).
-struct ChildState {
+/// The plugin's process, and whether it has been waited for (after which
+/// its process id, and so its group, may belong to someone else).
+struct Proc {
     child: Child,
     reaped: bool,
 }
 
-/// The plugin's process, shared with nothing but the host.
-struct Proc(Mutex<ChildState>);
-
 impl Proc {
     /// Kill the plugin and its process group, unless it was reaped.
-    fn kill(&self) {
-        let mut s = lock(&self.0);
-        if s.reaped {
+    fn kill(&mut self) {
+        if self.reaped {
             return;
         }
         #[cfg(unix)]
         {
-            let pid = rustix::process::Pid::from_child(&s.child);
+            let pid = rustix::process::Pid::from_child(&self.child);
             let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
         }
-        let _ = s.child.kill();
+        let _ = self.child.kill();
     }
 
     /// Kill the group, then wait for the plugin; its exit status. The group
     /// is killed first, while the unreaped plugin still holds its id, so no
     /// process it started outlives it in the group.
-    fn reap(&self) -> std::io::Result<std::process::ExitStatus> {
+    fn reap(&mut self) -> std::io::Result<std::process::ExitStatus> {
         self.kill();
-        let mut s = lock(&self.0);
-        let status = s.child.wait();
-        s.reaped = true;
+        let status = self.child.wait();
+        self.reaped = true;
         status
     }
 
     /// Whether the plugin has exited, without reaping it on Unix.
-    fn exited(&self) -> bool {
-        #[cfg(unix)]
-        let s = lock(&self.0);
-        #[cfg(not(unix))]
-        let mut s = lock(&self.0);
-        if s.reaped {
+    fn exited(&mut self) -> bool {
+        if self.reaped {
             return true;
         }
         #[cfg(unix)]
         {
             use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
-            let pid = Pid::from_child(&s.child);
+            let pid = Pid::from_child(&self.child);
             let opts = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
             matches!(waitid(WaitId::Pid(pid), opts), Ok(Some(_)) | Err(_))
         }
         #[cfg(not(unix))]
         {
-            let gone = !matches!(s.child.try_wait(), Ok(None));
-            s.reaped |= gone;
+            let gone = !matches!(self.child.try_wait(), Ok(None));
+            self.reaped |= gone;
             gone
         }
     }
-}
-
-/// What the writer thread writes.
-enum Job {
-    /// One encoded message.
-    Message(Vec<u8>),
-    /// Input, as chunks and an end.
-    Input(Arc<[u8]>),
 }
 
 /// When a request must be done by: its budget grows with the output
@@ -168,74 +142,13 @@ impl Deadline {
     }
 }
 
-/// A running plugin.
+/// A running plugin: it owns the plugin's process and pipes.
 pub struct Plugin {
-    proc: Arc<Proc>,
-    jobs: Sender<Job>,
-    written: Receiver<Result<()>>,
-    pending: usize,
-    messages: Receiver<Result<Vec<u8>>>,
-    stderr: Arc<Mutex<Vec<u8>>>,
-    stderr_done: Receiver<()>,
+    proc: Proc,
+    pipes: Pipes,
     hello: PluginHello,
     limits: PluginLimits,
     stopped: bool,
-}
-
-/// Keeps the first `max` octets written to it and drops the rest.
-struct Capped<'a> {
-    kept: &'a Mutex<Vec<u8>>,
-    max: usize,
-}
-
-impl Write for Capped<'_> {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        let mut k = lock(self.kept);
-        let room = self.max.saturating_sub(k.len());
-        k.extend_from_slice(&buf[..buf.len().min(room)]);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-fn write_job(stdin: &mut ChildStdin, job: Job) -> Result<()> {
-    match job {
-        Job::Message(m) => {
-            stdin.write_all(&m)?;
-            stdin.flush()?;
-            Ok(())
-        }
-        Job::Input(input) => {
-            for c in input.chunks(MAX_CHUNK) {
-                frame::write(stdin, &Data::Chunk(octets(c)?))?;
-            }
-            frame::write(stdin, &Data::End(Null))
-        }
-    }
-}
-
-fn writer(mut stdin: ChildStdin, jobs: Receiver<Job>, written: Sender<Result<()>>) {
-    for job in jobs {
-        let r = write_job(&mut stdin, job);
-        let ok = r.is_ok();
-        let _ = written.send(r);
-        if !ok {
-            return;
-        }
-    }
-}
-
-fn reader(mut stdout: ChildStdout, messages: SyncSender<Result<Vec<u8>>>) {
-    loop {
-        let m = frame::read_message(&mut stdout);
-        let failed = m.is_err();
-        if messages.send(m).is_err() || failed {
-            return;
-        }
-    }
 }
 
 /// The error for an answer that isn't the one expected: the plugin's own
@@ -298,53 +211,26 @@ impl Plugin {
     /// When it can't be started, or its hello breaks the protocol, comes too
     /// late or doesn't come; the plugin is then stopped.
     pub fn start(program: &Path, args: &[&OsStr], limits: PluginLimits) -> Result<Self> {
-        let mut cmd = Command::new(program);
-        cmd.args(args)
-            .env_clear()
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
         if !program.is_absolute() {
             return Err(Self::refuse("a plugin is started by its absolute path"));
         }
-        cmd.current_dir(program.parent().unwrap_or(program));
+        let mut cmd = Command::new(program);
+        cmd.args(args)
+            .env_clear()
+            .current_dir(program.parent().unwrap_or(program));
         // Under coverage only, so a plugin built from this workspace writes
         // its profile where the rest goes.
         #[cfg(coverage_nightly)]
         cmd.envs(std::env::var_os("LLVM_PROFILE_FILE").map(|p| ("LLVM_PROFILE_FILE", p)));
         #[cfg(unix)]
         std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
-        let mut child = cmd.spawn()?;
-        // All three are piped above.
-        let stdin = child.stdin.take().expect("piped");
-        let stdout = child.stdout.take().expect("piped");
-        let err = child.stderr.take().expect("piped");
-        let proc = Arc::new(Proc(Mutex::new(ChildState {
-            child,
-            reaped: false,
-        })));
-        let (jobs, job_rx) = channel();
-        let (written_tx, written) = channel();
-        let (msg_tx, messages) = sync_channel(READ_AHEAD);
-        let (err_tx, stderr_done) = channel();
-        let stderr = Arc::new(Mutex::new(Vec::new()));
-        std::thread::spawn(move || writer(stdin, job_rx, written_tx));
-        std::thread::spawn(move || reader(stdout, msg_tx));
-        let kept = Arc::clone(&stderr);
-        let max = limits.max_stderr;
-        std::thread::spawn(move || {
-            let mut e = err;
-            let _ = std::io::copy(&mut e, &mut Capped { kept: &kept, max });
-            let _ = err_tx.send(());
-        });
+        let (child, pipes) = Pipes::spawn(cmd, limits.max_stderr)?;
         let mut p = Self {
-            proc,
-            jobs,
-            written,
-            pending: 0,
-            messages,
-            stderr,
-            stderr_done,
+            proc: Proc {
+                child,
+                reaped: false,
+            },
+            pipes,
             hello: PluginHello {
                 version: 0,
                 implementation: String::new(),
@@ -355,7 +241,7 @@ impl Plugin {
         };
         #[cfg(target_os = "linux")]
         {
-            let pid = rustix::process::Pid::from_child(&lock(&p.proc.0).child);
+            let pid = rustix::process::Pid::from_child(&p.proc.child);
             let limit = rustix::process::Rlimit {
                 current: Some(limits.max_memory),
                 maximum: Some(limits.max_memory),
@@ -370,7 +256,7 @@ impl Plugin {
         let mut hello = None;
         p.run(&mut |p| {
             let d = Deadline::new(0);
-            p.send(Job::Message(encode(&host)?))?;
+            p.send(encode(&host)?)?;
             let m = p.recv(&d)?;
             let h = PluginHello::from_der(&m).map_err(|e| {
                 Error::protocol(format!("the plugin's hello is not DER of its type: {e}"))
@@ -404,8 +290,14 @@ impl Plugin {
             .map_or_else(|e| e.to_string(), |st| st.to_string());
         // The rest of standard error, unless a process the plugin started
         // still holds the pipe.
-        let _ = self.stderr_done.recv_timeout(self.limits.exit_grace);
-        let stderr = std::mem::take(&mut *lock(&self.stderr));
+        let until = Instant::now().checked_add(self.limits.exit_grace);
+        while !self.pipes.stderr_closed() {
+            let left = until.map(|u| u.saturating_duration_since(Instant::now()));
+            if left.is_some_and(|l| l.is_zero()) || self.pipes.turn(false, None, left).is_err() {
+                break;
+            }
+        }
+        let stderr = self.pipes.take_stderr();
         let e = if let ErrorKind::Exited(m) = e.kind() {
             Error::new(ErrorKind::Exited(format!("{m}; {status}")))
         } else {
@@ -427,28 +319,30 @@ impl Plugin {
         }
     }
 
-    /// Hand `job` to the writer thread.
-    fn send(&mut self, job: Job) -> Result<()> {
-        let r = self.jobs.send(job);
-        self.pending += usize::from(r.is_ok());
-        r.map_err(|_| Error::new(ErrorKind::Exited("it stopped reading".into())))
+    /// Queue an encoded message.
+    fn send(&mut self, msg: Vec<u8>) -> Result<()> {
+        if self.pipes.stdin_broken() {
+            return Err(Error::new(ErrorKind::Exited("it stopped reading".into())));
+        }
+        self.pipes.io.out.message(msg);
+        Ok(())
     }
 
-    /// The next message from the plugin, by the deadline.
-    fn recv(&self, d: &Deadline) -> Result<Vec<u8>> {
-        let r = match d.left(&self.limits) {
-            Some(left) => self.messages.recv_timeout(left),
-            None => self
-                .messages
-                .recv()
-                .map_err(|_| RecvTimeoutError::Disconnected),
-        };
-        match r {
-            Ok(m) => m,
-            Err(RecvTimeoutError::Timeout) => Err(self.timed_out(d)),
-            Err(RecvTimeoutError::Disconnected) => {
-                Err(Error::new(ErrorKind::Exited("it closed its output".into())))
+    /// The next message from the plugin, by the deadline; what is queued is
+    /// written meanwhile.
+    fn recv(&mut self, d: &Deadline) -> Result<Vec<u8>> {
+        loop {
+            if let Some(m) = self.pipes.message()? {
+                return Ok(m);
             }
+            if self.pipes.stdout_closed() {
+                return Err(Error::new(ErrorKind::Exited("it closed its output".into())));
+            }
+            let left = d.left(&self.limits);
+            if left.is_some_and(|l| l.is_zero()) {
+                return Err(self.timed_out(d));
+            }
+            self.pipes.turn(true, None, left)?;
         }
     }
 
@@ -456,33 +350,25 @@ impl Plugin {
         Error::new(ErrorKind::TimedOut(self.limits.budget(d.octets)))
     }
 
-    /// Wait, by the deadline, until everything sent has been written: a
-    /// plugin reads all of a request before it answers.
+    /// Write, by the deadline, everything queued: a plugin reads all of a
+    /// request before it answers.
     fn written(&mut self, d: &Deadline) -> Result<()> {
-        while self.pending > 0 {
-            let r = match d.left(&self.limits) {
-                Some(left) => self.written.recv_timeout(left),
-                None => self
-                    .written
-                    .recv()
-                    .map_err(|_| RecvTimeoutError::Disconnected),
-            };
-            match r {
-                Ok(Ok(())) => self.pending -= 1,
-                Ok(Err(_)) | Err(RecvTimeoutError::Disconnected) => {
-                    return Err(Error::protocol("the plugin stopped reading its input"));
-                }
-                Err(RecvTimeoutError::Timeout) => {
-                    return Err(Error::protocol(
-                        "the plugin answered before it read all its input",
-                    ));
-                }
+        while !self.pipes.io.out.is_empty() {
+            if self.pipes.stdin_broken() {
+                return Err(Error::protocol("the plugin stopped reading its input"));
             }
+            let left = d.left(&self.limits);
+            if left.is_some_and(|l| l.is_zero()) {
+                return Err(Error::protocol(
+                    "the plugin answered before it read all its input",
+                ));
+            }
+            self.pipes.turn(false, None, left)?;
         }
         Ok(())
     }
 
-    fn answer(&self, d: &Deadline) -> Result<Answer> {
+    fn answer(&mut self, d: &Deadline) -> Result<Answer> {
         let m = self.recv(d)?;
         let a = Answer::from_der(&m).map_err(|e| {
             Error::protocol(format!("the plugin's answer is not DER of its type: {e}"))
@@ -492,7 +378,7 @@ impl Plugin {
     }
 
     /// Read output up to its end; the deadline grows with what arrives.
-    fn output(&self, d: &mut Deadline, limit: u64, exact: bool) -> Result<Vec<u8>> {
+    fn output(&mut self, d: &mut Deadline, limit: u64, exact: bool) -> Result<Vec<u8>> {
         let mut data = Vec::new();
         loop {
             let m = self.recv(d)?;
@@ -531,7 +417,7 @@ impl Plugin {
         let mut got = None;
         self.run(&mut |p| {
             let d = Deadline::new(0);
-            p.send(Job::Message(msg.clone()))?;
+            p.send(msg.clone())?;
             let a = p.answer(&d)?;
             p.written(&d)?;
             got = Some(a);
@@ -608,8 +494,8 @@ impl Plugin {
         let mut got = None;
         self.run(&mut |p| {
             let mut d = Deadline::new(input.len() as u64);
-            p.send(Job::Message(msg.clone()))?;
-            p.send(Job::Input(Arc::clone(&input)))?;
+            p.send(msg.clone())?;
+            p.pipes.io.out.input(Arc::clone(&input));
             let r = match p.answer(&d)? {
                 Answer::Start(params) if exact && !params.as_bytes().is_empty() => {
                     Err(Error::protocol("an inverse's start carries params"))
@@ -694,13 +580,17 @@ impl Plugin {
         let mut success = false;
         self.run(&mut |p| {
             let d = Deadline::new(0);
-            p.send(Job::Message(encode(&Request::Bye(Null))?))?;
+            p.send(encode(&Request::Bye(Null))?)?;
             p.written(&d)?;
             while !p.proc.exited() {
-                if d.left(&p.limits).is_some_and(|l| l.is_zero()) {
+                let left = d.left(&p.limits);
+                if left.is_some_and(|l| l.is_zero()) {
                     return Err(p.timed_out(&d));
                 }
-                std::thread::sleep(EXIT_POLL);
+                // Standard error is read meanwhile. Where the system can't
+                // wake the loop when the plugin exits, it looks again soon.
+                let wait = left.map_or(EXIT_POLL, |l| l.min(EXIT_POLL));
+                p.pipes.turn(false, Some(&p.proc.child), Some(wait))?;
             }
             success = p.proc.reap().is_ok_and(|st| st.success());
             Ok(())
@@ -712,12 +602,6 @@ impl Plugin {
             Err(self.fail(Error::new(ErrorKind::Exited("after bye".into()))))
         }
     }
-}
-
-fn encode(msg: &impl Encode) -> Result<Vec<u8>> {
-    let mut out = Vec::new();
-    frame::write(&mut out, msg)?;
-    Ok(out)
 }
 
 impl std::fmt::Debug for Plugin {
@@ -738,6 +622,7 @@ impl Drop for Plugin {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use der::Encode;
 
     #[test]
     fn the_budget_counts_whole_mib_and_never_overflows() {
@@ -782,19 +667,6 @@ mod tests {
         assert!(e.to_string().contains("past its output limit"), "{e}");
         let e = read_output(&mut &[][..], 2, false).expect_err("closed");
         assert!(matches!(e.kind(), ErrorKind::Exited(_)));
-    }
-
-    #[test]
-    fn standard_error_is_kept_up_to_its_limit() {
-        let kept = Mutex::new(Vec::new());
-        let mut c = Capped {
-            kept: &kept,
-            max: 4,
-        };
-        assert_eq!(c.write(b"abc").expect("w"), 3);
-        assert_eq!(c.write(b"def").expect("w"), 3);
-        c.flush().expect("flush");
-        assert_eq!(*lock(&kept), b"abcd");
     }
 
     #[test]

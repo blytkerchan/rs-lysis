@@ -971,8 +971,17 @@ version = "0.0.0"
 dependencies = [
  "cucumber",
  "der",
+ "lysis-spawn",
  "rustix",
  "tokio",
+]
+
+[[package]]
+name = "lysis-spawn"
+version = "0.0.0"
+dependencies = [
+ "rustix",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]

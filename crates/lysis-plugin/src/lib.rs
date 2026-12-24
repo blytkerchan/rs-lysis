@@ -16,6 +16,7 @@
 pub mod error;
 pub mod frame;
 pub mod host;
+mod pipes;
 pub mod proto;
 pub mod serve;
 

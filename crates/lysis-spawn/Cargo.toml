@@ -1,0 +1,23 @@
+[package]
+name = "lysis-spawn"
+description = "The plugin host's loop over a child's pipes, one module per platform: poll on Unix, overlapped I/O and WaitForMultipleObjects on Windows (the only unsafe code besides lysis-winacl)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["event", "fs", "process"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Pipes", "Win32_System_Threading"] }
+
+# Not the workspace lints: those forbid unsafe code, which this crate exists
+# to hold. The rest match the workspace.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(coverage_nightly)"] }
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

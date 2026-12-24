@@ -8,10 +8,15 @@ Claude Code session must do.
 
 ## Unsafe code
 
-The workspace forbids `unsafe`. The one exception is `crates/lysis-winacl`,
-the Windows half of the config file's permission check, which needs the
-Win32 security API. Keep it there, small, with a `// SAFETY:` comment on
-every block, and don't add `unsafe` anywhere else.
+The workspace forbids `unsafe`, except in these named crates:
+
+- `crates/lysis-winacl`, the Windows half of the config file's permission
+  check, which needs the Win32 security API;
+- `crates/lysis-spawn`, the plugin host's loop over a plugin's pipes, whose
+  Windows module needs overlapped I/O. Its Unix module forbids `unsafe`.
+
+Keep it there, small, with a `// SAFETY:` comment on every block, and don't
+add `unsafe` anywhere else.
 
 ## Every change
 
