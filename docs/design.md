@@ -35,6 +35,11 @@ Planned library API (shape, not final names):
 Planned CLI (thin, one flag per option):
 
 - `lysis create -o out.lys <paths...>`, `lysis list <archive>`, `lysis extract <archive> [-C dir] [paths...]`, `lysis verify <archive>`, `lysis --version`.
+- `lysis rename <archive> OLD NEW` (Ronald, 2026-12-24, on the call; not in the code yet) renames a file, or a folder with everything under it, empty-folder entries included.
+  - It is an append: it writes a new manifest in which the paths are changed and every file still points at the same contents and blobs, so nothing is decompressed or compressed again and the archive grows only by the manifest. The previous manifest stays in the file, as with any append.
+  - `NEW` follows the usual path rules, and the result must pass the same checks a writer's manifest does: Lysis refuses a `NEW` that already exists, a rename of a folder into itself, and a result that would collide on extract (a file under a file's path, or two names that differ only by case, which the writer refuses too).
+  - It is signed like any other append: `--sign` as for `create` and `append`, and once an archive is signed, a rename must be signed as well.
+  - On an encrypted archive it needs a recipient key or password that opens the current epoch, because the manifest is sealed and its paths and keyed digests can only be read and rewritten with that epoch's content key; the new manifest is sealed in the same epoch. With only an encapsulation key there is nothing it can read, so it is refused.
 - In the code (2026-12-24):
   - `create` takes `-C dir` to read the paths relative to `dir`, as tar does. It writes the archive to a temp file beside it and moves it into place only once it has been read back. It never replaces an existing archive. The paths must be relative and stay inside the current folder (or `-C`).
   - Folders are walked in name order. Symbolic links, devices and names the format refuses (not NFC, for example) are skipped, and each one is named on stderr. Today the code skips empty folders. They are to be kept (Ronald, 2026-12-24, on the call; plan step 9): a folder with no file under it gets an entry of its own in the manifest's `emptyFolders`, so extract gives back the same tree. A folder whose only contents were skipped (a symbolic link, say) counts as empty.
