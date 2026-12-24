@@ -219,6 +219,7 @@ dependencies = [
  "der",
  "liblzma",
  "liblzma-sys",
+ "rustix",
  "sha2",
  "sha3",
  "tempfile",

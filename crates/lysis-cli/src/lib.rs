@@ -174,12 +174,20 @@ fn create(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Done {
-    let found = files::collect_in(base, paths).map_err(usage)?;
+    let found = files::collect_in(base, paths).map_err(|e| match e {
+        lysis::Error::Usage(_) => usage(e),
+        _ => failed(e),
+    })?;
     if output.exists() {
         return Err(failed(format!("{} already exists", output.display())));
     }
     for (path, why) in &found.skipped {
         writeln!(err, "lysis: skipped {}: {why}", path.display()).map_err(failed)?;
+    }
+    if found.files.is_empty() {
+        return Err(failed(
+            "nothing to archive: no regular files under those paths",
+        ));
     }
     let folder = match output.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
@@ -194,6 +202,7 @@ fn create(
             .map_err(|e| failed(format!("{}: {e}", f.path.display())))?;
     }
     let (tmp, report) = writer.finish().map_err(failed)?;
+    tmp.as_file().sync_all().map_err(failed)?;
     let size = tmp.as_file().metadata().map_err(failed)?.len();
     tmp.persist_noclobber(output)
         .map_err(|e| failed(format!("{}: {}", output.display(), e.error)))?;
@@ -427,9 +436,16 @@ mod tests {
         assert!(err.contains("relative"), "{err}");
         let (code, _, err) = lysis(&["create", "-o", &p(&out), "-C", &p(d.path()), "missing"]);
         assert_eq!(code, USAGE, "{err}");
+        let (code, _, err) = lysis(&["create", "-o", &p(&out), "-C", &p(d.path()), "in/empty"]);
+        assert_eq!(code, 0, "{err}");
+        fs::remove_file(&out).expect("rm");
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink("a.txt", d.path().join("in/link")).expect("link");
+            let (code, _, err) = lysis(&["create", "-o", &p(&out), "-C", &p(d.path()), "in/link"]);
+            assert_eq!(code, FAILED, "{err}");
+            assert!(err.contains("nothing to archive"), "{err}");
+            assert!(!out.exists());
             let (code, msg, err) =
                 lysis(&fast(&["create", "-o", &p(&out), "-C", &p(d.path()), "in"]));
             assert_eq!(code, 0, "{err}");

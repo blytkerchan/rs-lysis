@@ -508,16 +508,12 @@ fn raise_refused(spec: &LimitSpec, v: u64, path: &Path) -> String {
 
 /// The config file's settings, or `None` when the default file is missing.
 fn read_file(cp: &ConfigPath) -> Result<Option<FileSettings>, String> {
-    let shown = cp.path.display();
-    let text = match std::fs::read_to_string(&cp.path) {
-        Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !cp.named => return Ok(None),
-        Err(e) => return Err(format!("{shown}: {e}")),
+    let Some(text) = crate::perm::read_config(&cp.path, cp.named)? else {
+        return Ok(None);
     };
-    crate::perm::check_config_file(&cp.path)?;
     serde_saphyr::from_str(&text)
         .map(Some)
-        .map_err(|e| format!("{shown}: {e}"))
+        .map_err(|e| format!("{}: {e}", cp.path.display()))
 }
 
 #[cfg(test)]
@@ -719,6 +715,18 @@ mod tests {
         };
         let e = Settings::resolve(&raised, &env).expect_err("ceiling");
         assert!(e.contains("ceiling"), "{e}");
+    }
+
+    #[test]
+    fn a_file_that_raises_a_limit_is_refused_even_when_a_flag_sets_it() {
+        let home = tempfile::tempdir().expect("home");
+        config(home.path(), "max-manifest: 2GiB\n");
+        let args = SettingArgs {
+            max_manifest: Some(2 << 30),
+            ..SettingArgs::default()
+        };
+        let e = Settings::resolve(&args, &env_with_home(home.path())).expect_err("file");
+        assert!(e.contains("only lower"), "{e}");
     }
 
     #[test]

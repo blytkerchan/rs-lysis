@@ -20,6 +20,10 @@ liblzma.workspace = true
 # Only so the build script can read the bundled xz version (DEP_LZMA_INCLUDE).
 liblzma-sys.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+# Extract walks folders relative to open handles, never through a link.
+rustix = { workspace = true, features = ["fs"] }
+
 [dev-dependencies]
 proptest.workspace = true
 cucumber.workspace = true

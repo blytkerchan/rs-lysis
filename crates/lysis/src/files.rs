@@ -100,7 +100,9 @@ pub fn collect_in(base: &Path, roots: &[PathBuf]) -> Result<Collected> {
 fn walk(path: &Path, name: String, meta: &fs::Metadata, found: &mut Collected) -> Result<()> {
     let kind = meta.file_type();
     if kind.is_dir() {
-        let mut children: Vec<_> = fs::read_dir(path)?.collect::<std::io::Result<_>>()?;
+        let mut children: Vec<_> = fs::read_dir(path)
+            .and_then(Iterator::collect::<std::io::Result<_>>)
+            .map_err(|e| at(path, &e))?;
         children.sort_by_key(fs::DirEntry::file_name);
         for child in children {
             let child_path = child.path();
@@ -115,7 +117,7 @@ fn walk(path: &Path, name: String, meta: &fs::Metadata, found: &mut Collected) -
             } else {
                 format!("{name}/{child_name}")
             };
-            let child_meta = fs::symlink_metadata(&child_path)?;
+            let child_meta = fs::symlink_metadata(&child_path).map_err(|e| at(&child_path, &e))?;
             walk(&child_path, full, &child_meta, found)?;
         }
         return Ok(());
@@ -142,6 +144,14 @@ fn walk(path: &Path, name: String, meta: &fs::Metadata, found: &mut Collected) -
         },
     });
     Ok(())
+}
+
+/// An I/O error that names the path.
+fn at(path: &Path, e: &std::io::Error) -> Error {
+    Error::Io(std::io::Error::new(
+        e.kind(),
+        format!("{}: {e}", path.display()),
+    ))
 }
 
 #[cfg(unix)]
@@ -193,18 +203,28 @@ impl<R: std::io::Read + std::io::Seek> Extract for ArchiveReader<R> {
 impl<R: std::io::Read + std::io::Seek> ArchiveReader<R> {
     /// Extract files into `dir`, which is created if needed.
     ///
-    /// Every destination is checked before anything is written: none may
-    /// exist (unless `opts.overwrite`), and no folder on the way may be a
-    /// symbolic link or a file. Each file then goes to a temp file in its
-    /// folder and is moved into place once it has been checked, with its
-    /// modification time, and its permission bits without setuid, setgid
-    /// or sticky.
+    /// First every destination is checked: no two may collide (a file and a
+    /// folder of the same name, or, on macOS and Windows, names that differ
+    /// only in case), none may exist unless `opts.overwrite`, and no folder
+    /// on the way may be a symbolic link or a file. Then every file is
+    /// decoded into a temp file in its folder and checked. Only when all of
+    /// them are does any move into place; if one fails, the temp files and
+    /// the folders this call made are removed. Each file gets its
+    /// modification time and its permission bits, without setuid, setgid,
+    /// sticky, or group and other write.
+    ///
+    /// On Unix the folders are walked relative to open handles and never
+    /// through a symbolic link, so another user who can write in `dir`
+    /// can't redirect a file elsewhere while the extract runs. On Windows
+    /// the walk is by path and checked again just before each move.
     ///
     /// # Errors
     /// `Usage` when a requested path isn't in the archive or a destination
     /// is in the way, the reader's errors for a damaged archive, and `Io`.
     pub fn extract_to(&mut self, dir: &Path, opts: &ExtractOptions) -> Result<ExtractReport> {
-        extract_to(self, dir, opts)
+        fs::create_dir_all(dir)?;
+        let mut place = imp::Place::open(dir)?;
+        extract_to(self, &mut place, dir, opts)
     }
 }
 
@@ -228,11 +248,52 @@ fn under(path: &str, wanted: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
+/// Refuse paths that would land on the same file: one that is a folder of
+/// another (`a` and `a/b`), and with `fold_case`, names that differ only in
+/// case, which macOS and Windows file systems treat as one.
+fn collisions(paths: &[&str], fold_case: bool) -> Result<()> {
+    let mut keys: Vec<(String, &str)> = paths
+        .iter()
+        .map(|p| {
+            (
+                if fold_case {
+                    p.to_lowercase()
+                } else {
+                    (*p).to_owned()
+                },
+                *p,
+            )
+        })
+        .collect();
+    keys.sort();
+    for w in keys.windows(2) {
+        if w[0].0 == w[1].0 {
+            return Err(Error::Usage(format!(
+                "{:?} and {:?} would be the same file here",
+                w[0].1, w[1].1
+            )));
+        }
+    }
+    for (key, path) in &keys {
+        let folder = format!("{key}/");
+        let at = keys.partition_point(|(k, _)| k.as_str() < folder.as_str());
+        if let Some((k, other)) = keys.get(at)
+            && k.starts_with(&folder)
+        {
+            return Err(Error::Usage(format!(
+                "the archive has both a file {path:?} and {other:?} under it"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Names Windows can't create, or would read as a device.
 fn windows_refuses(component: &str) -> bool {
-    const DEVICES: [&str; 22] = [
-        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
-        "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    const DEVICES: [&str; 32] = [
+        "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "COM0", "COM1", "COM2", "COM3", "COM4",
+        "COM5", "COM6", "COM7", "COM8", "COM9", "COM¹", "COM²", "COM³", "LPT0", "LPT1", "LPT2",
+        "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9", "LPT¹", "LPT²", "LPT³",
     ];
     let stem = component.split('.').next().unwrap_or(component).trim_end();
     component.ends_with(['.', ' '])
@@ -240,7 +301,7 @@ fn windows_refuses(component: &str) -> bool {
         || DEVICES.iter().any(|d| d.eq_ignore_ascii_case(stem))
 }
 
-fn destination(dir: &Path, path: &str, overwrite: bool, windows: bool) -> Result<PathBuf> {
+fn destination(dir: &Path, path: &str, overwrite: bool, windows: bool) -> Result<()> {
     let parts: Vec<&str> = path.split('/').collect();
     if windows && parts.iter().any(|c| windows_refuses(c)) {
         return Err(Error::Usage(format!(
@@ -255,9 +316,9 @@ fn destination(dir: &Path, path: &str, overwrite: bool, windows: bool) -> Result
             continue;
         };
         let in_the_way = if meta.file_type().is_symlink() && !last {
-            Some("is a symbolic link; lysis doesn't extract through one")
+            Some(SYMLINK)
         } else if !last && !meta.is_dir() {
-            Some("is a file, but the archive has files under it")
+            Some(FILE_IN_THE_WAY)
         } else if last && meta.is_dir() {
             Some("is a folder")
         } else if last && !overwrite {
@@ -269,11 +330,27 @@ fn destination(dir: &Path, path: &str, overwrite: bool, windows: bool) -> Result
             return Err(Error::Usage(format!("{} {why}", at.display())));
         }
     }
-    Ok(at)
+    Ok(())
+}
+
+const SYMLINK: &str = "is a symbolic link; lysis doesn't extract through one";
+const FILE_IN_THE_WAY: &str = "is a file, but the archive has files under it";
+
+/// Where extracted files go: made in a folder as temp files, then moved into
+/// place, or all removed.
+trait Staging {
+    /// A new temp file in the folder `dirs` (made as needed, never through
+    /// a symbolic link), and its slot for [`Self::commit`].
+    fn stage(&mut self, dirs: &[&str]) -> Result<(fs::File, usize)>;
+    /// Move the temp file in `slot` to `name` in its folder.
+    fn commit(&mut self, slot: usize, name: &str, overwrite: bool) -> Result<()>;
+    /// Remove every temp file not yet moved, and the folders this made.
+    fn abandon(&mut self);
 }
 
 fn extract_to(
     reader: &mut dyn Extract,
+    place: &mut dyn Staging,
     dir: &Path,
     opts: &ExtractOptions,
 ) -> Result<ExtractReport> {
@@ -281,26 +358,40 @@ fn extract_to(
         .into_iter()
         .cloned()
         .collect();
-    let targets = entries
-        .iter()
-        .map(|e| destination(dir, &e.path, opts.overwrite, cfg!(windows)))
-        .collect::<Result<Vec<_>>>()?;
+    let paths: Vec<&str> = entries.iter().map(|e| e.path.as_str()).collect();
+    collisions(&paths, cfg!(any(windows, target_os = "macos")))?;
+    for p in &paths {
+        destination(dir, p, opts.overwrite, cfg!(windows))?;
+    }
+    let result = stage_and_commit(reader, place, &entries, opts.overwrite);
+    if result.is_err() {
+        place.abandon();
+    }
+    result
+}
+
+fn stage_and_commit(
+    reader: &mut dyn Extract,
+    place: &mut dyn Staging,
+    entries: &[FileEntry],
+    overwrite: bool,
+) -> Result<ExtractReport> {
     let mut report = ExtractReport::default();
-    for (entry, target) in entries.iter().zip(&targets) {
-        let parent = target.parent().unwrap_or(dir);
-        fs::create_dir_all(parent)?;
-        let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
-        report.bytes += reader.extract(&entry.path, tmp.as_file_mut())?;
+    let mut staged = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let mut parts: Vec<&str> = entry.path.split('/').collect();
+        let name = parts.pop().unwrap_or_default();
+        let (mut file, slot) = place.stage(&parts)?;
+        report.bytes += reader.extract(&entry.path, &mut file)?;
         if let Some(t) = entry.modified {
-            tmp.as_file().set_modified(t.to_system_time())?;
+            file.set_modified(t.to_system_time())?;
         }
-        set_mode(tmp.as_file(), entry.mode)?;
-        let placed = if opts.overwrite {
-            tmp.persist(target).map(drop)
-        } else {
-            tmp.persist_noclobber(target).map(drop)
-        };
-        placed.map_err(|e| Error::Io(e.error))?;
+        set_mode(&file, entry.mode)?;
+        file.sync_all()?;
+        staged.push((slot, name));
+    }
+    for (slot, name) in staged {
+        place.commit(slot, name, overwrite)?;
         report.files += 1;
     }
     Ok(report)
@@ -310,7 +401,7 @@ fn extract_to(
 fn set_mode(file: &fs::File, mode: Option<u32>) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     if let Some(m) = mode {
-        file.set_permissions(fs::Permissions::from_mode(m & 0o777))?;
+        file.set_permissions(fs::Permissions::from_mode(m & 0o755))?;
     }
     Ok(())
 }
@@ -318,6 +409,274 @@ fn set_mode(file: &fs::File, mode: Option<u32>) -> Result<()> {
 #[cfg(not(unix))]
 fn set_mode(_file: &fs::File, _mode: Option<u32>) -> Result<()> {
     Ok(())
+}
+
+/// A temp file name no other run is likely to pick.
+fn temp_name() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+    format!(
+        ".lysis-{}-{}-{nanos:08x}.part",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+#[cfg(unix)]
+mod imp {
+    use std::fs::File;
+    use std::os::fd::OwnedFd;
+    use std::path::{Path, PathBuf};
+
+    use rustix::fs::{AtFlags, Mode, OFlags, mkdirat, openat, renameat, statat, unlinkat};
+    use rustix::io::Errno;
+
+    use super::{FILE_IN_THE_WAY, SYMLINK, Staging, temp_name};
+    use crate::error::{Error, Result};
+
+    /// Folders are opened one at a time from `root` with `O_NOFOLLOW`, so
+    /// a symbolic link anywhere below `root` stops the walk.
+    pub struct Place {
+        root: OwnedFd,
+        root_path: PathBuf,
+        /// Temp files not yet moved: their folder and name.
+        staged: Vec<Option<(Vec<String>, String)>>,
+        /// Folders this made, in the order made.
+        made: Vec<Vec<String>>,
+    }
+
+    fn strs(v: &[String]) -> Vec<&str> {
+        v.iter().map(String::as_str).collect()
+    }
+
+    fn io(e: Errno) -> Error {
+        Error::Io(e.into())
+    }
+
+    impl Place {
+        pub fn open(dir: &Path) -> Result<Self> {
+            let root = rustix::fs::open(
+                dir,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(io)?;
+            Ok(Self {
+                root,
+                root_path: dir.to_owned(),
+                staged: Vec::new(),
+                made: Vec::new(),
+            })
+        }
+
+        fn shown(&self, dirs: &[&str]) -> String {
+            let mut p = self.root_path.clone();
+            p.extend(dirs);
+            p.display().to_string()
+        }
+
+        /// The folder `dirs` below the root, made if `make`.
+        fn descend(&mut self, dirs: &[&str], make: bool) -> Result<OwnedFd> {
+            let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+            let mut at = openat(&self.root, ".", flags, Mode::empty()).map_err(io)?;
+            for (i, &d) in dirs.iter().enumerate() {
+                let next = match openat(&at, d, flags, Mode::empty()) {
+                    Err(Errno::NOENT) if make => {
+                        match mkdirat(&at, d, Mode::from_raw_mode(0o777)) {
+                            Ok(()) => self
+                                .made
+                                .push(dirs[..=i].iter().map(|s| (*s).to_owned()).collect()),
+                            Err(Errno::EXIST) => {}
+                            Err(e) => return Err(io(e)),
+                        }
+                        openat(&at, d, flags, Mode::empty())
+                    }
+                    other => other,
+                };
+                at = match next {
+                    Ok(fd) => fd,
+                    Err(Errno::LOOP | Errno::NOTDIR) => {
+                        let link = statat(&at, d, AtFlags::SYMLINK_NOFOLLOW)
+                            .is_ok_and(|st| st.st_mode & 0o170_000 == 0o120_000);
+                        let why = if link { SYMLINK } else { FILE_IN_THE_WAY };
+                        return Err(Error::Usage(format!("{} {why}", self.shown(&dirs[..=i]))));
+                    }
+                    Err(e) => return Err(io(e)),
+                };
+            }
+            Ok(at)
+        }
+    }
+
+    impl Staging for Place {
+        fn stage(&mut self, dirs: &[&str]) -> Result<(File, usize)> {
+            let at = self.descend(dirs, true)?;
+            let flags =
+                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+            loop {
+                let name = temp_name();
+                match openat(&at, name.as_str(), flags, Mode::from_raw_mode(0o600)) {
+                    Ok(fd) => {
+                        self.staged
+                            .push(Some((dirs.iter().map(|s| (*s).to_owned()).collect(), name)));
+                        return Ok((File::from(fd), self.staged.len() - 1));
+                    }
+                    Err(Errno::EXIST) => {}
+                    Err(e) => return Err(io(e)),
+                }
+            }
+        }
+
+        fn commit(&mut self, slot: usize, name: &str, overwrite: bool) -> Result<()> {
+            let Some((dirs, temp)) = self.staged.get_mut(slot).and_then(Option::take) else {
+                return Err(Error::Usage("nothing staged in that slot".into()));
+            };
+            let at = self.descend(&strs(&dirs), false)?;
+            let moved = if overwrite {
+                renameat(&at, temp.as_str(), &at, name)
+            } else {
+                rename_noreplace(&at, &temp, name)
+            };
+            moved.map_err(|e| {
+                let _ = unlinkat(&at, temp.as_str(), AtFlags::empty());
+                let mut shown = strs(&dirs);
+                shown.push(name);
+                if e == Errno::EXIST {
+                    Error::Usage(format!(
+                        "{} already exists (--overwrite replaces it)",
+                        self.shown(&shown)
+                    ))
+                } else {
+                    io(e)
+                }
+            })
+        }
+
+        fn abandon(&mut self) {
+            for (dirs, temp) in std::mem::take(&mut self.staged).into_iter().flatten() {
+                if let Ok(at) = self.descend(&strs(&dirs), false) {
+                    let _ = unlinkat(&at, temp.as_str(), AtFlags::empty());
+                }
+            }
+            for made in std::mem::take(&mut self.made).into_iter().rev() {
+                let (last, parent) = made.split_last().expect("a made folder has a name");
+                if let Ok(at) = self.descend(&strs(parent), false) {
+                    // Fails, and so stays, if anything else is in it.
+                    let _ = unlinkat(&at, last.as_str(), AtFlags::REMOVEDIR);
+                }
+            }
+        }
+    }
+
+    /// Rename without replacing: `renameat2` with `RENAME_NOREPLACE` where
+    /// there is one, else a hard link and an unlink, which fails the same
+    /// way when the name exists.
+    fn rename_noreplace(at: &OwnedFd, temp: &str, name: &str) -> rustix::io::Result<()> {
+        #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+        match rustix::fs::renameat_with(at, temp, at, name, rustix::fs::RenameFlags::NOREPLACE) {
+            Err(Errno::INVAL | Errno::NOSYS) => {}
+            done => return done,
+        }
+        rustix::fs::linkat(at, temp, at, name, AtFlags::empty())?;
+        unlinkat(at, temp, AtFlags::empty())
+    }
+}
+
+#[cfg(not(unix))]
+mod imp {
+    use std::fs::{self, File};
+    use std::path::{Path, PathBuf};
+
+    use tempfile::TempPath;
+
+    use super::{FILE_IN_THE_WAY, SYMLINK, Staging, temp_name};
+    use crate::error::{Error, Result};
+
+    /// Folders are walked by path, each checked for a link before use and
+    /// again before the move.
+    pub struct Place {
+        root: PathBuf,
+        staged: Vec<Option<(Vec<String>, TempPath)>>,
+        made: Vec<PathBuf>,
+    }
+
+    impl Place {
+        pub fn open(dir: &Path) -> Result<Self> {
+            Ok(Self {
+                root: dir.to_owned(),
+                staged: Vec::new(),
+                made: Vec::new(),
+            })
+        }
+
+        fn walk(&mut self, dirs: &[String], make: bool) -> Result<PathBuf> {
+            let mut at = self.root.clone();
+            for d in dirs {
+                at.push(d);
+                match fs::symlink_metadata(&at) {
+                    Ok(m) if m.file_type().is_symlink() => {
+                        return Err(Error::Usage(format!("{} {SYMLINK}", at.display())));
+                    }
+                    Ok(m) if !m.is_dir() => {
+                        return Err(Error::Usage(format!("{} {FILE_IN_THE_WAY}", at.display())));
+                    }
+                    Ok(_) => {}
+                    Err(e) if make && e.kind() == std::io::ErrorKind::NotFound => {
+                        fs::create_dir(&at)?;
+                        self.made.push(at.clone());
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            Ok(at)
+        }
+    }
+
+    impl Staging for Place {
+        fn stage(&mut self, dirs: &[&str]) -> Result<(File, usize)> {
+            let owned: Vec<String> = dirs.iter().map(|s| (*s).to_owned()).collect();
+            let at = self.walk(&owned, true)?;
+            let tmp = tempfile::Builder::new()
+                .prefix(&temp_name())
+                .tempfile_in(&at)?;
+            let (file, path) = tmp.into_parts();
+            self.staged
+                .push(Some((dirs.iter().map(|s| (*s).to_owned()).collect(), path)));
+            Ok((file, self.staged.len() - 1))
+        }
+
+        fn commit(&mut self, slot: usize, name: &str, overwrite: bool) -> Result<()> {
+            let Some((dirs, temp)) = self.staged.get_mut(slot).and_then(Option::take) else {
+                return Err(Error::Usage("nothing staged in that slot".into()));
+            };
+            let target = self.walk(&dirs, false)?.join(name);
+            let moved = if overwrite {
+                temp.persist(&target)
+            } else {
+                temp.persist_noclobber(&target)
+            };
+            moved.map_err(|e| {
+                if e.error.kind() == std::io::ErrorKind::AlreadyExists {
+                    Error::Usage(format!(
+                        "{} already exists (--overwrite replaces it)",
+                        target.display()
+                    ))
+                } else {
+                    Error::Io(e.error)
+                }
+            })
+        }
+
+        fn abandon(&mut self) {
+            self.staged.clear();
+            for made in std::mem::take(&mut self.made).into_iter().rev() {
+                let _ = fs::remove_dir(made);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -408,6 +767,25 @@ mod tests {
         assert_eq!(names, ["a.txt", "sub/b.bin"]);
         let e = collect_in(d.path(), &[PathBuf::from("missing")]).expect_err("missing");
         assert!(e.to_string().contains("missing"), "{e}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_folder_is_named() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tree();
+        let sub = d.path().join("in/sub");
+        fs::set_permissions(&sub, fs::Permissions::from_mode(0o000)).expect("chmod");
+        let result = collect_in(d.path(), &[PathBuf::from("in")]);
+        fs::set_permissions(&sub, fs::Permissions::from_mode(0o755)).expect("chmod");
+        if rustix::process::geteuid().is_root() {
+            return; // root reads it anyway
+        }
+        let e = result.expect_err("unreadable");
+        assert!(
+            matches!(e, Error::Io(_)) && e.to_string().contains("sub"),
+            "{e}"
+        );
     }
 
     #[test]
@@ -588,6 +966,136 @@ mod tests {
                 .is_err()
         );
         assert_eq!(fs::read_dir(out.path()).expect("ls").count(), 0);
+    }
+
+    #[test]
+    fn paths_that_land_on_one_file_are_refused() {
+        collisions(&["a", "ab", "a.b"], false).expect("distinct");
+        let e = collisions(&["a", "a/b"], false).expect_err("folder");
+        assert!(e.to_string().contains("under it"), "{e}");
+        collisions(&["README", "readme"], false).expect("case kept apart");
+        let e = collisions(&["README", "readme"], true).expect_err("case");
+        assert!(e.to_string().contains("same file"), "{e}");
+        assert!(collisions(&["Dir/x", "dir"], true).is_err());
+        collisions(&["Dir/x", "dir"], false).expect("case kept apart");
+    }
+
+    #[test]
+    fn a_file_and_a_folder_of_one_name_write_nothing() {
+        let bytes = archive(&[
+            ("a", b"file", FileMeta::default()),
+            ("a/b", b"under it", FileMeta::default()),
+        ]);
+        let out = tempfile::tempdir().expect("out");
+        let e = reader(bytes)
+            .extract_to(out.path(), &ExtractOptions::default())
+            .expect_err("collide");
+        assert!(e.to_string().contains("under it"), "{e}");
+        assert_eq!(fs::read_dir(out.path()).expect("ls").count(), 0);
+    }
+
+    #[test]
+    fn a_damaged_later_file_leaves_no_earlier_file_or_folder() {
+        let data = vec![9u8; 5000];
+        let mut bytes = archive(&[
+            ("x/first", b"fine", FileMeta::default()),
+            ("y/z/second", &data, FileMeta::default()),
+        ]);
+        let mut c =
+            crate::container::ContainerReader::open(Cursor::new(bytes.clone())).expect("open");
+        let big = c
+            .manifest()
+            .blobs
+            .iter()
+            .map(|b| b.key.clone())
+            .collect::<Vec<_>>();
+        let infos: Vec<_> = big.iter().map(|k| c.blob_info(k).expect("info")).collect();
+        let at = infos
+            .iter()
+            .find(|i| i.decoded_size == 5000)
+            .map(|i| usize::try_from(i.payload_offset).expect("small"))
+            .expect("the big blob");
+        bytes[at] ^= 0x55;
+        let out = tempfile::tempdir().expect("out");
+        fs::create_dir(out.path().join("y")).expect("an existing folder stays");
+        assert!(
+            reader(bytes)
+                .extract_to(out.path(), &ExtractOptions::default())
+                .is_err()
+        );
+        let left: Vec<_> = fs::read_dir(out.path())
+            .expect("ls")
+            .map(|e| e.expect("e").file_name())
+            .collect();
+        assert_eq!(left, ["y"], "only the folder that was already there");
+        assert_eq!(fs::read_dir(out.path().join("y")).expect("ls").count(), 0);
+    }
+
+    #[test]
+    fn group_and_other_write_are_dropped() {
+        let bytes = archive(&[(
+            "w",
+            b"x",
+            FileMeta {
+                modified: None,
+                mode: Some(0o777),
+            },
+        )]);
+        let out = tempfile::tempdir().expect("out");
+        reader(bytes)
+            .extract_to(out.path(), &ExtractOptions::default())
+            .expect("extract");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(out.path().join("w"))
+                .expect("m")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o7777, 0o755);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn staging_never_follows_a_link_planted_after_the_check() {
+        let out = tempfile::tempdir().expect("out");
+        let elsewhere = tempfile::tempdir().expect("elsewhere");
+        let mut place = imp::Place::open(out.path()).expect("open");
+        std::os::unix::fs::symlink(elsewhere.path(), out.path().join("z")).expect("link");
+        let e = place.stage(&["z"]).expect_err("link");
+        assert!(e.to_string().contains("symbolic link"), "{e}");
+        fs::write(out.path().join("f"), b"file").expect("file");
+        let e = place.stage(&["f", "g"]).expect_err("file");
+        assert!(e.to_string().contains("is a file"), "{e}");
+        let (_, slot) = place.stage(&["new", "deeper"]).expect("stage");
+        fs::write(out.path().join("new/deeper/name"), b"raced").expect("race");
+        let e = place.commit(slot, "name", false).expect_err("exists");
+        assert!(e.to_string().contains("already exists"), "{e}");
+        assert_eq!(
+            fs::read_dir(out.path().join("new/deeper"))
+                .expect("ls")
+                .count(),
+            1,
+            "the temp file is gone"
+        );
+        assert!(
+            place.commit(slot, "name", false).is_err(),
+            "a slot is used once"
+        );
+        let (_, slot) = place.stage(&["new", "deeper"]).expect("stage");
+        place.commit(slot, "name", true).expect("overwrite");
+        let (_, _) = place.stage(&["made", "here"]).expect("stage");
+        place.abandon();
+        assert!(
+            !out.path().join("made").exists(),
+            "folders it made are removed"
+        );
+        assert!(
+            out.path().join("new/deeper/name").exists(),
+            "committed files stay"
+        );
+        assert!(elsewhere.path().read_dir().expect("ls").next().is_none());
     }
 
     #[test]

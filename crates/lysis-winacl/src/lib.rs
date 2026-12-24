@@ -10,17 +10,22 @@
 #![cfg(windows)]
 #![deny(unsafe_op_in_unsafe_fn, clippy::undocumented_unsafe_blocks)]
 
+use std::fs::File;
+use std::mem::offset_of;
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::io::AsRawHandle;
 use std::path::Path;
 use std::ptr;
 
 use windows_sys::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, HANDLE, LocalFree};
-use windows_sys::Win32::Security::Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT};
+use windows_sys::Win32::Security::Authorization::{
+    GetNamedSecurityInfoW, GetSecurityInfo, SE_FILE_OBJECT,
+};
 use windows_sys::Win32::Security::{
     ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION, AclSizeInformation,
     DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetAclInformation, GetTokenInformation,
-    INHERIT_ONLY_ACE, IsWellKnownSid, PSECURITY_DESCRIPTOR, PSID, TOKEN_QUERY, TOKEN_USER,
-    TokenUser, WinBuiltinAdministratorsSid, WinLocalSystemSid,
+    INHERIT_ONLY_ACE, IsWellKnownSid, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+    TOKEN_QUERY, TOKEN_USER, TokenUser, WinBuiltinAdministratorsSid, WinLocalSystemSid,
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
@@ -28,10 +33,13 @@ const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
 const ACCESS_DENIED_ACE_TYPE: u8 = 1;
 const SYSTEM_AUDIT_ACE_TYPE: u8 = 2;
 const SYSTEM_ALARM_ACE_TYPE: u8 = 3;
-/// Every right that lets someone change the file or who may.
+/// Every right that lets someone change the file or who may, or add or
+/// remove files in a folder (`FILE_ADD_FILE` and `FILE_ADD_SUBDIRECTORY` share
+/// their bits with `FILE_WRITE_DATA` and `FILE_APPEND_DATA`).
 const WRITE_RIGHTS: u32 = 0x0002 // FILE_WRITE_DATA
     | 0x0004 // FILE_APPEND_DATA
     | 0x0010 // FILE_WRITE_EA
+    | 0x0040 // FILE_DELETE_CHILD, on a folder
     | 0x0100 // FILE_WRITE_ATTRIBUTES
     | 0x0001_0000 // DELETE
     | 0x0004_0000 // WRITE_DAC
@@ -92,44 +100,94 @@ fn current_user() -> Result<Vec<u64>, String> {
     Ok(buf)
 }
 
-/// Check that only the current user, SYSTEM and Administrators can write
-/// to the file at `path`.
-///
-/// # Errors
-/// A message naming the file and what to change.
-pub fn check(path: &Path) -> Result<(), String> {
-    let shown = path.display();
-    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+/// What to read a security descriptor from.
+enum Target<'a> {
+    Handle(HANDLE),
+    Path(&'a Path),
+}
+
+/// A security descriptor's owner and access list, kept alive by the
+/// descriptor they point into.
+struct Descriptor {
+    owner: PSID,
+    dacl: *mut ACL,
+    _sd: Local,
+}
+
+fn descriptor(target: &Target<'_>, shown: &str) -> Result<Descriptor, String> {
+    let mut owner: PSID = ptr::null_mut();
     let mut dacl: *mut ACL = ptr::null_mut();
     let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
-    // SAFETY: a NUL-terminated path and valid out pointers.
-    let rc = unsafe {
-        GetNamedSecurityInfoW(
-            wide.as_ptr(),
-            SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION,
-            ptr::null_mut(),
-            ptr::null_mut(),
-            &raw mut dacl,
-            ptr::null_mut(),
-            &raw mut sd,
-        )
+    let what = OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
+    let rc = match target {
+        // SAFETY: an open handle and valid out pointers.
+        Target::Handle(h) => unsafe {
+            GetSecurityInfo(
+                *h,
+                SE_FILE_OBJECT,
+                what,
+                &raw mut owner,
+                ptr::null_mut(),
+                &raw mut dacl,
+                ptr::null_mut(),
+                &raw mut sd,
+            )
+        },
+        Target::Path(p) => {
+            let wide: Vec<u16> = p.as_os_str().encode_wide().chain([0]).collect();
+            // SAFETY: a NUL-terminated path and valid out pointers.
+            unsafe {
+                GetNamedSecurityInfoW(
+                    wide.as_ptr(),
+                    SE_FILE_OBJECT,
+                    what,
+                    &raw mut owner,
+                    ptr::null_mut(),
+                    &raw mut dacl,
+                    ptr::null_mut(),
+                    &raw mut sd,
+                )
+            }
+        }
     };
     if rc != ERROR_SUCCESS {
         return Err(format!(
-            "{shown}: can't read its access list: {}",
+            "{shown}: can't read who may change it: {}",
             std::io::Error::from_raw_os_error(rc.cast_signed())
         ));
     }
-    let _sd = Local(sd);
-    if dacl.is_null() {
+    Ok(Descriptor {
+        owner,
+        dacl,
+        _sd: Local(sd),
+    })
+}
+
+/// Whether `sid` is the current user, SYSTEM or Administrators.
+fn trusted(sid: PSID, user: PSID) -> bool {
+    // SAFETY: both are valid SIDs.
+    unsafe {
+        EqualSid(sid, user) != 0
+            || IsWellKnownSid(sid, WinLocalSystemSid) != 0
+            || IsWellKnownSid(sid, WinBuiltinAdministratorsSid) != 0
+    }
+}
+
+fn check_descriptor(d: &Descriptor, shown: &str) -> Result<(), String> {
+    const FIX: &str = "in its Properties, Security, give write access only to yourself, SYSTEM and Administrators";
+    let user_buf = current_user()?;
+    // SAFETY: the buffer holds a TOKEN_USER and is aligned for it.
+    let user: PSID = unsafe { (*user_buf.as_ptr().cast::<TOKEN_USER>()).User.Sid };
+    if d.owner.is_null() || !trusted(d.owner, user) {
         return Err(format!(
-            "{shown}: it has no access list, so everyone can write to it; give only yourself write access"
+            "{shown}: someone else owns it, so they can change who may write to it; take ownership of it, or move it to a folder you own"
         ));
     }
-    let user_buf = current_user()?;
-    // SAFETY: the buffer holds a TOKEN_USER.
-    let user: PSID = unsafe { (*user_buf.as_ptr().cast::<TOKEN_USER>()).User.Sid };
+    if d.dacl.is_null() {
+        return Err(format!(
+            "{shown}: it has no access list, so everyone can write to it; {FIX}"
+        ));
+    }
     let mut info = ACL_SIZE_INFORMATION {
         AceCount: 0,
         AclBytesInUse: 0,
@@ -138,7 +196,7 @@ pub fn check(path: &Path) -> Result<(), String> {
     // SAFETY: a valid ACL and a buffer of the right size.
     if unsafe {
         GetAclInformation(
-            dacl,
+            d.dacl,
             (&raw mut info).cast(),
             u32::try_from(size_of::<ACL_SIZE_INFORMATION>()).unwrap_or(u32::MAX),
             AclSizeInformation,
@@ -150,11 +208,11 @@ pub fn check(path: &Path) -> Result<(), String> {
     for i in 0..info.AceCount {
         let mut ace: *mut core::ffi::c_void = ptr::null_mut();
         // SAFETY: i is below the ACE count.
-        if unsafe { GetAce(dacl, i, &raw mut ace) } == 0 {
+        if unsafe { GetAce(d.dacl, i, &raw mut ace) } == 0 {
             return Err(format!("{shown}: can't read its access list"));
         }
         // SAFETY: every ACE starts with an ACE_HEADER.
-        let header = unsafe { *ace.cast::<ACE_HEADER>() };
+        let header = unsafe { ace.cast::<ACE_HEADER>().read_unaligned() };
         if u32::from(header.AceFlags) & INHERIT_ONLY_ACE != 0 {
             continue;
         }
@@ -163,29 +221,54 @@ pub fn check(path: &Path) -> Result<(), String> {
             ACCESS_ALLOWED_ACE_TYPE => {}
             _ => {
                 return Err(format!(
-                    "{shown}: its access list has an entry lysis can't check; give only yourself write access"
+                    "{shown}: its access list has an entry lysis can't check; {FIX}"
                 ));
             }
         }
-        // SAFETY: an ACCESS_ALLOWED_ACE, whose SID starts at SidStart.
-        let allowed = unsafe { &*ace.cast::<ACCESS_ALLOWED_ACE>() };
-        if allowed.Mask & WRITE_RIGHTS == 0 {
+        // SAFETY: an ACCESS_ALLOWED_ACE starts with its header and mask.
+        let mask = unsafe {
+            ace.wrapping_byte_add(offset_of!(ACCESS_ALLOWED_ACE, Mask))
+                .cast::<u32>()
+                .read_unaligned()
+        };
+        if mask & WRITE_RIGHTS == 0 {
             continue;
         }
-        let sid: PSID = (&raw const allowed.SidStart).cast_mut().cast();
-        // SAFETY: both are valid SIDs.
-        let ok = unsafe {
-            EqualSid(sid, user) != 0
-                || IsWellKnownSid(sid, WinLocalSystemSid) != 0
-                || IsWellKnownSid(sid, WinBuiltinAdministratorsSid) != 0
-        };
-        if !ok {
-            return Err(format!(
-                "{shown}: others can write to it; in its Properties, Security, give write access only to yourself, SYSTEM and Administrators"
-            ));
+        // The SID runs on past the struct, so it is addressed from the raw
+        // ACE pointer, which covers the whole entry.
+        let sid: PSID = ace.wrapping_byte_add(offset_of!(ACCESS_ALLOWED_ACE, SidStart));
+        if !trusted(sid, user) {
+            return Err(format!("{shown}: others can write to it; {FIX}"));
         }
     }
     Ok(())
+}
+
+/// Check the open config file `file` (at `path`): its owner must be the
+/// current user, SYSTEM or Administrators, and its access list may grant
+/// write access only to those. The check reads the open file, so it can't
+/// be swapped for another between the check and the read.
+///
+/// # Errors
+/// A message naming the file and what to change.
+pub fn check_file(file: &File, path: &Path) -> Result<(), String> {
+    let shown = path.display().to_string();
+    let h: HANDLE = file.as_raw_handle();
+    check_descriptor(&descriptor(&Target::Handle(h), &shown)?, &shown)
+}
+
+/// Check the folder `dir` that holds the config file `file` the same way,
+/// counting the rights to add or delete files in it as write access.
+///
+/// # Errors
+/// A message naming the folder and what to change.
+pub fn check_folder(dir: &Path, file: &Path) -> Result<(), String> {
+    let shown = format!(
+        "{} (the folder the config file {} is in)",
+        dir.display(),
+        file.display()
+    );
+    check_descriptor(&descriptor(&Target::Path(dir), &shown)?, &shown)
 }
 
 #[cfg(test)]
@@ -197,12 +280,15 @@ mod tests {
         let d = tempfile::tempdir().expect("dir");
         let f = d.path().join("config.yml");
         std::fs::write(&f, "jobs: 1\n").expect("write");
-        check(&f).expect("private");
+        let file = File::open(&f).expect("open");
+        check_file(&file, &f).expect("private");
+        check_folder(d.path(), &f).expect("private folder");
     }
 
     #[test]
     fn a_missing_file_is_named() {
-        let e = check(Path::new("C:\\nonexistent\\lysis.yml")).expect_err("missing");
+        let e = check_folder(Path::new("C:\\nonexistent\\lysis"), Path::new("lysis.yml"))
+            .expect_err("missing");
         assert!(e.contains("lysis.yml"), "{e}");
     }
 }
