@@ -22,6 +22,8 @@ pub enum Error {
     Usage(String),
     /// Reading the archive would go past a limit the reader was given.
     Limit(String),
+    /// The content needs a plugin step that no installed plugin offers.
+    NeedsPlugin(String),
 }
 
 impl fmt::Display for Error {
@@ -34,6 +36,7 @@ impl fmt::Display for Error {
             Self::DigestMismatch(m) => write!(f, "digest mismatch: {m}"),
             Self::Usage(m) => write!(f, "{m}"),
             Self::Limit(m) => write!(f, "over a reader limit: {m}"),
+            Self::NeedsPlugin(m) => write!(f, "needs a plugin: {m}"),
         }
     }
 }
@@ -94,6 +97,10 @@ mod tests {
         assert_eq!(
             Error::Limit("l".into()).to_string(),
             "over a reader limit: l"
+        );
+        assert_eq!(
+            Error::NeedsPlugin("p".into()).to_string(),
+            "needs a plugin: p"
         );
         assert!(format_err::<()>("m").is_err());
     }

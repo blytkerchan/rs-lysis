@@ -16,6 +16,10 @@ use crate::hash::HashAlgorithm;
 pub const ID_VLINDER: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.6.1.4.1.49974");
 /// The Lysis arc: `id-vlinder` .1 (general) .0 (file formats) .1.
 pub const ID_LYSIS: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.6.1.4.1.49974.1.0.1");
+/// Vlinder's plugins: `id-lysis` .2. Under each plugin's own arc, `.1`
+/// holds its codecs and `.2` its prep steps.
+pub const ID_LYSIS_PLUGIN: ObjectIdentifier =
+    ObjectIdentifier::new_unwrap("1.3.6.1.4.1.49974.1.0.1.2");
 /// Lysis file types: `id-lysis` .0.
 pub const ID_LYSIS_FILE_FORMAT: ObjectIdentifier =
     ObjectIdentifier::new_unwrap("1.3.6.1.4.1.49974.1.0.1.0");
@@ -238,7 +242,9 @@ pub fn peek_version(der_bytes: &[u8]) -> crate::Result<u32> {
         .unwrap_or(VERSION_V1))
 }
 
-/// Which compressor made a blob's payload.
+/// The built-in codecs this version writes and reads. The `Codec`
+/// `ENUMERATED` also reserves 3 (OpenZL, now the `lysis-openzl` plugin) and
+/// 4 (cmix); neither is ever written, and a reader refuses both.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Enumerated)]
 #[repr(u32)]
 pub enum Codec {
@@ -248,48 +254,156 @@ pub enum Codec {
     Zstd = 1,
     /// xz (LZMA2).
     Xz = 2,
-    /// OpenZL (experimental).
-    OpenZl = 3,
-    /// cmix (reserved; shelved).
-    Cmix = 4,
+}
+
+/// The reserved built-in value OpenZL had before it became a plugin.
+pub const CODEC_OPENZL_RESERVED: u32 = 3;
+/// The reserved built-in value for cmix.
+pub const CODEC_CMIX_RESERVED: u32 = 4;
+
+/// Which step made something: a built-in value, or the index of its entry in
+/// the manifest's `transformsUsed` table. `CodecId` and `PrepId` share it:
+/// `CHOICE { builtin ENUMERATED, plugin TransformIndex }`, where the
+/// built-in keeps the `ENUMERATED` encoding (tag 10) archives already use and
+/// a plugin index is an `INTEGER` (tag 2).
+///
+/// A built-in value this version doesn't know decodes as
+/// [`StepId::Builtin`] with that value, so a reader can say it needs a newer
+/// lysis instead of failing with a DER error.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StepId {
+    /// A built-in step, by its `ENUMERATED` value.
+    Builtin(u32),
+    /// An index into `transformsUsed`.
+    Plugin(u64),
+}
+
+impl StepId {
+    /// The built-in codec, if this is one this version knows.
+    #[must_use]
+    pub fn codec(self) -> Option<Codec> {
+        match self {
+            Self::Builtin(0) => Some(Codec::Stored),
+            Self::Builtin(1) => Some(Codec::Zstd),
+            Self::Builtin(2) => Some(Codec::Xz),
+            _ => None,
+        }
+    }
+}
+
+impl From<Codec> for StepId {
+    fn from(c: Codec) -> Self {
+        Self::Builtin(c as u32)
+    }
+}
+
+impl PartialEq<Codec> for StepId {
+    fn eq(&self, other: &Codec) -> bool {
+        self.codec() == Some(*other)
+    }
+}
+
+impl<'a> Decode<'a> for StepId {
+    type Error = der::Error;
+
+    fn decode<R: Reader<'a>>(reader: &mut R) -> der::Result<Self> {
+        let header = Header::decode(reader)?;
+        match header.tag() {
+            Tag::Enumerated => Ok(Self::Builtin(u32::decode_value(reader, header)?)),
+            Tag::Integer => Ok(Self::Plugin(u64::decode_value(reader, header)?)),
+            other => Err(der::Error::new(
+                der::ErrorKind::TagUnexpected {
+                    expected: None,
+                    actual: other,
+                },
+                reader.position(),
+            )),
+        }
+    }
+}
+
+impl Encode for StepId {
+    fn encoded_len(&self) -> der::Result<Length> {
+        match self {
+            Self::Builtin(v) => v.encoded_len(),
+            Self::Plugin(i) => i.encoded_len(),
+        }
+    }
+
+    fn encode(&self, writer: &mut impl Writer) -> der::Result<()> {
+        match self {
+            Self::Builtin(v) => {
+                Header::new(Tag::Enumerated, v.value_len()?).encode(writer)?;
+                v.encode_value(writer)
+            }
+            Self::Plugin(i) => i.encode(writer),
+        }
+    }
 }
 
 /// The codec plus the exact implementation and its parameters.
 #[derive(Clone, Debug, Eq, PartialEq, Sequence)]
 pub struct CodecInfo {
-    /// The codec.
-    pub codec: Codec,
-    /// Library and exact version.
-    pub implementation: String,
+    /// The codec: a built-in, or a plugin step's index in `transformsUsed`.
+    pub codec: StepId,
+    /// Library and exact version: required for a built-in, absent for a
+    /// plugin step, whose `impl` is in its `transformsUsed` entry.
+    #[asn1(optional = "true")]
+    pub implementation: Option<String>,
     /// Codec parameters, e.g. level and window log.
     #[asn1(optional = "true")]
     pub params: Option<OctetString>,
 }
 
-/// A reversible (or not) preparation step applied before compression.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Enumerated)]
-#[repr(u32)]
-pub enum PrepKind {
-    /// ZIP, PNG or gzip through preflate-rs.
-    PreflateContainer = 1,
-    /// PDF Flate streams through preflate-rs.
-    PreflatePdf = 2,
-    /// Inflate only; not byte-exact.
-    InflateOnly = 3,
+impl CodecInfo {
+    /// A built-in codec's entry, with its `impl` string.
+    #[must_use]
+    pub fn builtin(codec: Codec, implementation: String, params: Option<OctetString>) -> Self {
+        Self {
+            codec: codec.into(),
+            implementation: Some(implementation),
+            params,
+        }
+    }
 }
+
+/// The built-in prep values. All three are reserved and never written:
+/// preflate is the `lysis-preflate` plugin, and `inflateOnly` waits for the
+/// PDF scanner. A reader refuses them.
+pub const PREP_RESERVED: [u32; 3] = [1, 2, 3];
 
 /// One preparation step.
 #[derive(Clone, Debug, Eq, PartialEq, Sequence)]
 pub struct PrepStep {
-    /// What kind of step.
-    pub kind: PrepKind,
-    /// Crate and exact version.
-    pub implementation: String,
+    /// What kind of step: a built-in, or a plugin step's index.
+    pub kind: StepId,
+    /// Crate and exact version: required for a built-in, absent for a
+    /// plugin step.
+    #[asn1(optional = "true")]
+    pub implementation: Option<String>,
     /// Whether the step restores the original byte for byte.
     pub reversible: bool,
+    /// The size after this step, in the forward direction; the last step's
+    /// equals the content's `prepped_size`.
+    pub output_size: u64,
     /// Step parameters.
     #[asn1(optional = "true")]
     pub params: Option<OctetString>,
+}
+
+/// One entry of the manifest's `transformsUsed` table: a plugin step that
+/// some blob or content uses.
+#[derive(Clone, Debug, Eq, PartialEq, Sequence)]
+pub struct TransformUse {
+    /// The step's id, under `{ pluginId 1 }` (a codec) or `{ pluginId 2 }`
+    /// (a prep step).
+    pub id: ObjectIdentifier,
+    /// The version of the format the plugin wrote; this, not the plugin's
+    /// version, decides which plugin can read it.
+    pub format_version: u32,
+    /// The plugin's name and version, then the library's; printable ASCII,
+    /// for people only.
+    pub implementation: String,
 }
 
 /// How to rebuild one distinct original file.
@@ -306,6 +420,9 @@ pub struct Content {
     /// Digest of the restored file, when a prep step is not byte-exact.
     #[asn1(context_specific = "0", optional = "true")]
     pub restored_digest: Option<Digest>,
+    /// Size of the prepped stream; present whenever `prep` isn't empty.
+    #[asn1(context_specific = "1", optional = "true")]
+    pub prepped_size: Option<u64>,
 }
 
 /// One path in the archive.
@@ -384,6 +501,10 @@ pub struct Manifest {
     pub contents: Vec<Content>,
     /// Files, sorted by path.
     pub files: Vec<FileEntry>,
+    /// The plugin steps the contents use; blobs and prep steps name them by
+    /// index. Each append keeps the previous table and adds at the end.
+    #[asn1(context_specific = "4", optional = "true")]
+    pub transforms_used: Option<Vec<TransformUse>>,
 }
 
 /// The last record: where the newest manifest is. A reader finds it from the
@@ -696,9 +817,25 @@ mod tests {
             contents: vec![Content {
                 original_digest: key.clone(),
                 original_size: 5,
-                prep: vec![],
+                prep: vec![
+                    PrepStep {
+                        kind: StepId::Builtin(1),
+                        implementation: Some("preflate-rs 0.7.6".into()),
+                        reversible: true,
+                        output_size: 9,
+                        params: None,
+                    },
+                    PrepStep {
+                        kind: StepId::Plugin(1),
+                        implementation: None,
+                        reversible: false,
+                        output_size: 7,
+                        params: Some(OctetString::new(vec![1]).expect("octets")),
+                    },
+                ],
                 parts: vec![key.clone()],
-                restored_digest: None,
+                restored_digest: Some(key.clone()),
+                prepped_size: Some(7),
             }],
             files: vec![FileEntry {
                 path: "a.txt".into(),
@@ -706,6 +843,11 @@ mod tests {
                 modified: Some(time()),
                 mode: Some(0o644),
             }],
+            transforms_used: Some(vec![TransformUse {
+                id: ObjectIdentifier::new_unwrap("1.3.6.1.4.1.49974.1.0.1.2.1.2.1"),
+                format_version: 1,
+                implementation: "lysis-preflate 0.1.0; preflate-rs 0.7.6".into(),
+            }]),
         };
         let der = m.to_der().expect("encodes");
         assert_eq!(Manifest::from_der(&der).expect("decodes"), m);
@@ -724,7 +866,25 @@ mod tests {
     fn unknown_enumerated_values_are_refused() {
         let unknown = [0x0a, 0x01, 0x63];
         assert!(Codec::from_der(&unknown).is_err());
-        assert!(PrepKind::from_der(&unknown).is_err());
+        // A step id decodes any built-in value, so a reader can say which
+        // one it doesn't know instead of failing in DER.
+        assert_eq!(
+            StepId::from_der(&unknown).expect("id"),
+            StepId::Builtin(0x63)
+        );
+        assert_eq!(StepId::Builtin(0x63).codec(), None);
+        assert_eq!(StepId::Plugin(0).codec(), None);
+        // Anything but an ENUMERATED or an INTEGER is not a step id.
+        assert!(StepId::from_der(&[0x04, 0x00]).is_err());
+        assert_eq!(
+            StepId::from_der(&[0x02, 0x01, 0x07]).expect("index"),
+            StepId::Plugin(7)
+        );
+        assert_eq!(StepId::Plugin(7).to_der().expect("der"), [0x02, 0x01, 0x07]);
+        assert_eq!(
+            StepId::from(Codec::Xz).to_der().expect("der"),
+            [0x0a, 0x01, 0x02]
+        );
         assert!(ChunkingAlgorithm::from_der(&unknown).is_err());
         assert_eq!(
             Codec::from_der(&[0x0a, 0x01, 0x01]).expect("zstd"),

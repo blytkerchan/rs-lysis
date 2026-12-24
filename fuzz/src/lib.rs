@@ -102,6 +102,13 @@ pub fn open_archive(data: &[u8]) {
         }
         let missing = Digest::of(header.digest_algorithm, b"not a key");
         let _ = r.read_payload(&missing, &mut sink());
+        // The table of plugin steps reads the older manifests back along
+        // `previous`; a chain that checks out gives a table.
+        let table = r.transforms().map(<[_]>::len);
+        assert!(
+            !chain_ok || table.is_ok(),
+            "a sound chain has a table: {table:?}"
+        );
     }
     if let Ok(w) = ContainerWriter::append(Cursor::new(data.to_vec()))
         && let Ok(out) = w.finish()
@@ -168,16 +175,22 @@ fn chain_base() -> &'static Vec<Vec<u8>> {
 /// every trailer's offset, digest and CRC recomputed, so the older manifests
 /// and the links between them get fuzzed by the chain check.
 pub fn sealed_chain(data: &[u8]) {
+    if let Some(archive) = chain_archive(data) {
+        open_archive(&archive);
+    }
+}
+
+/// The archive [`sealed_chain`] builds from its input, or `None` when the
+/// input is too short for its two length prefixes.
+fn chain_archive(data: &[u8]) -> Option<Vec<u8>> {
     let groups = chain_base();
     let mut values = Vec::new();
     let mut rest = data;
     for _ in 0..2 {
-        let Some((len, tail)) = rest.split_first_chunk::<2>() else {
-            return;
-        };
+        let (len, tail) = rest.split_first_chunk::<2>()?;
         let len = usize::from(u16::from_be_bytes(*len));
         if tail.len() < len {
-            return;
+            return None;
         }
         values.push(&tail[..len]);
         rest = &tail[len..];
@@ -192,7 +205,7 @@ pub fn sealed_chain(data: &[u8]) {
         archive.extend(&record);
         archive.extend(Trailer::record(offset, digest).expect("trailer"));
     }
-    open_archive(&archive);
+    Some(archive)
 }
 
 /// Replace the trailer of a valid archive with one that points anywhere,
@@ -273,6 +286,12 @@ pub fn extract(data: &[u8]) {
     for e in &entries {
         // What `lysis list` reads: never decodes, so never over a limit.
         if let Ok(parts) = r.parts(e) {
+            for p in &parts {
+                assert!(
+                    !r.codec_name(p.codec.codec).is_empty(),
+                    "every codec has a name"
+                );
+            }
             let listed: u64 = parts.iter().map(|p| p.decoded_size).sum();
             if verified {
                 let content = r.content(e).expect("verify found it");
@@ -331,11 +350,11 @@ pub fn decode(data: &[u8]) {
         2 => Codec::Xz,
         _ => Codec::Stored,
     };
-    let info = lysis::format::CodecInfo {
+    let info = lysis::format::CodecInfo::builtin(
         codec,
-        implementation: "fuzz".into(),
-        params: (codec != Codec::Stored).then(|| lysis::container::octets(params).expect("octets")),
-    };
+        "fuzz".into(),
+        (codec != Codec::Stored).then(|| lysis::container::octets(params).expect("octets")),
+    );
     let mut out = Vec::new();
     let r = lysis::codec::decode(&info, size, &mut &payload[..], &mut out, &fuzz_limits());
     assert!(
@@ -344,5 +363,39 @@ pub fn decode(data: &[u8]) {
     );
     if r.is_ok() {
         assert_eq!(out.len() as u64, size, "Ok means exactly the recorded size");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The plugin-step seeds reach the table: each builds a sound chain
+    /// whose table counts across its manifests, so the fuzzer starts from
+    /// inputs past the digest and chain checks.
+    #[test]
+    fn the_plugin_step_seeds_reach_the_table() {
+        let bytes = include_bytes!("../seeds/archives/plugins.lys");
+        let mut r = ContainerReader::open(Cursor::new(&bytes[..])).expect("open");
+        r.check_chain().expect("chain");
+        assert_eq!(r.transforms().expect("table").len(), 3);
+        open_archive(bytes);
+        extract(bytes);
+
+        let chain = chain_archive(include_bytes!("../seeds/chains/plugins")).expect("long enough");
+        let mut r = ContainerReader::open(Cursor::new(&chain[..])).expect("open");
+        r.check_chain().expect("chain");
+        assert_eq!(r.transforms().expect("table").len(), 3);
+        sealed_chain(include_bytes!("../seeds/chains/plugins"));
+
+        let rich = include_bytes!("../seeds/archives/rich.lys");
+        let mut r = ContainerReader::open(Cursor::new(&rich[..])).expect("open");
+        assert_eq!(r.transforms().expect("table").len(), 1);
+        sealed_manifest(include_bytes!(
+            "../seeds/manifests/rich-value3-Manifest.der"
+        ));
+        for seed in [&bytes[..], &rich[..]] {
+            der_records(seed);
+        }
     }
 }

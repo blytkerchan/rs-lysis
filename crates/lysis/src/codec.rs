@@ -10,7 +10,7 @@ use std::io::{self, Read, Write};
 use der::{Decode, Encode, Sequence};
 
 use crate::error::{Error, Result, format_err};
-use crate::format::{Codec, CodecInfo};
+use crate::format::{Codec, CodecInfo, StepId};
 use crate::limits::ReaderLimits;
 
 /// The smallest zstd window, as a power of two (`ZSTD_WINDOWLOG_MIN`).
@@ -29,13 +29,6 @@ const XZ_DICT_CEILING: u32 = 1536 << 20;
 /// not a setting.
 pub const XZ_DECODER_OVERHEAD: u64 = 1 << 20;
 
-/// Whether a codec is experimental: one only wins by the margin (see
-/// [`pick_winner`]).
-#[must_use]
-pub const fn is_experimental(codec: Codec) -> bool {
-    matches!(codec, Codec::OpenZl | Codec::Cmix)
-}
-
 /// The name of a codec, as `--exclude-codec` and the config file spell it.
 #[must_use]
 pub const fn name(codec: Codec) -> &'static str {
@@ -43,8 +36,6 @@ pub const fn name(codec: Codec) -> &'static str {
         Codec::Stored => "stored",
         Codec::Zstd => "zstd",
         Codec::Xz => "xz",
-        Codec::OpenZl => "openzl",
-        Codec::Cmix => "cmix",
     }
 }
 
@@ -53,16 +44,10 @@ pub const fn name(codec: Codec) -> &'static str {
 /// # Errors
 /// [`Error::Usage`] for an unknown name.
 pub fn by_name(s: &str) -> Result<Codec> {
-    [
-        Codec::Stored,
-        Codec::Zstd,
-        Codec::Xz,
-        Codec::OpenZl,
-        Codec::Cmix,
-    ]
-    .into_iter()
-    .find(|c| name(*c) == s)
-    .ok_or_else(|| Error::Usage(format!("unknown codec {s:?}")))
+    [Codec::Stored, Codec::Zstd, Codec::Xz]
+        .into_iter()
+        .find(|c| name(*c) == s)
+        .ok_or_else(|| Error::Usage(format!("unknown codec {s:?}")))
 }
 
 /// An xz preset: a level from 0 to 9, optionally extreme (`9e`).
@@ -279,11 +264,7 @@ pub fn encode(
     match plan {
         Plan::Stored => {
             io::copy(input, out)?;
-            Ok(CodecInfo {
-                codec: Codec::Stored,
-                implementation: stored_impl(),
-                params: None,
-            })
+            Ok(CodecInfo::builtin(Codec::Stored, stored_impl(), None))
         }
         Plan::Zstd {
             level,
@@ -302,11 +283,11 @@ pub fn encode(
                 window_log,
                 long_distance,
             };
-            Ok(CodecInfo {
-                codec: Codec::Zstd,
-                implementation: zstd_impl(),
-                params: Some(crate::container::octets(params.to_der()?)?),
-            })
+            Ok(CodecInfo::builtin(
+                Codec::Zstd,
+                zstd_impl(),
+                Some(crate::container::octets(params.to_der()?)?),
+            ))
         }
         Plan::Xz => {
             let preset = settings.xz_preset;
@@ -332,11 +313,11 @@ pub fn encode(
                 extreme: preset.extreme,
                 dict_size,
             };
-            Ok(CodecInfo {
-                codec: Codec::Xz,
-                implementation: xz_impl(),
-                params: Some(crate::container::octets(params.to_der()?)?),
-            })
+            Ok(CodecInfo::builtin(
+                Codec::Xz,
+                xz_impl(),
+                Some(crate::container::octets(params.to_der()?)?),
+            ))
         }
     }
 }
@@ -381,7 +362,7 @@ fn params<'a, T: Decode<'a>>(info: &'a CodecInfo, what: &str) -> Result<T> {
 /// [`Error::Format`] when its parameters are malformed,
 /// [`Error::Unsupported`] for a codec this version can't decode.
 pub fn check_decodable(info: &CodecInfo, limits: &ReaderLimits) -> Result<()> {
-    match info.codec {
+    match builtin_of(info)? {
         Codec::Stored => {
             if info.params.is_some() {
                 return format_err("a stored blob has parameters");
@@ -414,11 +395,43 @@ pub fn check_decodable(info: &CodecInfo, limits: &ReaderLimits) -> Result<()> {
                 )));
             }
         }
-        other => {
-            return Err(Error::Unsupported(format!("the {} codec", name(other))));
-        }
     }
     Ok(())
+}
+
+/// The built-in codec a blob names, or why this version can't decode it.
+/// A built-in entry must name its implementation; a plugin step's entry
+/// must not, because its `impl` is in the `transformsUsed` table.
+///
+/// # Errors
+/// [`Error::Format`] when the implementation is missing from a built-in or
+/// present on a plugin step, or for a reserved value;
+/// [`Error::Unsupported`] for a plugin step or a built-in this version
+/// doesn't know. The reader resolves a plugin step against the chain's
+/// table before it gets here, to name the plugin.
+pub fn builtin_of(info: &CodecInfo) -> Result<Codec> {
+    match info.codec {
+        StepId::Plugin(i) => {
+            if info.implementation.is_some() {
+                return format_err("a plugin codec's blob names an implementation");
+            }
+            Err(Error::Unsupported(format!(
+                "a plugin codec (plugin step {i})"
+            )))
+        }
+        StepId::Builtin(v) => {
+            let Some(codec) = info.codec.codec() else {
+                return Err(crate::steps::builtin_refusal(crate::steps::Role::Codec, v));
+            };
+            if info.implementation.is_none() {
+                return format_err(format!(
+                    "a {} blob doesn't name its implementation",
+                    name(codec)
+                ));
+            }
+            Ok(codec)
+        }
+    }
 }
 
 /// Decode a payload into `out`, which must receive exactly `decoded_size`
@@ -438,13 +451,14 @@ pub fn decode(
     limits: &ReaderLimits,
 ) -> Result<()> {
     check_decodable(info, limits)?;
+    let codec = builtin_of(info)?;
     let mut capped = Capped {
         inner: out,
         left: decoded_size,
         over: false,
     };
-    let what = name(info.codec);
-    let rest = match info.codec {
+    let what = name(codec);
+    let rest = match codec {
         Codec::Zstd => {
             let mut dec = zstd::stream::read::Decoder::new(payload)?.single_frame();
             // The frame itself names its window; this makes libzstd hold it
@@ -463,7 +477,7 @@ pub fn decode(
             decoded(r, &capped, what, false)?;
             trailing(dec.into_inner())?
         }
-        _ => {
+        Codec::Stored => {
             io::copy(payload, &mut capped).map_err(|e| {
                 if capped.over {
                     Error::Format(format!("a stored payload {e}"))
@@ -528,6 +542,10 @@ pub struct CandidateSize {
     pub codec: Codec,
     /// The encoded size in bytes.
     pub size: u64,
+    /// Whether the codec is experimental: one only wins by the margin. No
+    /// built-in codec is; plugin codecs are unless the config lists them as
+    /// stable.
+    pub experimental: bool,
 }
 
 /// The order of candidates from best to worst, by the winner rule in
@@ -548,7 +566,7 @@ pub fn rank(candidates: &[CandidateSize], margin_percent: u32) -> Vec<usize> {
     while !left.is_empty() {
         let best = |experimental: bool| {
             left.iter()
-                .position(|&i| is_experimental(candidates[i].codec) == experimental)
+                .position(|&i| candidates[i].experimental == experimental)
         };
         let at = match (best(false), best(true)) {
             (Some(s), Some(e)) => {
@@ -659,7 +677,7 @@ mod tests {
         let p = XzParams::from_der(info.params.expect("params").as_bytes()).expect("der");
         assert_eq!(p.dict_size, 8192);
         assert!(p.extreme);
-        assert!(info.implementation.starts_with("xz 5."));
+        assert!(info.implementation.expect("impl").starts_with("xz 5."));
         assert!(zstd_impl().starts_with("zstd 1."));
     }
 
@@ -677,16 +695,11 @@ mod tests {
 
     #[test]
     fn names_round_trip() {
-        for c in [
-            Codec::Stored,
-            Codec::Zstd,
-            Codec::Xz,
-            Codec::OpenZl,
-            Codec::Cmix,
-        ] {
+        for c in [Codec::Stored, Codec::Zstd, Codec::Xz] {
             assert_eq!(by_name(name(c)).expect("known"), c);
         }
         assert!(by_name("lz4").is_err());
+        assert!(by_name("openzl").is_err());
     }
 
     #[test]
@@ -856,8 +869,8 @@ mod tests {
     fn malformed_or_unknown_codec_info_is_refused() {
         let lim = ReaderLimits::default();
         let no_params = CodecInfo {
-            codec: Codec::Zstd,
-            implementation: zstd_impl(),
+            codec: Codec::Zstd.into(),
+            implementation: Some(zstd_impl()),
             params: None,
         };
         assert!(matches!(
@@ -873,13 +886,13 @@ mod tests {
             Err(Error::Format(m)) if m.contains("parameters")
         ));
         let stored_with = CodecInfo {
-            codec: Codec::Stored,
+            codec: Codec::Stored.into(),
             ..junk.clone()
         };
         assert!(check_decodable(&stored_with, &lim).is_err());
         let zp = |level, window_log| CodecInfo {
-            codec: Codec::Zstd,
-            implementation: zstd_impl(),
+            codec: Codec::Zstd.into(),
+            implementation: Some(zstd_impl()),
             params: Some(
                 crate::container::octets(
                     ZstdParams {
@@ -900,8 +913,8 @@ mod tests {
             );
         }
         let xp = |preset, dict_size| CodecInfo {
-            codec: Codec::Xz,
-            implementation: xz_impl(),
+            codec: Codec::Xz.into(),
+            implementation: Some(xz_impl()),
             params: Some(
                 crate::container::octets(
                     XzParams {
@@ -921,18 +934,63 @@ mod tests {
                 "{p} {d}"
             );
         }
-        let openzl = CodecInfo {
-            codec: Codec::OpenZl,
+        let reserved = CodecInfo {
+            codec: StepId::Builtin(3),
+            ..junk.clone()
+        };
+        assert!(matches!(
+            check_decodable(&reserved, &lim),
+            Err(Error::Format(m)) if m.contains("lysis-openzl")
+        ));
+        let newer = CodecInfo {
+            codec: StepId::Builtin(9),
+            ..junk.clone()
+        };
+        assert!(matches!(
+            check_decodable(&newer, &lim),
+            Err(Error::Unsupported(_))
+        ));
+        let no_impl = CodecInfo {
+            implementation: None,
+            ..junk.clone()
+        };
+        assert!(matches!(
+            check_decodable(&no_impl, &lim),
+            Err(Error::Format(m)) if m.contains("doesn't name its implementation")
+        ));
+        let plugin = CodecInfo {
+            codec: StepId::Plugin(0),
+            implementation: None,
+            ..junk.clone()
+        };
+        assert!(matches!(
+            check_decodable(&plugin, &lim),
+            Err(Error::Unsupported(_))
+        ));
+        let plugin_impl = CodecInfo {
+            codec: StepId::Plugin(0),
             ..junk
         };
         assert!(matches!(
-            check_decodable(&openzl, &lim),
-            Err(Error::Unsupported(_))
+            check_decodable(&plugin_impl, &lim),
+            Err(Error::Format(m)) if m.contains("names an implementation")
         ));
     }
 
     fn sized(codec: Codec, size: u64) -> CandidateSize {
-        CandidateSize { codec, size }
+        CandidateSize {
+            codec,
+            size,
+            experimental: false,
+        }
+    }
+
+    fn trial(size: u64) -> CandidateSize {
+        CandidateSize {
+            codec: Codec::Zstd,
+            size,
+            experimental: true,
+        }
     }
 
     #[test]
@@ -941,22 +999,18 @@ mod tests {
             sized(Codec::Stored, 1000),
             sized(Codec::Zstd, 400),
             sized(Codec::Xz, 400),
-            sized(Codec::OpenZl, 360),
+            trial(360),
         ];
         assert_eq!(rank(&c, 10), [3, 1, 2, 0]);
-        // The stable winner first; then the rule again: OpenZL (360) isn't
-        // 11% below xz (400), so xz comes next, and OpenZL beats stored.
+        // The stable winner first; then the rule again: the experimental
+        // 360 isn't 11% below xz (400), so xz comes next, and it beats stored.
         assert_eq!(rank(&c, 11), [1, 2, 3, 0]);
         assert_eq!(pick_winner(&c[..3], 10), 1);
         // Two experimental candidates: after the first, the second must
         // still beat the best stable one by the margin.
-        let two = [
-            sized(Codec::OpenZl, 300),
-            sized(Codec::Cmix, 390),
-            sized(Codec::Zstd, 400),
-        ];
+        let two = [trial(300), trial(390), sized(Codec::Zstd, 400)];
         assert_eq!(rank(&two, 10), [0, 2, 1]);
-        assert_eq!(pick_winner(&[sized(Codec::OpenZl, 5)], 50), 0);
+        assert_eq!(pick_winner(&[trial(5)], 50), 0);
         assert_eq!(pick_winner(&[sized(Codec::Stored, 0)], 100), 0);
     }
 
