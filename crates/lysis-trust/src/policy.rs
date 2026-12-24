@@ -9,6 +9,12 @@ use crate::algs::{DigestAlgorithm, SignatureAlgorithm};
 use crate::cert::Cert;
 use crate::error::{Result, refused};
 
+/// The DER certificates that anchor timestamp authorities, compiled in:
+/// Vlinder's TSA, whose key is ML-DSA-87 (Ronald, 2026-12-24). Empty until
+/// its certificate exists; if the CA certifies it under the plugin roots,
+/// this list holds those roots.
+const BUILTIN_TSA_ROOTS: &[&[u8]] = &[];
+
 /// The DER certificates of Vlinder's plugin roots, compiled in. Two
 /// SLH-DSA-SHA2-256s roots, a main one and a spare, so a stolen root can be
 /// distrusted in the config and the spare take over without a release
@@ -34,6 +40,15 @@ impl Roots {
     #[must_use]
     pub fn builtin() -> Self {
         Self::from_der(BUILTIN_ROOTS).expect("the built-in roots parse")
+    }
+
+    /// The built-in anchors for timestamp authorities.
+    ///
+    /// # Panics
+    /// Only if a compiled-in anchor doesn't parse, which a test rules out.
+    #[must_use]
+    pub fn builtin_tsa() -> Self {
+        Self::from_der(BUILTIN_TSA_ROOTS).expect("the built-in TSA roots parse")
     }
 
     /// Roots from their DER certificates. Each must be an SLH-DSA-SHA2-256s
@@ -74,6 +89,29 @@ impl Roots {
     }
 }
 
+/// What Lysis trusts and knows: the plugin roots, the roots of timestamp
+/// authorities, and CRLs given besides the ones a manifest bundles (from the
+/// plugin's folder and the config).
+#[derive(Clone, Debug)]
+pub struct TrustStore {
+    /// Where a plugin signer's chain may end.
+    pub roots: Roots,
+    /// Where a timestamp authority's chain may end.
+    pub tsa_roots: Roots,
+    /// More DER CRLs.
+    pub crls: Vec<Vec<u8>>,
+}
+
+impl Default for TrustStore {
+    fn default() -> Self {
+        Self {
+            roots: Roots::builtin(),
+            tsa_roots: Roots::builtin_tsa(),
+            crls: Vec::new(),
+        }
+    }
+}
+
 /// What the owner tightens (the config file sets these from step 4e). It can
 /// distrust certificates and keys, ask for a minimum `versionNumber` and
 /// narrow the allowed algorithms, never widen them.
@@ -84,6 +122,11 @@ pub struct TrustPolicy {
     root_algorithms: BTreeSet<SignatureAlgorithm>,
     certificate_algorithms: BTreeSet<SignatureAlgorithm>,
     digests: BTreeSet<DigestAlgorithm>,
+    timestamp_required: bool,
+    crl_required: bool,
+    clock_skew: u64,
+    crl_grace: u64,
+    tsa_policies: BTreeSet<ObjectIdentifier>,
 }
 
 impl Default for TrustPolicy {
@@ -94,6 +137,11 @@ impl Default for TrustPolicy {
             root_algorithms: Self::ROOT_ALGORITHMS.into_iter().collect(),
             certificate_algorithms: Self::CERTIFICATE_ALGORITHMS.into_iter().collect(),
             digests: DigestAlgorithm::ALL.into_iter().collect(),
+            timestamp_required: true,
+            crl_required: true,
+            clock_skew: 5 * 60,
+            crl_grace: 7 * 24 * 60 * 60,
+            tsa_policies: BTreeSet::new(),
         }
     }
 }
@@ -145,6 +193,63 @@ impl TrustPolicy {
         self
     }
 
+    /// Whether every plugin signature needs a timestamp
+    /// (`plugin-timestamp-required`, default true). Without one, a signature
+    /// counts only while its whole chain is valid now and none of it is
+    /// revoked.
+    pub fn set_timestamp_required(&mut self, required: bool) -> &mut Self {
+        self.timestamp_required = required;
+        self
+    }
+
+    /// Whether every certificate on a path needs a CRL from its issuer
+    /// (`plugin-crl-required`, default true).
+    pub fn set_crl_required(&mut self, required: bool) -> &mut Self {
+        self.crl_required = required;
+        self
+    }
+
+    /// How far a timestamp's `genTime` may be ahead of the local clock, in
+    /// seconds (`plugin-clock-skew`, default 5 minutes).
+    pub fn set_clock_skew(&mut self, seconds: u64) -> &mut Self {
+        self.clock_skew = seconds;
+        self
+    }
+
+    /// How long after a signature's time a CRL must have been issued to
+    /// count for it, in seconds (`plugin-crl-grace`, default 7 days).
+    pub fn set_crl_grace(&mut self, seconds: u64) -> &mut Self {
+        self.crl_grace = seconds;
+        self
+    }
+
+    /// Accept only timestamps under one of these TSA policies. Empty, the
+    /// default, accepts any.
+    pub fn accept_tsa_policy(&mut self, policy: ObjectIdentifier) -> &mut Self {
+        self.tsa_policies.insert(policy);
+        self
+    }
+
+    pub(crate) const fn timestamp_required(&self) -> bool {
+        self.timestamp_required
+    }
+
+    pub(crate) const fn crl_required(&self) -> bool {
+        self.crl_required
+    }
+
+    pub(crate) const fn clock_skew(&self) -> u64 {
+        self.clock_skew
+    }
+
+    pub(crate) const fn crl_grace(&self) -> u64 {
+        self.crl_grace
+    }
+
+    pub(crate) fn tsa_policy_allowed(&self, policy: &ObjectIdentifier) -> bool {
+        self.tsa_policies.is_empty() || self.tsa_policies.contains(policy)
+    }
+
     pub(crate) fn is_distrusted(&self, digest: &[u8; 32]) -> bool {
         self.distrusted.contains(digest)
     }
@@ -189,6 +294,15 @@ pub struct TrustLimits {
     /// The most entries one certificate's `pluginArcs` may have (default
     /// 256).
     pub max_arcs: usize,
+    /// The most CRLs considered, bundled and given together (default 64).
+    pub max_crls: usize,
+    /// The largest CRL file read from beside a plugin, in octets (`max-crl`,
+    /// default 1 MiB).
+    pub max_crl: usize,
+    /// The most timestamp tokens one signature may carry (default 8).
+    pub max_timestamps: usize,
+    /// The most certificates one timestamp token may carry (default 8).
+    pub max_token_certificates: usize,
 }
 
 impl Default for TrustLimits {
@@ -201,6 +315,10 @@ impl Default for TrustLimits {
             max_reads: 64,
             max_binaries: 64,
             max_arcs: 256,
+            max_crls: 64,
+            max_crl: 1 << 20,
+            max_timestamps: 8,
+            max_token_certificates: 8,
         }
     }
 }
@@ -217,6 +335,9 @@ mod tests {
         let r = Roots::builtin();
         assert_eq!(r.len(), BUILTIN_ROOTS.len());
         assert!(r.is_empty());
+        assert!(Roots::builtin_tsa().is_empty());
+        let s = TrustStore::default();
+        assert!(s.roots.is_empty() && s.tsa_roots.is_empty() && s.crls.is_empty());
     }
 
     #[test]
@@ -238,6 +359,17 @@ mod tests {
         assert_eq!(p.min_version(&id), 5);
         assert!(p.is_distrusted(&[1; 32]));
         assert!(!p.is_distrusted(&[2; 32]));
+        assert!(p.timestamp_required() && p.crl_required());
+        assert_eq!((p.clock_skew(), p.crl_grace()), (300, 604_800));
+        assert!(p.tsa_policy_allowed(&id));
+        p.set_timestamp_required(false)
+            .set_crl_required(false)
+            .set_clock_skew(1)
+            .set_crl_grace(2)
+            .accept_tsa_policy(ObjectIdentifier::new_unwrap("1.2.4"));
+        assert!(!p.timestamp_required() && !p.crl_required());
+        assert_eq!((p.clock_skew(), p.crl_grace()), (1, 2));
+        assert!(!p.tsa_policy_allowed(&id));
     }
 }
 

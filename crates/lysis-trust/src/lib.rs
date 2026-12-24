@@ -36,14 +36,17 @@ pub mod algs;
 pub mod asn1;
 mod cert;
 mod chain;
+mod crl;
 pub mod error;
 mod manifest;
 pub mod oids;
 pub mod policy;
+mod tlv;
+mod tsp;
 
 pub use accept::{
     AcceptedPlugin, Claim, PLUGIN_SIGNATURE_CONTEXT, accept, accept_manifest, claimed_plugin,
 };
 pub use error::{Error, ErrorKind, Result};
 pub use manifest::good_name;
-pub use policy::{Roots, TrustLimits, TrustPolicy};
+pub use policy::{Roots, TrustLimits, TrustPolicy, TrustStore};

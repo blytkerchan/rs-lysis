@@ -13,10 +13,12 @@ use crate::asn1::{
 };
 use crate::cert::Cert;
 use crate::chain;
+use crate::crl::{self, Crl};
 use crate::error::{Error, ErrorKind, Result, damaged, limit, refused};
 use crate::manifest;
 use crate::oids;
-use crate::policy::{Roots, TrustLimits, TrustPolicy};
+use crate::policy::{Roots, TrustLimits, TrustPolicy, TrustStore};
+use crate::tsp;
 
 /// The context string every plugin signature uses.
 pub const PLUGIN_SIGNATURE_CONTEXT: &[u8] = b"Lysis plugin";
@@ -106,9 +108,10 @@ impl AcceptedPlugin {
     }
 }
 
-/// Check `bytes`, a DER `SignedPluginManifest`, against `roots`, `policy`
+/// Check `bytes`, a DER `SignedPluginManifest`, against `store`, `policy`
 /// and `limits` at `now`, and accept it when one signature's whole check
-/// passes. Any signature whose path reaches a root and fails a check refuses
+/// passes: its timestamp, its path at the time the timestamp gives, and the
+/// CRLs the manifest bundles and `store` adds. Any signature whose path reaches a root and fails a check refuses
 /// the plugin; signatures whose path reaches no root are ignored and listed
 /// in [`AcceptedPlugin::ignored`].
 ///
@@ -116,7 +119,7 @@ impl AcceptedPlugin {
 /// Why the plugin is refused.
 pub fn accept(
     bytes: &[u8],
-    roots: &Roots,
+    store: &TrustStore,
     policy: &TrustPolicy,
     limits: &TrustLimits,
     now: SystemTime,
@@ -151,7 +154,9 @@ pub fn accept(
             m.name, m.version_number
         ));
     }
+    let roots = &store.roots;
     let bundle = bundle(&signed, roots, limits)?;
+    let crls = crls(&signed, store, limits)?;
     let now = now.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let mut signer_ids = BTreeSet::new();
     if !signed
@@ -164,7 +169,15 @@ pub fn accept(
     let mut signers = Vec::new();
     let mut ignored = Vec::new();
     for s in &signed.signatures {
-        match signature(s, m, digest, &bundle, roots, policy, limits, now)? {
+        let ctx = Context {
+            bundle: &bundle,
+            store,
+            crls: &crls,
+            policy,
+            limits,
+            now,
+        };
+        match signature(s, m, digest, &ctx)? {
             Ok(signer) => signers.push(signer),
             Err(why) => ignored.push(why),
         }
@@ -215,6 +228,42 @@ pub fn claimed_plugin(bytes: &[u8], limits: &TrustLimits) -> Option<Claim> {
     })
 }
 
+/// Parse the bundled CRLs and the store's.
+fn crls(
+    signed: &SignedPluginManifest,
+    store: &TrustStore,
+    limits: &TrustLimits,
+) -> Result<Vec<Crl>> {
+    let bundled = signed.crls.as_deref().unwrap_or(&[]);
+    if bundled.len() + store.crls.len() > limits.max_crls {
+        return limit(format!(
+            "more than {} CRLs, bundled and given (max-crls)",
+            limits.max_crls
+        ));
+    }
+    let mut out = Vec::with_capacity(bundled.len() + store.crls.len());
+    for any in bundled {
+        let der = any
+            .to_der()
+            .or_else(|e| damaged(format!("a CRL doesn't re-encode: {e}")))?;
+        out.push(Crl::parse(&der)?);
+    }
+    for der in &store.crls {
+        out.push(Crl::parse(der)?);
+    }
+    Ok(out)
+}
+
+/// What every signature is checked with.
+struct Context<'a> {
+    bundle: &'a [Cert],
+    store: &'a TrustStore,
+    crls: &'a [Crl],
+    policy: &'a TrustPolicy,
+    limits: &'a TrustLimits,
+    now: u64,
+}
+
 /// Parse the carried certificates and refuse an ambiguous bundle: two with
 /// one key, two with one subject, or one named like a root.
 fn bundle(signed: &SignedPluginManifest, roots: &Roots, limits: &TrustLimits) -> Result<Vec<Cert>> {
@@ -243,17 +292,21 @@ fn bundle(signed: &SignedPluginManifest, roots: &Roots, limits: &TrustLimits) ->
 /// Check one signature. `Ok(Ok(signer))` when it passes, `Ok(Err(why))`
 /// when its path reaches no root (ignored), `Err` when its path reaches a
 /// root and a check fails.
-#[allow(clippy::too_many_arguments)]
 fn signature(
     s: &PluginSignature,
     m: &PluginManifest,
     digest: DigestAlgorithm,
-    bundle: &[Cert],
-    roots: &Roots,
-    policy: &TrustPolicy,
-    limits: &TrustLimits,
-    now: u64,
+    ctx: &Context<'_>,
 ) -> Result<std::result::Result<[u8; 32], String>> {
+    let Context {
+        bundle,
+        store,
+        crls,
+        policy,
+        limits,
+        now,
+    } = *ctx;
+    let roots = &store.roots;
     let info = &s.signer_info;
     if info.signer_id.algorithm != m.digest_algorithm {
         return refused("a signature's signerId isn't made with the manifest's digest algorithm");
@@ -272,12 +325,48 @@ fn signature(
     if let Some(why) = path.untrusted_root(policy) {
         return Ok(Err(why));
     }
-    path.check(policy, now)?;
+    let tokens = s.timestamps.as_deref().unwrap_or(&[]);
+    if tokens.len() > limits.max_timestamps {
+        return limit(format!(
+            "a signature carries more than {} timestamps (max-timestamps)",
+            limits.max_timestamps
+        ));
+    }
+    let when = match tokens.first() {
+        // Only the first token counts: renewals come later.
+        Some(token) => {
+            let der = token
+                .to_der()
+                .or_else(|e| damaged(format!("a timestamp doesn't re-encode: {e}")))?;
+            let stamp = tsp::check(
+                &der,
+                info.signature.as_bytes(),
+                &store.tsa_roots,
+                crls,
+                policy,
+                limits,
+                now,
+            )?;
+            path.check(policy, chain::At::Stamped(stamp.lo, stamp.hi))?;
+            crl::When::Signed(stamp.hi)
+        }
+        None if policy.timestamp_required() => {
+            return refused(format!(
+                "a signature on {} has no timestamp, and the trust policy requires one (plugin-timestamp-required)",
+                m.name
+            ));
+        }
+        None => {
+            path.check(policy, chain::At::Now(now))?;
+            crl::When::Now(now)
+        }
+    };
+    crl::check(&path, crls, when, policy)?;
     let alg = SignatureAlgorithm::from_identifier(&info.algorithm);
     if alg != Some(signer.key_alg) {
         return refused("a signature's algorithm isn't its signer's key algorithm");
     }
-    let context = PluginSignedContext {
+    let signed_context = PluginSignedContext {
         purpose: oids::ID_LYSIS_PLUGIN_SIGNATURE,
         signer_id: Digest {
             algorithm: info.signer_id.algorithm.clone(),
@@ -286,7 +375,7 @@ fn signature(
         algorithms: vec![info.algorithm.clone()],
         plugin_manifest: m.clone(),
     };
-    let message = context
+    let message = signed_context
         .to_der()
         .or_else(|e| damaged(format!("a signed context doesn't encode: {e}")))?;
     if !signer.key_alg.verify(
@@ -319,7 +408,13 @@ pub fn accept_manifest(
     policy: &TrustPolicy,
     limits: &TrustLimits,
 ) -> Result<AcceptedPlugin> {
-    accept(bytes, &Roots::builtin(), policy, limits, SystemTime::now())
+    accept(
+        bytes,
+        &TrustStore::default(),
+        policy,
+        limits,
+        SystemTime::now(),
+    )
 }
 
 #[cfg(test)]

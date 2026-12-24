@@ -61,6 +61,10 @@ pub(crate) struct Cert {
     pub(crate) key_usage: Option<KeyUsage>,
     pub(crate) eku: Option<Eku>,
     pub(crate) arcs: Option<PluginArcs>,
+    /// The content octets of its serial number's INTEGER.
+    pub(crate) serial: Vec<u8>,
+    /// Its subjectKeyIdentifier, if it has one.
+    pub(crate) ski: Option<Vec<u8>>,
 }
 
 impl Cert {
@@ -131,6 +135,8 @@ impl Cert {
             key_usage: None,
             eku: None,
             arcs: None,
+            serial: tbs.serial_number().as_bytes().to_vec(),
+            ski: None,
         };
         let mut seen = BTreeSet::new();
         for e in tbs.extensions().map_or(&[][..], Vec::as_slice) {
@@ -162,6 +168,10 @@ impl Cert {
                 critical,
                 purposes: e.0,
             });
+        } else if *id == ext::SUBJECT_KEY_ID {
+            let k = der::asn1::OctetString::from_der(value)
+                .or_else(|_| refused(bad("subjectKeyIdentifier")))?;
+            self.ski = Some(k.as_bytes().to_vec());
         } else if *id == oids::ID_LYSIS_PE_PLUGIN_ARCS {
             if !critical {
                 return refused("a certificate's pluginArcs extension isn't critical");
@@ -188,14 +198,7 @@ impl Cert {
             return refused(format!(
                 "a certificate has name constraints or policies ({id}), which plugin trust refuses"
             ));
-        } else if critical
-            && ![
-                ext::SUBJECT_KEY_ID,
-                ext::AUTHORITY_KEY_ID,
-                ext::CRL_DISTRIBUTION_POINTS,
-            ]
-            .contains(id)
-        {
+        } else if critical && ![ext::AUTHORITY_KEY_ID, ext::CRL_DISTRIBUTION_POINTS].contains(id) {
             return refused(format!(
                 "a certificate has an unknown critical extension, {id}"
             ));

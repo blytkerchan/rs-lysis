@@ -32,7 +32,7 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use der::asn1::ObjectIdentifier;
-use lysis_trust::{AcceptedPlugin, Roots, TrustLimits, TrustPolicy};
+use lysis_trust::{AcceptedPlugin, TrustLimits, TrustPolicy, TrustStore};
 
 /// The Rust target triple this build is for, as manifests name platforms.
 pub const PLATFORM: &str = env!("LYSIS_TARGET");
@@ -43,11 +43,16 @@ pub const EXE_SUFFIX: &str = std::env::consts::EXE_SUFFIX;
 /// The extension of a signed manifest file.
 pub const MANIFEST_EXTENSION: &str = "lysplugin";
 
+/// The extension of a CRL file beside a plugin.
+pub const CRL_EXTENSION: &str = "crl";
+
 /// What trust checks apply when scanning.
 #[derive(Clone, Debug)]
 pub struct Trust {
-    /// The roots a chain may end at: [`Roots::builtin`] in a release.
-    pub roots: Roots,
+    /// The roots plugin signers and timestamp authorities chain to, and the
+    /// CRLs from the config: [`TrustStore::default`] in a release. CRLs in a
+    /// plugin's folder are added for that plugin.
+    pub store: TrustStore,
     /// The owner's policy.
     pub policy: TrustPolicy,
     /// The limits on what is read.
@@ -63,7 +68,7 @@ pub struct Trust {
 impl Default for Trust {
     fn default() -> Self {
         Self {
-            roots: Roots::builtin(),
+            store: TrustStore::default(),
             policy: TrustPolicy::default(),
             limits: TrustLimits::default(),
             max_plugins: 256,
@@ -325,7 +330,11 @@ fn install(
             }
         )));
     }
-    let accepted = lysis_trust::accept(&bytes, &trust.roots, &trust.policy, &trust.limits, now)
+    let mut store = trust.store.clone();
+    store
+        .crls
+        .extend(crls_beside(folder, &trust.limits).map_err(fail)?);
+    let accepted = lysis_trust::accept(&bytes, &store, &trust.policy, &trust.limits, now)
         .map_err(|e| fail(e.to_string()))?;
     let Some(binary) = accepted.binary(PLATFORM) else {
         return Err(fail(format!("its manifest has no binary for {PLATFORM}")));
@@ -343,6 +352,31 @@ fn install(
     let program =
         std::path::absolute(&program).map_err(|e| fail(format!("can't find its program: {e}")))?;
     Ok(InstalledPlugin { accepted, program })
+}
+
+/// The `*.crl` files in a plugin's folder, in name order: regular files
+/// only, each at most `max-crl` octets, and at most one more than
+/// `max-crls`, so the count is refused without reading every file.
+fn crls_beside(folder: &Path, limits: &TrustLimits) -> Result<Vec<Vec<u8>>, String> {
+    let mut paths: Vec<PathBuf> = fs::read_dir(folder)
+        .map_err(|e| format!("can't list its folder: {e}"))?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|x| x == CRL_EXTENSION))
+        .collect();
+    paths.sort();
+    paths
+        .iter()
+        .take(limits.max_crls.saturating_add(1))
+        .map(|p| {
+            read_limited(p, limits.max_crl, "max-crl").map_err(|e| {
+                format!(
+                    "can't read {}: {e}",
+                    p.file_name()
+                        .map_or_else(String::new, |n| n.to_string_lossy().into_owned())
+                )
+            })
+        })
+        .collect()
 }
 
 /// Open `path` for reading only if it is a regular file: never through a
