@@ -149,6 +149,9 @@ pub struct SettingArgs {
     /// Reader limit: most memory one xz decode may use.
     #[arg(long, value_name = "SIZE", value_parser = parse_size)]
     pub max_xz_memory: Option<u64>,
+    /// Reader limit: most entries in the table of plugin steps.
+    #[arg(long, value_name = "N", value_parser = parse_count)]
+    pub max_plugin_steps: Option<u64>,
 }
 
 fn parse_exclude(s: &str) -> Result<Option<Codec>, String> {
@@ -160,7 +163,7 @@ fn parse_exclude(s: &str) -> Result<Option<Codec>, String> {
 }
 
 impl SettingArgs {
-    const fn limits(&self) -> [Option<u64>; 6] {
+    const fn limits(&self) -> [Option<u64>; 7] {
         [
             self.max_header,
             self.max_blob_prefix,
@@ -168,6 +171,7 @@ impl SettingArgs {
             self.max_records,
             self.max_zstd_window_log,
             self.max_xz_memory,
+            self.max_plugin_steps,
         ]
     }
 }
@@ -231,10 +235,11 @@ struct FileSettings {
     max_records: Option<CountValue>,
     max_zstd_window_log: Option<CountValue>,
     max_xz_memory: Option<SizeValue>,
+    max_plugin_steps: Option<CountValue>,
 }
 
 impl FileSettings {
-    fn limits(&self) -> [Option<u64>; 6] {
+    fn limits(&self) -> [Option<u64>; 7] {
         [
             self.max_header.as_ref().map(|v| v.0),
             self.max_blob_prefix.as_ref().map(|v| v.0),
@@ -242,6 +247,7 @@ impl FileSettings {
             self.max_records.as_ref().map(|v| v.0),
             self.max_zstd_window_log.as_ref().map(|v| v.0),
             self.max_xz_memory.as_ref().map(|v| v.0),
+            self.max_plugin_steps.as_ref().map(|v| v.0),
         ]
     }
 }
@@ -309,7 +315,7 @@ pub struct Settings {
     /// `temp-dir`.
     pub temp_dir: Setting<Option<PathBuf>>,
     /// The reader limits, in the order of [`limits::ALL`].
-    pub limits: [Setting<u64>; 6],
+    pub limits: [Setting<u64>; 7],
 }
 
 impl Default for Settings {
@@ -488,7 +494,13 @@ impl Settings {
 
 /// A limit's value: a size, except for the two that are counts.
 fn show_limit(spec: &LimitSpec, v: u64) -> String {
-    if *spec == limits::MAX_RECORDS || *spec == limits::MAX_ZSTD_WINDOW_LOG {
+    if [
+        limits::MAX_RECORDS,
+        limits::MAX_ZSTD_WINDOW_LOG,
+        limits::MAX_PLUGIN_STEPS,
+    ]
+    .contains(spec)
+    {
         v.to_string()
     } else {
         show_size(v)

@@ -1,0 +1,170 @@
+Feature: Plugin steps in the format
+  As a reader of archives that a later lysis may write
+  I want each plugin step named by its index in the manifest's table of plugin steps
+  So that a file that needs a plugin says which one, and nothing is decoded by the wrong step
+
+  The table counts across the chain of manifests: an index counts from the
+  first manifest's first entry, and each manifest lists only the entries it
+  adds. This version runs no plugins yet, so it refuses every plugin step,
+  after checking that the archive names it correctly.
+
+  Scenario: An archive written today names no plugin steps
+    Given an archive written with "a.txt" holding 65536 bytes of repeated text
+    Then the manifest has no table of plugin steps
+    And the codec of "a.txt" is a built-in, encoded as an ENUMERATED
+
+  Scenario Outline: A reserved or unknown built-in codec is refused when its file is extracted
+    Given a crafted archive
+    And its "a.txt" is a blob with the built-in codec value <value>
+    And its "b.txt" is a stored blob holding "fine"
+    Then opening the archive succeeds
+    And extracting "a.txt" fails, saying "<message>"
+    And reading "b.txt" gives "fine"
+    And listing "a.txt" names its codec "codec <value>"
+    And listing "b.txt" names its codec "stored"
+
+    Examples:
+      | value | message                                |
+      | 3     | OpenZL is the lysis-openzl plugin      |
+      | 4     | value 4 (cmix) is reserved             |
+      | 7     | needs a newer lysis: the built-in codec value 7 |
+
+  Scenario Outline: The writer names a built-in's implementation and no plugin step's
+    Given a new archive using "SHA-2-256"
+    When I try to store "x" as a <kind> blob that names <which> implementation
+    Then it fails, saying "<message>"
+
+    Examples:
+      | kind     | which  | message                                        |
+      | built-in | no     | a built-in codec must name its implementation  |
+      | built-in | a-long | 1 to 128 octets                                |
+      | plugin   | an     | must not name an implementation                |
+
+  Scenario: A blob made by a plugin codec names the plugin it needs
+    Given a crafted archive
+    And its table lists the plugin step "1.3.6.1.4.1.49974.1.0.1.2.2.1.1" in format 1 by "lysis-openzl 0.1.0; openzl 0.3.0"
+    And its "a.txt" is a blob made by plugin step 0
+    And its "b.txt" is a stored blob holding "fine"
+    Then opening the archive succeeds
+    And extracting "a.txt" fails, saying "needs a plugin: one that reads format 1 of 1.3.6.1.4.1.49974.1.0.1.2.2.1.1 (the archive says it was written by lysis-openzl 0.1.0; openzl 0.3.0)"
+    And reading "b.txt" gives "fine"
+    And listing "a.txt" names its codec "1.3.6.1.4.1.49974.1.0.1.2.2.1.1 format 1"
+
+  Scenario: A plugin codec's blob must not name an implementation of its own
+    Given a crafted archive
+    And its table lists the plugin step "1.3.6.1.4.1.49974.1.0.1.2.2.1.1" in format 1 by "lysis-openzl 0.1.0"
+    And its "a.txt" is a blob made by plugin step 0 that also names an implementation
+    Then extracting "a.txt" fails, saying "names an implementation"
+
+  Scenario: An index past the end of the table is refused as damage
+    Given a crafted archive
+    And its table lists the plugin step "1.3.6.1.4.1.49974.1.0.1.2.2.1.1" in format 1 by "lysis-openzl 0.1.0"
+    And its "a.txt" is a blob made by plugin step 1
+    Then extracting "a.txt" fails, saying "plugin step 1, but the archive lists 1"
+    And listing "a.txt" fails, saying "plugin step 1, but the archive lists 1"
+
+  Scenario: An index counts across the chain of manifests
+    Given a crafted archive
+    And its table lists the plugin step "1.3.6.1.4.1.49974.1.0.1.2.2.1.1" in format 1 by "lysis-openzl 0.1.0"
+    And its "a.txt" is a blob made by plugin step 0
+    And it is appended to
+    And its table lists the plugin step "1.3.6.1.4.1.49974.1.0.1.2.2.1.2" in format 2 by "lysis-openzl 0.2.0"
+    And its "c.txt" is a blob made by plugin step 1
+    Then extracting "a.txt" fails, saying "format 1 of 1.3.6.1.4.1.49974.1.0.1.2.2.1.1"
+    And extracting "c.txt" fails, saying "format 2 of 1.3.6.1.4.1.49974.1.0.1.2.2.1.2"
+
+  Scenario: An append reuses a content or blob only when its plugin steps resolve
+    Given a crafted archive
+    And its table lists the plugin step "1.3.6.1.4.1.49974.1.0.1.2.1.2.1" in format 1 by "lysis-preflate 0.1.0"
+    And its "good.bin" is a stored blob prepped by plugin step 0
+    And its "dangling.bin" is a stored blob prepped by plugin step 4
+    And its "codec.bin" is a blob made by plugin step 0
+    When I try to append "copy.bin" holding the bytes of the crafted "good.bin"
+    Then the append succeeds
+    And extracting "copy.bin" fails, saying "needs a plugin: one that reads format 1"
+    When I try to append "again.bin" holding the bytes of the crafted "dangling.bin"
+    Then it fails, saying "a prep step refers to plugin step 4, but the archive lists 1"
+    When I try to append "blob.bin" holding the bytes of the crafted "codec.bin"
+    Then it fails, saying "is a prep step, not a codec"
+
+  Scenario: A step id of a kind this version doesn't know is kept, and refused only where it is used
+    Given a crafted archive
+    And its "a.txt" is a stored blob prepped by a step of an unknown kind
+    And its "c.txt" is a blob made by a codec of an unknown kind
+    And its "b.txt" is a stored blob holding "fine"
+    And it is appended to
+    And its "d.txt" is a stored blob holding "also fine"
+    Then opening the archive succeeds
+    And extracting "a.txt" fails, saying "needs a newer lysis: a prep step of a kind this version doesn't know"
+    And extracting "c.txt" fails, saying "needs a newer lysis: a codec of a kind this version doesn't know"
+    And listing "c.txt" names its codec "an unknown codec"
+    And reading "b.txt" gives "fine"
+    And reading "d.txt" gives "also fine"
+
+  Scenario: An entry listed twice in the chain is refused
+    Given a crafted archive
+    And its table lists the plugin step "1.3.6.1.4.1.49974.1.0.1.2.2.1.1" in format 1 by "lysis-openzl 0.1.0"
+    And its "a.txt" is a blob made by plugin step 0
+    And it is appended to
+    And its table lists the plugin step "1.3.6.1.4.1.49974.1.0.1.2.2.1.1" in format 1 by "lysis-openzl 0.1.0"
+    Then extracting "a.txt" fails, saying "lists the same plugin step twice"
+
+  Scenario: A prep step can't be used as a codec, nor a codec as a prep step
+    Given a crafted archive
+    And its table lists the plugin step "1.3.6.1.4.1.49974.1.0.1.2.1.2.1" in format 1 by "lysis-preflate 0.1.0"
+    And its table lists the plugin step "1.3.6.1.4.1.49974.1.0.1.2.2.1.1" in format 1 by "lysis-openzl 0.1.0"
+    And its "a.txt" is a blob made by plugin step 0
+    And its "b.txt" is a stored blob prepped by plugin step 1
+    Then extracting "a.txt" fails, saying "is a prep step, not a codec"
+    And extracting "b.txt" fails, saying "is a codec, not a prep step"
+
+  Scenario Outline: A malformed table of plugin steps is refused when the archive is opened
+    Given a crafted archive
+    And its table <entry>
+    Then opening the archive fails, saying "<message>"
+
+    Examples:
+      | entry                                                                                      | message                       |
+      | is empty                                                                                   | an empty table of plugin steps |
+      | lists the plugin step "1.3.6.1.4.1.49974.1.0.1.2.2.1.1" in format 0 by "lysis-openzl 0.1.0"  | format version 0              |
+      | lists the plugin step "1.3.6.1.4.1.49974.1.0.1.2.2.1.1" in format 1 by ""                    | 1 to 128 octets               |
+      | lists the plugin step "1.3.6.1.4.1.49974.1.0.1.2.2.1.1" in format 1 by "lysis-ozé 0.1.0"     | printable ASCII               |
+      | lists the plugin step "1.3.6.1.4.1.49974.1.0.1.2.2.3.1" in format 1 by "lysis-openzl 0.1.0"  | outside its plugin's codec and prep arcs |
+      | lists the plugin step "1.3.6.1.4.1.49974.1.0.1.2.2" in format 1 by "lysis-openzl 0.1.0"      | outside its plugin's codec and prep arcs |
+
+  Scenario: An implementation string longer than 128 octets is refused
+    Given a crafted archive
+    And its table lists a plugin step whose implementation is 129 octets long
+    Then opening the archive fails, saying "1 to 128 octets"
+
+  Scenario Outline: Reserved and unknown built-in prep steps are refused when their file is extracted
+    Given a crafted archive
+    And its "a.txt" is a stored blob prepped by the built-in prep value <value>
+    Then opening the archive succeeds
+    And extracting "a.txt" fails, saying "<message>"
+
+    Examples:
+      | value | message                                |
+      | 1     | preflate is the lysis-preflate plugin  |
+      | 3     | value 3 is reserved                    |
+      | 9     | needs a newer lysis: the built-in prep value 9 |
+
+  Scenario: A prep step made by a plugin names the plugin it needs
+    Given a crafted archive
+    And its table lists the plugin step "1.3.6.1.4.1.49974.1.0.1.2.1.2.1" in format 1 by "lysis-preflate 0.1.0; preflate-rs 0.7.6"
+    And its "a.txt" is a stored blob prepped by plugin step 0
+    Then extracting "a.txt" fails, saying "needs a plugin: one that reads format 1 of 1.3.6.1.4.1.49974.1.0.1.2.1.2.1 (the archive says it was written by lysis-preflate 0.1.0; preflate-rs 0.7.6)"
+
+  Scenario Outline: A content's prep steps must agree with its sizes
+    Given a crafted archive
+    And its "a.txt" is a stored blob prepped by the built-in prep value 1
+    And that content <change>
+    Then opening the archive fails, saying "<message>"
+
+    Examples:
+      | change                                       | message                                  |
+      | has no prepped size                          | has prep steps but no prepped size       |
+      | has a prepped size one more than its last step's | last prep step's size isn't its prepped size |
+      | has no prep steps but keeps its prepped size | has a prepped size but no prep steps     |
+      | has a built-in prep step with no implementation | a built-in prep step must name its implementation |
+      | has a plugin prep step with an implementation | a plugin prep step must not name an implementation |

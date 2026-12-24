@@ -102,6 +102,13 @@ pub fn open_archive(data: &[u8]) {
         }
         let missing = Digest::of(header.digest_algorithm, b"not a key");
         let _ = r.read_payload(&missing, &mut sink());
+        // The table of plugin steps reads the older manifests back along
+        // `previous`; a chain that checks out gives a table.
+        let table = r.transforms().map(<[_]>::len);
+        assert!(
+            !chain_ok || table.is_ok(),
+            "a sound chain has a table: {table:?}"
+        );
     }
     if let Ok(w) = ContainerWriter::append(Cursor::new(data.to_vec()))
         && let Ok(out) = w.finish()
@@ -163,36 +170,63 @@ fn chain_base() -> &'static Vec<Vec<u8>> {
     })
 }
 
-/// Use the input as the three manifests of a valid archive (the first two
-/// each behind a two-octet big-endian length, the third the rest), with
-/// every trailer's offset, digest and CRC recomputed, so the older manifests
-/// and the links between them get fuzzed by the chain check.
+/// Use the input as the three manifests of a valid archive (after a flags
+/// octet, the first two each behind a two-octet big-endian length, the third
+/// the rest), with every trailer's offset, digest and CRC recomputed. When
+/// the flags' low bit is clear, every previous digest that a later manifest
+/// names is set to the record before it, so the checks behind it are
+/// reached; when it is set, the digests stay as the input has them, so the
+/// mismatches are fuzzed too.
 pub fn sealed_chain(data: &[u8]) {
+    if let Some(archive) = chain_archive(data) {
+        open_archive(&archive);
+        // And what extract, verify and list do with it, past every digest:
+        // the refusals of plugin steps over the whole chain's table.
+        extract(&archive);
+    }
+}
+
+/// The archive [`sealed_chain`] builds from its input, or `None` when the
+/// input is too short for its two length prefixes.
+fn chain_archive(data: &[u8]) -> Option<Vec<u8>> {
     let groups = chain_base();
+    let (&flags, data) = data.split_first()?;
+    let repair = flags & 1 == 0;
     let mut values = Vec::new();
     let mut rest = data;
     for _ in 0..2 {
-        let Some((len, tail)) = rest.split_first_chunk::<2>() else {
-            return;
-        };
+        let (len, tail) = rest.split_first_chunk::<2>()?;
         let len = usize::from(u16::from_be_bytes(*len));
         if tail.len() < len {
-            return;
+            return None;
         }
         values.push(&tail[..len]);
         rest = &tail[len..];
     }
     values.push(rest);
+    let hash = lysis::HashAlgorithm::Sha2_256;
     let mut archive = groups[0].clone();
+    let mut previous: Option<Digest> = None;
     for (blobs, value) in groups[1..].iter().zip(values) {
         archive.extend(blobs);
         let offset = archive.len() as u64;
-        let record = wrap_record(RecordKind::Manifest, value);
-        let digest = Digest::of(lysis::HashAlgorithm::Sha2_256, &record);
+        // A manifest that names a previous digest gets the right one, so the
+        // checks behind it are reached; leaving it out is still fuzzed.
+        let fixed = Manifest::from_der(value)
+            .ok()
+            .filter(|_| repair)
+            .and_then(|mut m| {
+                m.previous_digest.as_ref()?;
+                m.previous_digest = Some(previous.clone()?);
+                m.to_der().ok()
+            });
+        let record = wrap_record(RecordKind::Manifest, fixed.as_deref().unwrap_or(value));
+        let digest = Digest::of(hash, &record);
         archive.extend(&record);
-        archive.extend(Trailer::record(offset, digest).expect("trailer"));
+        archive.extend(Trailer::record(offset, digest.clone()).expect("trailer"));
+        previous = Some(digest);
     }
-    open_archive(&archive);
+    Some(archive)
 }
 
 /// Replace the trailer of a valid archive with one that points anywhere,
@@ -273,6 +307,13 @@ pub fn extract(data: &[u8]) {
     for e in &entries {
         // What `lysis list` reads: never decodes, so never over a limit.
         if let Ok(parts) = r.parts(e) {
+            for p in &parts {
+                if let Ok(name) = r.codec_name(&p.codec.codec) {
+                    assert!(!name.is_empty(), "every codec has a name");
+                } else {
+                    assert!(!verified, "verify passed but {:?} can't be listed", e.path);
+                }
+            }
             let listed: u64 = parts.iter().map(|p| p.decoded_size).sum();
             if verified {
                 let content = r.content(e).expect("verify found it");
@@ -331,11 +372,11 @@ pub fn decode(data: &[u8]) {
         2 => Codec::Xz,
         _ => Codec::Stored,
     };
-    let info = lysis::format::CodecInfo {
+    let info = lysis::format::CodecInfo::builtin(
         codec,
-        implementation: "fuzz".into(),
-        params: (codec != Codec::Stored).then(|| lysis::container::octets(params).expect("octets")),
-    };
+        "fuzz".into(),
+        (codec != Codec::Stored).then(|| lysis::container::octets(params).expect("octets")),
+    );
     let mut out = Vec::new();
     let r = lysis::codec::decode(&info, size, &mut &payload[..], &mut out, &fuzz_limits());
     assert!(
@@ -344,5 +385,177 @@ pub fn decode(data: &[u8]) {
     );
     if r.is_ok() {
         assert_eq!(out.len() as u64, size, "Ok means exactly the recorded size");
+    }
+}
+
+/// A transform for `plugin_messages`: forward and inverse give back their
+/// input, so `serve`'s own checks of the output are reached.
+struct Echo;
+
+impl lysis_plugin::serve::Transform for Echo {
+    fn hello(&self) -> (String, Vec<lysis_plugin::proto::Offer>) {
+        let id = lysis::der::asn1::ObjectIdentifier::new_unwrap("1.3.6.1.4.1.49974.1.0.1.2.99.1.1");
+        let offer = lysis_plugin::proto::Offer {
+            id,
+            writes: 1,
+            reads: vec![1, 2],
+            max_expansion: None,
+        };
+        ("echo 1".into(), vec![offer])
+    }
+
+    fn takes(&mut self, _: &lysis::der::asn1::ObjectIdentifier, name: &str, _: &[u8]) -> bool {
+        name.len() % 2 == 0
+    }
+
+    fn memory(
+        &mut self,
+        _: &lysis::der::asn1::ObjectIdentifier,
+        format_version: u64,
+        _: &[u8],
+    ) -> Result<u64, String> {
+        if format_version == 2 {
+            Err("no".into())
+        } else {
+            Ok(0)
+        }
+    }
+
+    fn forward(
+        &mut self,
+        _: &lysis::der::asn1::ObjectIdentifier,
+        input: Vec<u8>,
+        _: u64,
+    ) -> Result<lysis_plugin::proto::Forwarded, String> {
+        Ok(lysis_plugin::proto::Forwarded::Output {
+            params: input.iter().take(2).copied().collect(),
+            data: input,
+        })
+    }
+
+    fn inverse(
+        &mut self,
+        _: &lysis::der::asn1::ObjectIdentifier,
+        _: u64,
+        _: &[u8],
+        input: Vec<u8>,
+        _: u64,
+    ) -> Result<Vec<u8>, String> {
+        Ok(input)
+    }
+}
+
+/// Whatever decodes as `T` encodes back to the same bytes, and its range
+/// check doesn't panic.
+fn canonical<T>(msg: &[u8], check: impl Fn(&T))
+where
+    T: for<'a> Decode<'a> + Encode + std::fmt::Debug,
+{
+    if let Ok(v) = T::from_der(msg) {
+        assert_eq!(v.to_der().expect("re-encode"), msg, "{v:?}");
+        check(&v);
+    }
+}
+
+/// The plugin protocol's messages, read as both sides read them: every
+/// message that decodes is canonical DER; `serve` answers arbitrary host
+/// input without a panic and never writes a message past the ceiling; the
+/// host's reading of output stays within its limit.
+pub fn plugin_messages(data: &[u8]) {
+    use lysis_plugin::frame::{MAX_MESSAGE, read_message};
+    use lysis_plugin::proto::{Answer, Data, HostHello, PluginHello, Request};
+    let mut rest = data;
+    while let Ok(msg) = read_message(&mut rest) {
+        assert!(msg.len() <= MAX_MESSAGE);
+        let host = HostHello::new();
+        canonical::<HostHello>(&msg, |h| drop(h.check()));
+        canonical::<PluginHello>(&msg, |h| drop(h.check(&host)));
+        canonical::<Request>(&msg, |r| drop(r.check()));
+        canonical::<Data>(&msg, |d| drop(d.check()));
+        canonical::<Answer>(&msg, |a| drop(a.check()));
+    }
+    let mut out = Vec::new();
+    let _ = lysis_plugin::serve::serve(&mut &data[..], &mut out, &mut Echo);
+    let mut answers = &out[..];
+    while !answers.is_empty() {
+        let msg = read_message(&mut answers).expect("serve writes whole messages");
+        assert!(msg.len() <= MAX_MESSAGE);
+    }
+    let (limit, exact) = data
+        .first()
+        .map_or((0, false), |b| (u64::from(*b) * 16, b % 2 == 1));
+    if let Ok(got) = lysis_plugin::host::read_output(&mut &data[1.min(data.len())..], limit, exact)
+    {
+        assert!(got.len() as u64 <= limit);
+        assert!(!exact || got.len() as u64 == limit);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The plugin protocol seeds reach past the hellos: the host session is
+    /// answered in full, and the plugin's output is read to its end.
+    #[test]
+    fn the_plugin_seeds_reach_the_requests() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("seeds/plugin");
+        let session = std::fs::read(dir.join("host-session")).expect("seed");
+        let mut out = Vec::new();
+        lysis_plugin::serve::serve(&mut &session[..], &mut out, &mut Echo).expect("serve");
+        // The hello, then takes, memory, a forward's start, chunk and end,
+        // and an inverse's start, chunk and end.
+        let mut rest = &out[..];
+        let mut n = 0;
+        while !rest.is_empty() {
+            lysis_plugin::frame::read_message(&mut rest).expect("message");
+            n += 1;
+        }
+        assert_eq!(n, 9);
+        let exact = std::fs::read(dir.join("output-exact")).expect("seed");
+        let got = lysis_plugin::host::read_output(&mut &exact[1..], 16, true).expect("output");
+        assert_eq!(got, [7u8; 16]);
+        for f in ["host-session", "output-exact", "plugin-answers"] {
+            plugin_messages(&std::fs::read(dir.join(f)).expect("seed"));
+        }
+    }
+
+    /// The plugin-step seeds reach the table: each builds a sound chain
+    /// whose table counts across its manifests, so the fuzzer starts from
+    /// inputs past the digest and chain checks.
+    #[test]
+    fn the_plugin_step_seeds_reach_the_table() {
+        let bytes = include_bytes!("../seeds/archives/plugins.lys");
+        let mut r = ContainerReader::open(Cursor::new(&bytes[..])).expect("open");
+        r.check_chain().expect("chain");
+        assert_eq!(r.transforms().expect("table").len(), 3);
+        open_archive(bytes);
+        extract(bytes);
+
+        let chain = chain_archive(include_bytes!("../seeds/chains/plugins")).expect("long enough");
+        let mut r = ContainerReader::open(Cursor::new(&chain[..])).expect("open");
+        r.check_chain().expect("chain");
+        assert_eq!(r.transforms().expect("table").len(), 3);
+        sealed_chain(include_bytes!("../seeds/chains/plugins"));
+        let mixed = chain_archive(include_bytes!("../seeds/chains/mixed")).expect("long enough");
+        let mut r = ContainerReader::open(Cursor::new(&mixed[..])).expect("open");
+        assert_eq!(r.check_chain().expect("chain").len(), 3);
+        for seed in ["appended", "mixed", "plugins"] {
+            let path = format!("{}/seeds/archives/{seed}.lys", env!("CARGO_MANIFEST_DIR"));
+            let bytes = std::fs::read(path).expect("seed");
+            let mut r = ContainerReader::open(Cursor::new(&bytes[..])).expect("open");
+            r.check_chain()
+                .expect("each append names the manifest before it");
+        }
+
+        let rich = include_bytes!("../seeds/archives/rich.lys");
+        let mut r = ContainerReader::open(Cursor::new(&rich[..])).expect("open");
+        assert_eq!(r.transforms().expect("table").len(), 1);
+        sealed_manifest(include_bytes!(
+            "../seeds/manifests/rich-value3-Manifest.der"
+        ));
+        for seed in [&bytes[..], &rich[..]] {
+            der_records(seed);
+        }
     }
 }

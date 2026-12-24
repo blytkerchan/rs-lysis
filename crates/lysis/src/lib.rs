@@ -18,6 +18,7 @@ pub mod files;
 pub mod format;
 pub mod hash;
 pub mod limits;
+pub mod steps;
 
 /// The DER crate the format types are built on, so callers (and the fuzz
 /// targets) encode and decode with the same version.
