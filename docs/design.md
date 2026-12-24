@@ -107,7 +107,7 @@ Decided by Ronald (2026-12-19): the CLI takes a YAML config file, and each layer
     | `max-segment` | 16 MiB | 16 MiB (the format's) |
     | `max-zstd-window-log` (per decode) | 27 | 31 |
     | `max-xz-memory` (per decode) | 1 GiB | 4 GiB |
-    | `max-prep-expansion` (prepped size over original, proposed) | 64 | 1,032 |
+    | `max-expansion` (output over input, per codec and prep step, proposed) | 64 for a prep step, none for a codec | the step's own bound (below) |
     | `plugin-max-memory` (per plugin process, proposed) | 1 GiB | none built in (below) |
     | `plugin-time-per-mib` (proposed) | 60 s | none built in (below) |
 
@@ -203,8 +203,12 @@ The interface is versioned and public: `lysis-plugin` (a small crate with the pr
   - Windows: the plugin starts in an AppContainer with no capabilities (no file system, registry or network access beyond what an AppContainer always has), or under a restricted token where AppContainers aren't available, inside a job object that caps its memory and CPU time, allows no child processes, and kills it when Lysis's handle to the job closes, so a plugin never outlives Lysis.
   - macOS: Lysis has no sandbox to offer (`sandbox-exec` is deprecated). So on macOS a plugin runs only when `plugin-sandbox-off` names it, which states that the owner accepts it running with their own rights; the docs say so plainly.
 - **Nothing leaks in.** The plugin gets an empty environment, only its three pipes (every other descriptor and handle closed, including a password file descriptor), and its standard error goes to a pipe that the host reads and shows with control characters escaped.
-- **Limits are settings**, in the reader-limit table with defaults and ceilings like the others: `plugin-max-memory` (default 1 GiB), `plugin-time-per-mib` (default 60 s per MiB of input or output, whichever is larger; preflate takes about 4 s per MiB), both with no built-in ceiling and raisable per plugin in the config file (see "Configurable values") and `max-prep-expansion` (how many times larger a prepped stream may be than its original; default 64, ceiling 1,032, deflate's own limit). Memory is enforced by the job object on Windows and the cgroup or `RLIMIT_AS` on Linux; the time limit kills the whole process group (or job). Output is capped at the size the archive claims, which the expansion limit bounds.
-- **Prep has a size of its own.** `Content` gains `preppedSize [1] INTEGER (0..MAX) OPTIONAL`, present whenever `prep` isn't empty. The parts' decoded sizes must add up to `preppedSize` exactly, as they add up to `originalSize` today, and undoing the prep must give exactly `originalSize` bytes. A reader refuses a `preppedSize` above `originalSize` times `max-prep-expansion` before decoding anything, so a small ZIP of zeros can't make it inflate gigabytes.
+- **Limits are settings**, in the reader-limit table with defaults and ceilings like the others: `plugin-max-memory` (default 1 GiB), `plugin-time-per-mib` (default 60 s per MiB of input or output, whichever is larger; preflate takes about 4 s per MiB), both with no built-in ceiling and raisable per plugin in the config file (see "Configurable values") and `max-expansion`, per codec and prep step (below). Memory is enforced by the job object on Windows and the cgroup or `RLIMIT_AS` on Linux; the time limit kills the whole process group (or job). Output is capped at the size the archive claims, which the expansion limit bounds.
+- **Prep has a size of its own.** `Content` gains `preppedSize [1] INTEGER (0..MAX) OPTIONAL`, present whenever `prep` isn't empty. The parts' decoded sizes must add up to `preppedSize` exactly, as they add up to `originalSize` today, and undoing the prep must give exactly `originalSize` bytes.
+- **Each step says how far it can expand** (Ronald, 2026-12-24, on the call: "something that tells Lysis what the cap should be. Per codec"). An earlier draft had one cap of 1,032 for every prep step, but that number is deflate's own limit and says nothing about other formats.
+  - Every transform declares its own bound on output over input, in the forward direction for a prep step and in decoding for a codec: `maxExpansion` in a plugin's signed `TransformOffer`, and a fixed value for each built-in. Stored is 1. Preflate's deflate prep is 1,032, deflate's limit. zstd, xz and OpenZL declare none, because they can expand without limit (a run of zeros).
+  - The config sets the cap Lysis applies, `max-expansion`, per built-in name or plugin id, with a default for prep steps (64) and for codecs (none). The applied cap is never above the step's own declared bound, so a config can tighten any step, and can set a cap where the step declares none. Raising a cap above its default follows the plugin-limit rule: only from the default config path, an explicit `--config` or a flag.
+  - Before decoding anything, a reader refuses a content whose `preppedSize` is above `originalSize` times the product of its prep steps' caps, and a blob part whose decoded size is above its stored size times its codec's cap. While decoding, the host cuts off any step whose output passes its cap. So a small ZIP of zeros can't make it inflate gigabytes, and neither can any other step.
 
 ### What a plugin must do
 
@@ -951,6 +955,9 @@ TransformOffer ::= SEQUENCE {
     id       OBJECT IDENTIFIER,              -- under { pluginId 1 } (a codec) or
                                              -- { pluginId 2 } (a prep step); the arc is the role
     writes   INTEGER (1..MAX),               -- the format version it writes
+    maxExpansion INTEGER (1..MAX) OPTIONAL,  -- most output per input octet (forward for
+                                             -- a prep step, decoding for a codec); absent:
+                                             -- no inherent bound
     reads    SEQUENCE SIZE (1..MAX) OF INTEGER (1..MAX)  -- every format version it reads,
                                              -- ascending; includes writes
 }
