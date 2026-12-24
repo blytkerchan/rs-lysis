@@ -1224,6 +1224,7 @@ This follows the vln-devsecops `guidance` repository (compliance scaffold, relea
 8. OpenZL as the `lysis-openzl` plugin, and its musl C++ build test. No archive has used OpenZL, so there is nothing to stay compatible with: step 4 drops `Codec::OpenZl` from the code (done in step 4a: the value stays reserved, and a reader refuses it as damage).
 9. Delta manifests (`removed`, reading the whole chain; `previousDigest` is done, moved ahead of the plugin host on 2026-12-24), empty folders (`emptyFolders`) in collect, the writer, extract and append, symbolic links inside the tree (`links`), the metadata a faithful restore needs (`EntryMetadata`, hard links), and `lysis rename`, `lysis remove` and `extract --as`, with their scenarios first. Delta manifests change the reader's open path, so they come before step 7's signatures.
 10. A `lysis stats` report on a sample folder, to replace the rough table above with measured numbers.
+11. Documentation (added 2026-12-24 at Ronald's request): a user manual, and a paper on how Lysis works. The manual covers installing, each command, the config file and its precedence, enabling and trusting plugins, keys and passwords, and restoring. The paper explains the format, how a codec is picked, prep and plugins, dedup, encryption and signing. Both build on this design, the doc comments and the scenarios; the paper copies no text from the KEM paper. Where they live and in what form is still to settle.
 
 ## Sources
 
