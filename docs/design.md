@@ -335,7 +335,7 @@ Appending to an existing archive:
 
 Each manifest is a full snapshot of the tree, not a change list over the previous one: a reader reads only the newest manifest to know what is in the archive. So a delete needs no entry of its own; the new manifest simply leaves the path out (Ronald, 2026-12-24, on the call: "the manifest is going to need to contain a delete as well").
 
-A path that is added again replaces the old entry for that path in the new manifest; the old content and its blobs stay in the file (an append never rewrites earlier bytes) and are still reachable from the previous manifest. The same holds for a rename or a removal. The new manifest lists only the contents and blobs its own files use, so `list` and `verify` describe exactly the current tree, and an unreferenced blob is not reused by later appends: adding the same file again writes it again. A later `lysis compact` could copy only the live blobs to a new archive.
+A path that is added again replaces the old entry for that path in the new manifest; the old content and its blobs stay in the file (an append never rewrites earlier bytes) and are still reachable from the previous manifest. The same holds for a rename or a removal. As in the code today, the new manifest still lists every content and blob the previous one did, so a later append can deduplicate against them and adding the same file back costs nothing; only the file entries change. `list` shows the current tree, and `verify` checks every listed blob. A later `lysis compact` could copy only the live blobs to a new archive.
 
 ## Encryption
 
