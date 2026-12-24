@@ -37,7 +37,10 @@ Planned CLI (thin, one flag per option):
 - `lysis create -o out.lys <paths...>`, `lysis list <archive>`, `lysis extract <archive> [-C dir] [paths...]`, `lysis verify <archive>`, `lysis --version`.
 - In the code (2026-12-24):
   - `create` takes `-C dir` to read the paths relative to `dir`, as tar does. It writes the archive to a temp file beside it and moves it into place only once it has been read back. It never replaces an existing archive. The paths must be relative and stay inside the current folder (or `-C`).
-  - Folders are walked in name order. Symbolic links, devices and names the format refuses (not NFC, for example) are skipped, and each one is named on stderr. The format has no entry for an empty folder, so empty folders aren't kept.
+  - Folders are walked in name order. Symbolic links, devices and names the format refuses (not NFC, for example) are skipped, and each one is named on stderr. Empty folders are kept (Ronald, 2026-12-24, on the call): a folder with no file under it gets an entry of its own in the manifest's `emptyFolders`, so extract gives back the same tree. A folder whose only contents were skipped (a symbolic link, say) counts as empty.
+  - **Empty-folder entries** follow the file path rules (relative, `/`-separated, NFC, no `..`, no reserved Windows names), are sorted by path with no duplicates, and carry the folder's modification time and mode when recorded. An entry is refused if it equals a file's path, or if any file or other empty-folder entry lies under it, so only true leaves are listed. The collision checks on extract (folder against file prefix always, case-folding on macOS and Windows) cover them as they cover files.
+  - **On extract** an empty folder is created the same way as the folders on a file's path: no symbolic link is followed, the mode is masked to 0o755, an existing folder is accepted, and an existing file is a collision. `--paths` selects empty folders by the same matching as files.
+  - **On append** the new manifest lists every empty folder that is still empty, so each manifest stays complete. A folder that gets files in a later append is dropped from `emptyFolders`, because its files now imply it. One that the new run finds empty again is listed again.
   - `extract` checks every destination before writing anything. It refuses two entries that would land on one file (a file `a` and a file `a/b`, and on macOS and Windows names that differ only in case), a file that exists (unless `--overwrite`), a folder on the way that is a symbolic link or a file, and, on Windows, names Windows can't create (`CON`, `COM¹`, `a?b`).
   - Then it decodes every file into a temp file beside its destination and checks it. Only when all of them pass does any move into place, so a damaged archive leaves nothing behind: the temp files and the folders the extract made are removed.
   - On Unix the folders are opened one at a time from the destination with `O_NOFOLLOW`, and the temp files are made and renamed relative to those handles, so another user who can write in the destination can't redirect a file through a symbolic link while the extract runs. On Windows the walk is by path, checked again just before each move. A rename without `--overwrite` never replaces a file that appeared in the meantime.
@@ -631,6 +634,13 @@ FileEntry ::= SEQUENCE {
     mode      INTEGER OPTIONAL           -- POSIX permission bits, if recorded
 }
 
+FolderEntry ::= SEQUENCE {
+    path      UTF8String,                -- the same rules as FileEntry.path; no file or
+                                         -- other FolderEntry lies under it
+    modified  GeneralizedTime OPTIONAL,
+    mode      INTEGER OPTIONAL           -- POSIX permission bits, if recorded
+}
+
 BlobLocation ::= SEQUENCE {
     key     Digest,
     offset  INTEGER (0..MAX)             -- byte offset of the blob record in this file
@@ -648,10 +658,13 @@ Manifest ::= SEQUENCE {
     signers    [2] SEQUENCE SIZE (1..8) OF Digest OPTIONAL,  -- signerIds of this append's
                                           -- signatures (not yet in the code)
     previousSignature [3] RecordRef OPTIONAL,  -- the previous AppendSignature record
-    transformsUsed [4] SEQUENCE SIZE (1..MAX) OF TransformUse OPTIONAL
+    transformsUsed [4] SEQUENCE SIZE (1..MAX) OF TransformUse OPTIONAL,
                                           -- proposed (2026-12-24): every plugin step the
                                           -- contents use; blobs hold an index into it; each
                                           -- append keeps the previous table and adds at the end
+    emptyFolders [5] SEQUENCE SIZE (1..MAX) OF FolderEntry OPTIONAL
+                                          -- proposed (2026-12-24): folders with no file
+                                          -- under them, sorted by path, no duplicates
 }
 
 TransformUse ::= SEQUENCE {
@@ -1128,7 +1141,8 @@ This follows the vln-devsecops `guidance` repository (compliance scaffold, relea
 6. The `pqt-kem` crate (KeyGen, Encapsulate, Decapsulate) with vectors from the Python proof of concept, then encryption: key epochs, recipient and password slots, sealed blobs and manifest, keyed digests and keyed chunking.
 7. Signing appends: `AppendSignature`, signing key files and the reader policy, once Ronald settles the choices in "Signing appends". The header digest in the manifest, the `previous` rule and per-digest hashes are already in the code (reader catch-up, 2026-12-23).
 8. OpenZL as the `lysis-openzl` plugin, and its musl C++ build test. No archive has used OpenZL, so there is nothing to stay compatible with: step 4 drops `Codec::OpenZl` from the code (the value stays reserved, and a reader refuses it like any unknown codec).
-9. A `lysis stats` report on a sample folder, to replace the rough table above with measured numbers.
+9. Empty folders (`emptyFolders`) in collect, the writer, extract and append, with their scenarios first.
+10. A `lysis stats` report on a sample folder, to replace the rough table above with measured numbers.
 
 ## Sources
 
