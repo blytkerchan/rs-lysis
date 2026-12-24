@@ -7,9 +7,9 @@ Status: design checked against current crate documentation on 2026-12-19. Scaffo
 ## Bottom line
 
 - The design holds up. Every piece exists as a Rust crate, and every licence is compatible with Apache-2.0, except cmix (GPL-3.0), which stays shelved and can only ever be called as a separate program.
-- **OpenZL is the weak point for long-term archives.** It is pre-1.0 (v0.2.0 is the latest release), its own README says the API and compressed format are still subject to change, and the only promise is that release-tagged payloads stay decodable "for at least the next several years". The Rust bindings are third-party. Lysis treats it as experimental: it only wins when it beats the best stable codec by at least 10% (configurable), it can be excluded entirely, and every OpenZL blob must record the exact OpenZL version it was written with in its `CodecInfo` `impl` string, as `openzl <version>; <binding crate> <version>` (for example `openzl 0.3.0; openzl-sys 0.3.0`). The writer takes the OpenZL version from the linked library at run time, not from its own metadata, and refuses to use a build that reports none. A reader doesn't reject a blob over its OpenZL version (Ronald, 2026-12-20): the payload digest already checks the compressed bytes and the blob key checks the decoded ones. So a reader decodes with the OpenZL it was built with, and names the recorded version only when it can't reconstitute the original data, that is when decoding fails or the decoded bytes don't match the blob key. A reader built without OpenZL says "needs lysis built with OpenZL <version>". The recorded version is there so a restore years later knows exactly which decoder to find. After appends written by different builds, one archive can need several OpenZL versions, and `lysis list` and `lysis verify` report each one. The `impl` string is never used to find, download or run a decoder. Lysis can't require the decoder itself to travel with the archive unless the archive were self-extracting (Ronald, 2026-12-20); keeping a release next to an archive stays advice (see "Building for long-term restore").
+- **OpenZL is the weak point for long-term archives, so it is a plugin** (Ronald, 2026-12-24: "it's experimental, so it would make sense to move out to a plugin"). It is pre-1.0 (v0.2.0 is the latest release), its own README says the API and compressed format are still subject to change, and the only promise is that release-tagged payloads stay decodable "for at least the next several years". The Rust bindings are third-party. So OpenZL is not built into Lysis: it is `lysis-openzl`, a Vlinder plugin signed like any other (`{ id-lysis-plugin 2 }`, its codec `{ id-lysis-plugin 2 1 1 }`), which also keeps its C++ build out of the main release. It is experimental: it only wins when it beats the best stable codec by at least 10% (configurable), and it can be excluded or left uninstalled. Every OpenZL blob's `transformsUsed` entry records the exact OpenZL version in its `impl`, as `lysis-openzl <version>; openzl <version>; <binding crate> <version>` (for example `lysis-openzl 0.1.0; openzl 0.3.0; openzl-sys 0.3.0`). The plugin takes the OpenZL version from the linked library at run time, not from its own metadata, and refuses to encode with a build that reports none; a change in OpenZL's format that the plugin can see is a new format version. A reader doesn't reject a blob over its OpenZL version (Ronald, 2026-12-20): the payload digest already checks the compressed bytes and the blob key checks the decoded ones. So a reader decodes with the installed plugin that reads that format version, and names the recorded version only when it can't reconstitute the original data, that is when decoding fails or the decoded bytes don't match the blob key. A reader without the plugin says it needs `lysis-openzl` and the recorded version. The recorded version is there so a restore years later knows exactly which decoder to find. After appends written by different builds, one archive can need several OpenZL versions, and `lysis list` and `lysis verify` report each one. The `impl` string is never used to find, download or run a decoder. Lysis can't require the decoder itself to travel with the archive unless the archive were self-extracting (Ronald, 2026-12-20); keeping a release next to an archive stays advice (see "Building for long-term restore").
 - **Already-compressed media gains almost nothing.** Video, audio and JPEG shrink by a few percent at most; the gains are in text, structured data, PDFs and Office files. Deduplication in the format, of whole files and of blocks within files, helps wherever the same content appears more than once.
-- One open question for the prototype: whether preflate-rs's container crate can hand back its uncompressed output (so Lysis can try other compressors on it), or only its own zstd-wrapped output. If only the latter, Lysis uses the lower-level preflate-rs API with its own stream scanner.
+- preflate-rs's lower-level API hands back its uncompressed output and corrections, so Lysis can try its own compressors on them, with its own stream scanner (checked 2026-12-24). It depends on the LGPL-3.0 `cabac` crate, so it comes in as a plugin (see "Plugins").
 - Optional encryption (new, for review): a random content key per epoch, wrapped by recipient slots that use Ronald's PQ/T hybrid protocol KEM with a Lysis label, a 256-bit salt and a 32-octet output, and by Argon2id password slots. Every algorithm is chosen by OID. A few points in the KEM paper need settling first; see "Encryption".
 - Format decisions (Ronald, 2026-12-19): the archive is a sequence of DER records, so it streams and can be appended to; and the format version is a field in the header, so the format's object identifier never changes.
 
@@ -30,15 +30,43 @@ Planned library API (shape, not final names):
   - `codec_settings`: zstd level (19), the `--ultra` level (22), the largest zstd window the writer uses (2^27 by default; 2^30 at most, a writer policy), the xz preset (9, extreme), and how many candidates run at once (the number of cores).
   - `segment_size`: plaintext octets per sealed segment, 1 MiB by default, 4 KiB to 16 MiB as the format allows.
 - `Report` holds sizes, the winning codec per file, dedup hits, prep steps and timings.
-- Codecs and prep steps sit behind traits (`Codec`, `Prep`). Each codec declares whether it is stable or experimental. Each also sits behind a Cargo feature, so an embedder can build without OpenZL or add a codec without forking.
+- Codecs and prep steps sit behind traits (`Codec`, `Prep`). Each codec declares whether it is stable or experimental. Each also sits behind a Cargo feature, so an embedder can leave out a codec or add one without forking. OpenZL is a plugin, not a built-in (see "Plugins").
 
 Planned CLI (thin, one flag per option):
 
 - `lysis create -o out.lys <paths...>`, `lysis list <archive>`, `lysis extract <archive> [-C dir] [paths...]`, `lysis verify <archive>`, `lysis --version`.
+- `lysis rename <archive> OLD NEW` (Ronald, 2026-12-24, on the call; not in the code yet) renames a file, or a folder with everything under it, empty-folder entries included.
+  - It is an append whose delta manifest removes the old paths and adds the new ones, pointing at the same contents and blobs, so nothing is decompressed or compressed again and the archive grows only by that small manifest.
+  - `NEW` follows the usual path rules, and the result must pass the same checks a writer's manifest does: Lysis refuses a `NEW` that already exists, a rename of a folder into itself, and a result that would collide on extract (a file under a file's path, or two names that differ only by case, which the writer refuses too). Windows' name rules apply only when rename runs on Windows, where a `NEW` that Windows can't create is refused, since that is the case rename is mostly for.
+  - It is signed like any other append: `--sign` as for `create` and `append`, and once an archive is signed, a rename must be signed as well.
+  - On an encrypted archive it needs a recipient key or password that opens the current epoch, because the manifest is sealed and its paths and keyed digests can only be read and rewritten with that epoch's content key; the new manifest is sealed in the same epoch. With only an encapsulation key there is nothing it can read, so it is refused.
+- `lysis remove <archive> PATH...` (not in the code yet) removes files, or folders with everything under them. Like rename, it is an append, whose delta manifest lists those paths in `removed` (a folder as every path under it), signed like any other append and, on an encrypted archive, needing a key that opens the current epoch. If removing a folder's last file leaves a folder the user named only as a parent, that folder is dropped too; `--keep-folder` keeps it, by adding an empty-folder entry.
+  - **Removing doesn't erase.** The removed files' blobs stay in the file, readable by anyone who can read the archive, through the earlier manifests in the chain. `remove` says so each time, and the docs say that the way to get rid of the data is `lysis compact`, which writes a new archive with only the live blobs, then deleting the old file.
 - In the code (2026-12-24):
   - `create` takes `-C dir` to read the paths relative to `dir`, as tar does. It writes the archive to a temp file beside it and moves it into place only once it has been read back. It never replaces an existing archive. The paths must be relative and stay inside the current folder (or `-C`).
-  - Folders are walked in name order. Symbolic links, devices and names the format refuses (not NFC, for example) are skipped, and each one is named on stderr. The format has no entry for an empty folder, so empty folders aren't kept.
-  - `extract` checks every destination before writing anything. It refuses two entries that would land on one file (a file `a` and a file `a/b`, and on macOS and Windows names that differ only in case), a file that exists (unless `--overwrite`), a folder on the way that is a symbolic link or a file, and, on Windows, names Windows can't create (`CON`, `COM¹`, `a?b`).
+  - Folders are walked in name order. Symbolic links (for now; see below), devices and names the format refuses (not NFC, for example) are skipped, and each one is named on stderr. Today the code skips empty folders. They are to be kept (Ronald, 2026-12-24, on the call; plan step 9): a folder with no file under it gets an entry of its own in the manifest's `emptyFolders`, so extract gives back the same tree. A folder whose only contents were skipped (a symbolic link, say) counts as empty.
+  - **Empty-folder entries** follow the file path rules (relative, `/`-separated, NFC, no `..`), are sorted by path with no duplicates, and carry the folder's modification time and mode when recorded. An entry is refused if it equals a file's path, or if any file or other empty-folder entry lies under it, so only true leaves are listed. The collision checks on extract (folder against file prefix always, case-folding on macOS and Windows) cover them as they cover files.
+  - **On extract** an empty folder is created the same way as the folders on a file's path: no symbolic link is followed, the mode is masked to 0o755, an existing folder is accepted, and an existing file is a collision. `--paths` selects empty folders by the same matching as files.
+  - **On append** a delta adds the empty folders it found and removes, in `removed`, any empty-folder entry under which it adds a file, so the tree stays valid after every delta.
+  - **Symbolic links** (Ronald, 2026-12-24, on the call: links inside the tree are captured, links that go outside it are never followed). Today the code skips every link; this is the plan for step 9.
+    - A link inside the tree is stored as a link, never followed: the manifest's `links` gets a `LinkEntry` with its path and its target text, and extract creates the same link. Following it would store the same data twice, and could loop.
+    - "Inside" is decided by resolving the target the way the operating system would, but against the archive's own entries rather than the disk: from the link's own folder, component by component, through any link already in the tree, up to `max-link-hops` links (default 40, as Linux), and `..` that would rise above the archive root counts as outside. An absolute target is always outside. A target that resolves inside but names nothing in the tree (a dangling link) is stored, with a warning.
+    - A link that resolves outside the tree is skipped and named on stderr by default. `outside-links: skip | error` (config key and flag) makes it an error instead. No setting makes Lysis follow it or store it, so an archive never holds a link that points out of itself.
+    - `inside-links: store | skip` (default `store`) lets a run leave links out.
+    - A link's path follows the file path rules, and no file, empty folder or other link may lie under a link's path, so writing a file can never pass through a link. It records no mode (links have none that matters), but may record its modification time.
+    - **On extract** each link is checked again, because the archive may be hostile: its target must resolve inside the extract root through the archive's own entries, by the same rule, or the archive is refused before anything is written. Links are created after every file, and never over anything that exists unless `--overwrite`, which replaces the link itself and never writes through it; extract already opens every folder on the way without following links. On Windows, where creating a link may need Developer Mode or a privilege, a link that can't be created is an error that names it, and `--links skip` extracts the rest.
+    - **On append, rename and remove** a link is an entry like a file: a delta adds, replaces or removes it by path. Renaming a link keeps its target text; renaming a folder moves the links under it. Either way the result is checked again, and a rename that would make any link resolve outside the tree is refused.
+  - **Metadata, for a faithful restore** (Ronald, 2026-12-24, on the call: delta manifests make Lysis a versioned backup, "let's make sure that it does keep the metadata it would need"). Today a file entry records its path, its content, its modification time (`GeneralizedTime`, whole seconds in the code) and its permission bits (`mode & 0o7777`), and extract restores the time and the mode masked to 0o755. Planned for step 9, each entry (file, empty folder or link) gains an optional `EntryMetadata`, so an archive stays portable: a field a system can't record is left out, and one a system can't restore is skipped with a note.
+    - **Times:** modification, access and creation (birth) time, with nanoseconds (a `GeneralizedTime` fraction). The change time (ctime) is recorded but never restored, because no system lets a program set it.
+    - **Ownership:** owner and group as numeric ids and, when the system knows them, names.
+    - **Permissions:** the full mode, set-id and sticky bits included; on Windows, the file attributes (read-only, hidden, system, archive).
+    - **Extended attributes** (name and value), and **ACLs**: POSIX ACLs travel as their extended attributes; a Windows security descriptor as its binary form; a macOS ACL is out of scope until there is a macOS build. Reader limits `max-xattr-size` (per value, default 64 KiB, ceiling 64 MiB) and `max-xattrs` (per entry, default 1,024, ceiling 65,536) bound them, and they count toward `max-manifest`.
+    - **Hard links:** files that were one inode on disk share a `linkGroup` number (numbers count across the chain, so a later append can add a name to an earlier group, and every file in a group must point at the same content), and extract recreates them as hard links rather than copies. Their data is stored once either way, through deduplication.
+    - **What the writer records** is a setting, `record-metadata` (config and flag), listing the kinds above; the default is all of them, as a backup wants. Leaving names, extended attributes or ACLs out is the choice for an archive meant to be shared, because they can say more about the machine than the files do.
+    - **What extract restores** is a setting too, `restore-metadata`, with these defaults: times and permission bits always; the set-id bits only with `--preserve-setid` (or the config); ownership only when running as root or with `--same-owner`, by name first and then by id (`owner-by: name | id`); extended attributes in the `user.` namespace by default and the others (`security.`, `trusted.`, `system.`, which hold ACLs and capabilities) only with `--xattrs all`; Windows attributes on Windows; hard links always, unless `--no-hard-links`. The current 0o755 mask becomes the default only when no `restore-metadata` asks for the full mode.
+    - **Growth.** A backup that appends forever only grows; the planned `lysis compact` (see "Appending") is how old versions are let go.
+  - `extract` checks every destination before writing anything. It refuses two entries that would land on one file (a file `a` and a file `a/b`, and on macOS and Windows names that differ only in case), a file that exists (unless `--overwrite`), a folder on the way that is a symbolic link or a file, and, on Windows, names Windows can't create (`CON`, `COM¹`, `a?b`, a trailing dot or space).
+  - **Windows names are only Windows' problem** (Ronald, 2026-12-24, on the call). The format and the writer accept such names on every system, and readers elsewhere extract them as they are. Only extract on Windows refuses one, and its error names the path and says how to get past it: `lysis rename` in the archive, or a new name for this extract only. That second way is `extract --as OLD=NEW` (repeatable, proposed, not in the code yet): it extracts `OLD` under `NEW` without changing the archive, so it works on an archive the user can't or doesn't want to write to, and `NEW` goes through every destination check, Windows' included.
   - Then it decodes every file into a temp file beside its destination and checks it. Only when all of them pass does any move into place, so a damaged archive leaves nothing behind: the temp files and the folders the extract made are removed.
   - On Unix the folders are opened one at a time from the destination with `O_NOFOLLOW`, and the temp files are made and renamed relative to those handles, so another user who can write in the destination can't redirect a file through a symbolic link while the extract runs. On Windows the walk is by path, checked again just before each move. A rename without `--overwrite` never replaces a file that appeared in the meantime.
   - Each file gets its modification time, and its permission bits without setuid, setgid, sticky, or group and other write (as a umask of 022 would). Keeping the archive's exact bits would be a flag of its own, like tar's `--same-permissions`.
@@ -107,10 +135,17 @@ Decided by Ronald (2026-12-19): the CLI takes a YAML config file, and each layer
     | `max-segment` | 16 MiB | 16 MiB (the format's) |
     | `max-zstd-window-log` (per decode) | 27 | 31 |
     | `max-xz-memory` (per decode) | 1 GiB | 4 GiB |
+    | `max-expansion` (output over input, per codec and prep step, proposed) | 64 for a prep step, none for a codec (every step also stops at its recorded size) | the step's own bound (below) |
+    | `max-link-hops` (links followed to resolve one link's target, proposed) | 40 | 255 |
+    | `max-xattr-size` (one extended attribute's value, proposed) | 64 KiB | 64 MiB |
+    | `max-xattrs` (extended attributes per entry, proposed) | 1,024 | 65,536 |
+    | `plugin-max-memory` (per plugin process, proposed) | 1 GiB | none built in (below) |
+    | `plugin-time-per-mib` (proposed) | 60 s | none built in (below) |
 
-  - **One rule for the limits.** Any limit can be lowered anywhere, except that the Argon2id memory and budget never go below what the default profile needs, so a default archive still opens. A limit goes above its default only with its flag on the command line, never from the config file or an environment variable, and never above its ceiling. So a config file, or whoever controls `LYSIS_CONFIG` and `LYSIS_HOME`, can make a reader stricter but never looser. The CLI refuses a config file that anyone but the current user can write to, since it can also name recipients and trusted signers (Ronald, 2026-12-20). On Unix the file must be owned by the current user with no group or other write permission, and so must the directory it is in (as ssh checks `~/.ssh`). On Windows its access list may grant write access only to the current user, SYSTEM and Administrators. The error names the file and what to change. A service that opens untrusted archives runs with `--no-config` and passes any limit it needs as a flag.
+  - **One rule for the limits.** Any limit can be lowered anywhere, except that the Argon2id memory and budget never go below what the default profile needs, so a default archive still opens. A limit goes above its default only with its flag on the command line, never from the config file or an environment variable, and never above its ceiling. So a config file, or whoever controls `LYSIS_CONFIG` and `LYSIS_HOME`, can make a reader stricter but never looser. The plugin limits are the exception, below.
+  - **Plugin limits have no built-in ceiling** (Ronald, 2026-12-24: the 16 GiB was a number picked, not a fact). A plugin's memory and time are bounded by the job object or cgroup, not by what the format can describe, and a plugin like cmix can need far more than any number Lysis could pick. So the config file can raise `plugin-max-memory` and `plugin-time-per-mib` above their defaults, for all plugins or for one (`plugin-limits:` with an entry per plugin name), and can set its own ceiling for each (`plugin-max-memory-ceiling`, `plugin-time-per-mib-ceiling`) that no flag can pass. Like the trust keys, these are read only from the default config path or an explicit `--config`, never from a file that `LYSIS_CONFIG` or `LYSIS_HOME` chose. With no config, the defaults are also the ceilings, so a service that runs `--no-config` gets them and only them unless its flags say otherwise. The CLI refuses a config file that anyone but the current user can write to, since it can also name recipients and trusted signers (Ronald, 2026-12-20). On Unix the file must be owned by the current user with no group or other write permission, and so must the directory it is in (as ssh checks `~/.ssh`). On Windows its access list may grant write access only to the current user, SYSTEM and Administrators. The error names the file and what to change. A service that opens untrusted archives runs with `--no-config` and passes any limit it needs as a flag.
   - **Decoding memory.** The reader checks a zstd frame's window and an xz dictionary against its limits before decoding (libzstd refuses a window above 2^27 unless told otherwise), and the total across parallel jobs counts too. To make that check possible before decoding, each codec's `params` gets a defined DER encoding when the codec is implemented, so `list` and `extract` can show what a file needs, as they do for Argon2id.
-  - **The writer stays within the defaults.** It checks its own output against the built-in reader limits and refuses to write beyond them unless its flag says to, because a default reader would refuse that archive.
+  - **The writer stays within the defaults.** It checks its own output against the built-in reader limits and refuses to write beyond them unless its flag says to, because a default reader would refuse that archive. The one exception is a plugin the run names for writing (see "Plugins"), and the report says so.
   - **What stays fixed** is what the format fixes, because every reader must agree on it: the ranges in the ASN.1 module (segment size 4 KiB to 16 MiB, at most 256 slots per epoch, a codec `impl` string of at most 128 octets, one to eight signers), the exact sizes of digests, keys and signatures, and the trailer's 1,024-octet cap, which follows from its fixed shape. The limit of 16 password slots is a rule readers enforce, written as a comment in the module.
   - In the code (2026-12-24): the reader limits above that exist so far (`max-header`, `max-blob-prefix`, `max-manifest`, `max-records`, `max-zstd-window-log`, `max-xz-memory`) and the writer choices for the codecs that exist (`hash`, `exclude-codec`, `experimental-margin`, `zstd-level`, `zstd-ultra-level`, `zstd-window-log-max`, `xz-preset`, `xz-dict-max`, `jobs`) are settings, in the config file and as flags. So is `temp-dir`, where the writer's candidates and the reader's staged parts go (the system's temp folder by default). The other keys arrive with their features; until then the config file refuses them as unknown, so a key can't be set and silently ignored.
 - **Strict.** An unknown key or a wrong type is an error that names the file and the line, so a typo can't silently fall back to a default. Passwords never go in the file; they come from the terminal or a file descriptor as before.
@@ -137,12 +172,12 @@ For each input file:
 5. **Prep (undo existing compression).**
    - ZIP family, PNG, gzip: preflate-rs. Deflate streams are inflated into plaintext plus a small corrections record, so the original bytes can be rebuilt bit for bit. Corrections are typically well under 1% of the inflated size.
    - PDF: find `/FlateDecode` streams and run them through preflate-rs the same way (the preflate-rs container crate lists ZIP, PNG and JPEG, so the PDF scanner may be ours to write).
-   - Default is reversible (byte-exact). An `inflate-only` mode, which leaves PDFs inflated, is allowed but marked non-reversible in the archive: the restored file is a valid PDF with different bytes, so it breaks signed PDFs and any hash recorded elsewhere. I suggest keeping the default reversible.
+   - Default is reversible (byte-exact), decided (Ronald, 2026-12-24). An `inflate-only` mode, which leaves PDFs inflated, is allowed but marked non-reversible in the archive: the restored file is a valid PDF with different bytes, so it breaks signed PDFs and any hash recorded elsewhere.
    - If preflate can't reproduce a stream exactly, that stream is left as is. Prep never loses data.
 6. **Candidates, in parallel.** Each candidate writes to its own temp file, so memory stays bounded for large files. Excluded codecs are skipped.
    - `zstd` level 19, and `--ultra` 22 with long-distance matching and a large window for big files (window capped to keep restore memory sane, e.g. 2^27 to 2^30).
    - `xz` (LZMA2) preset 9 extreme. Often a few percent better than zstd on text, slower.
-   - `openzl` (experimental), only for inputs with a matching format profile (CSV, Parquet, numeric arrays). On anything else OpenZL falls back to zstd internally, so running it there is wasted time.
+   - `openzl` (experimental, from the `lysis-openzl` plugin when it is installed), only for inputs with a matching format profile (CSV, Parquet, numeric arrays). On anything else OpenZL falls back to zstd internally, so running it there is wasted time.
    - `stored`, always, as the floor. It can't be excluded.
 7. **Pick the winner** (below).
 8. **Chunk and write.** If the file is at least the chunk threshold, cut its prepped stream into content-defined chunks; otherwise it is one chunk. Look up each chunk's digest in the index, compress only the chunks not already stored with the winning codec, write them as blobs, and record the content for the manifest.
@@ -154,6 +189,126 @@ For each input file:
 - The experimental candidate wins only if **E ≤ S × (1 − m)**, where **m** is the experimental margin. With the default m = 10%, OpenZL has to be at least 10% smaller than the best stable codec. Otherwise the stable candidate wins.
 - m = 0 means plain smallest-wins. m = 100% means an experimental codec can never win, but it still costs the time to run it, so `--exclude-codec` is the better way to turn one off.
 - The margin is a writer setting. It isn't stored in the archive, because a reader doesn't need it.
+
+## Plugins: codecs and prep from outside Lysis
+
+Decided (Ronald, 2026-12-24): codecs and prep steps are pluggable, through a public interface that others can build against if Lysis is published. Plugins are signed in CI: Vlinder's CA, which Ronald holds, signs a CI signing certificate, and the CI release job signs each plugin build with it, so Ronald doesn't sign each binary by hand (Ronald, 2026-12-24). That makes the CI signing key the one to protect, so each release gets its own short-lived signing certificate (Ronald, 2026-12-24), valid for as long as the CA sets when it issues it. An expired one is expected and is no problem: the signature's RFC 3161 timestamp proves it was made while the certificate was valid, and that is all Lysis checks ("Valid when signed, not forever", below). Every blob names, through the manifest's table, the plugin step, format version and plugin build that made it, so a reader without that plugin says what it needs instead of failing obscurely. Preflate becomes the first plugin (step 4 resumes on this design), which also contains its LGPL-3.0 dependency `cabac`: it lives in a separate program that users can rebuild and replace, so Lysis itself stays Apache-2.0 only. Everything below the decisions is a proposal for Ronald to settle, revised after both Opus reviews (2026-12-24); nothing is in the code yet.
+
+Why it is worth it: preflate prep made 97 sample files 40% smaller than the best of zstd and xz (36.2 MB to 21.7 MB, corrections included; ZIP, JAR and wheel files 43%, PNG 28%, gzip 16%), measured on 2026-12-24 on software packages and images, not documents or photos. It is slow: 2 minutes 47 seconds for 43 MB on one core.
+
+### Naming plugins in the archive
+
+- **Names only, never code.** An archive holds no plugin code: each content's record names the steps that made it, and the reader must have those plugins installed. A content is a pipeline: zero or more prep steps, then exactly one codec. A prep step undoes compression the file already has (preflate turns a ZIP's deflate streams back into plain text, plus the corrections that rebuild them byte for byte), and the codec then compresses the result. Extract runs it backwards: the codec decompresses, then each prep step is undone, last first. Prep steps and codecs are the same thing to a plugin, a reversible transform with a forward and an inverse direction, and they share one interface (Ronald, 2026-12-24: "even the prep steps are codecs"). What differs is how Lysis uses them: a prep step runs when its plugin recognises the file's format, and the codecs then race under the winner rule. That role comes from the id itself (below), never from what a plugin says.
+- **An OID per codec or prep step.** Each plugin has its own OID, and the transforms it offers sit under it, so every id says whose it is. Anyone can get an IANA Private Enterprise Number for their own arc. Vlinder's plugins go under a new arc, `id-lysis-plugin` `1.3.6.1.4.1.49974.1.0.1.2`: preflate is `{ id-lysis-plugin 1 }`, its ZIP, PNG and gzip prep `{ id-lysis-plugin 1 2 1 }` and its PDF prep `{ id-lysis-plugin 1 2 2 }`. The built-in `PrepKind` values for preflate (1 and 2) are then never written; they stay reserved.
+- **The arc says the role** (Ronald, 2026-12-24, on the call). Under each plugin's OID, `{ pluginId 1 }` holds its final codecs and `{ pluginId 2 }` its prep steps, and a plugin may offer ids nowhere else. So a plugin can't present a codec as a prep step or the other way round: the role is in the signed id, and the certificates' `pluginArcs` can grant both roles, or one without the other. An archive that puts an id from the prep arc in `CodecId`, or from the codec arc in `PrepId`, is refused, and so is a manifest that offers an id outside both.
+- **Three things name a plugin step** (Ronald, 2026-12-24, on the call): its OID, the version of the format it wrote, and the version of the plugin that wrote it. The format version is separate because a plugin's format can change without its version changing, and the other way round (preflate-rs makes no stability promise for its corrections).
+- **One table in the manifest, an index in each blob.** The manifest gains `transformsUsed [4]`, a list of `TransformUse` entries, each one OID, one format version and one `impl` string. A step that many blobs use appears there once. Each blob's `CodecInfo.codec`, and each content's `PrepStep.kind`, then holds either a built-in value, as today, or the index of its entry in that table:
+  - `CodecId ::= CHOICE { builtin Codec, plugin TransformIndex, ... }`, and `PrepId` the same way, with `TransformIndex ::= INTEGER (0..MAX)`. The built-ins keep their `ENUMERATED` encoding (tag 10, where an INTEGER is tag 2), so the archives written so far stay valid byte for byte.
+  - For a plugin step, `impl` lives in the table and is absent from `CodecInfo` and `PrepStep` (both make it `OPTIONAL`: required for a built-in, refused for a plugin). Per-blob parameters stay in the blob's own `params`.
+  - The table only grows. Each delta lists only the plugin steps it adds, and an index counts across the whole chain, from the first manifest's first entry, so a blob written earlier keeps pointing at the right entry. An entry is never repeated, and an id from the prep arc in `CodecId` (or the codec arc in `PrepId`) is refused.
+  - **Every index is bounds-checked** against the table as the chain stands at the delta that wrote the blob, before anything is decoded: an index at or past that table's length is refused as a damaged archive, never wrapped or clamped. On append, the writer checks the same before it reuses a blob.
+- **The format version decides what reads it.** A plugin's signed manifest says, for each transform id, which format version it writes and which ones it can read. For each table entry, the reader picks, among the accepted installed plugins that offer that id and read that format version, the one with the highest `versionNumber`, subject to the configured minimum. So an archive can never choose an older plugin build, because nothing in it names one; it names only the format. The writer records the format version from the plugin's signed manifest, never from its hello. Publishers should keep reading every format version they have ever written. If one is dropped, archives that use it need an older release, and Lysis says so: "needs a plugin that reads format 1 of lysis-preflate deflate prep (1.3.6.1.4.1.49974.1.0.1.2.1.2.1)".
+- **The plugin version is for people.** `impl` holds the plugin's name and version and that of the library it wraps, for example `lysis-preflate 0.1.0; preflate-rs 0.7.6`, at most 128 octets of printable ASCII. As for OpenZL (Ronald, 2026-12-20), `impl` is never used to choose or find a plugin. It is there to say which build wrote a blob, and it is named when the installed plugin can't reconstitute the original data (the payload digest checks the compressed bytes and the blob key checks the decoded ones).
+- **The table is also the list of plugins needed.** Opening an archive reads only the header, the trailer and the manifest, so `ArchiveReader::open` checks `transformsUsed` against the installed plugins. A file that needs a missing one is refused with the message above, never a wrong restore, while files that need no plugin still extract. `list` and `verify` name every plugin and format version an archive needs, and the builds that wrote them.
+- **Older readers.** Today's reader fails on a manifest with an index in `PrepStep.kind`, a missing `impl` or a `transformsUsed` table with a DER error, and on an unknown `ENUMERATED` value the same way. Decoding the CHOICEs and the table, and reporting an unknown value as "needs a newer lysis", ships before v1, so every released reader gets it right.
+
+### How a plugin runs
+
+Decided (Ronald, 2026-12-24): a plugin is a separate program that Lysis talks to over pipes. The shared library below was the alternative, and isn't used.
+
+1. **A separate program (decided).** Lysis starts the plugin as a child process and talks to it over its standard input and output with a small framed protocol in DER: a hello that states the protocol version, then one request per stream, `forward` or `inverse` for one of its transform ids, with the parameters and the data in chunks. Codecs and prep steps use the same two requests; a prep plugin also answers "do you take this file?". Every frame has a fixed ceiling set by the protocol, checked before it is read. Reasons:
+   - The Linux release binaries are static musl ("Building for long-term restore"), and a static musl binary can't load shared libraries at all: its `dlopen` is a stub that always fails. (A static glibc binary can call `dlopen`, but the library brings its own libc, which breaks threads and `malloc`. A Windows executable with the static CRT can still load a DLL.)
+   - **The pipes are the plugin's own standard input and output, never named pipes** (Ronald, 2026-12-24: pipes are less common on Windows and harder to secure there). Lysis creates anonymous pipes and hands them to the child when it starts it, so they have no name and no other process can open or connect to them. On Windows, only those three handles are inherited (an explicit handle list at `CreateProcess`, not every inheritable handle Lysis holds). Lysis never creates a named pipe, socket or shared-memory section for a plugin.
+   - A crash, a hang or a memory blow-up in a plugin is the plugin's, not Lysis's, and the host can hold a plugin to limits from outside (below).
+   - No `unsafe` in Lysis, and the LGPL code is plainly a separate program.
+   - The cost is a process start and a copy of every byte through a pipe, small next to xz or preflate.
+2. **A shared library with a C interface (not chosen).** Lysis loads it with `dlopen` or `LoadLibrary` and calls `lysis_plugin_v1()`, which returns a table of functions with caller-owned buffers, error codes and no panics across the boundary. Faster, but it needs dynamically linked release builds and `unsafe` loading code in its own crate (as `lysis-winacl` does). Worse, the host can't limit a plugin in its own process, and the plugin shares memory with the content key and the private key of an encrypted archive. That is why it wasn't chosen.
+
+The interface is versioned and public: `lysis-plugin` (a small crate with the protocol types, and their DER definitions for plugins in other languages) is what a third party builds against, and a plugin states the interface version it speaks. Lysis supports version 1 until it says otherwise.
+
+### Holding a plugin to its limits
+
+- **Every plugin is sandboxed by default, signed or not** (Ronald, 2026-12-24: "Default on, configurable"). A signature says who wrote a plugin, not that it has no bugs, and a plugin parses whatever file or archive it is handed, so a crafted input that hits a bug in a trusted decoder is the classic way in. The config file can turn the sandbox off for some trusted plugins (`plugin-sandbox-off`, below), never for a loader of unsigned plugins and never from the command line or an environment variable. Turning it off drops the isolation from files and network only: the memory, time and output limits below always apply.
+- **The host sets up the sandbox, never the plugin.**
+  - Linux: between fork and exec, the host sets `no_new_privs`, a Landlock rule set that allows no files, a new network namespace where unprivileged user namespaces allow it, and a seccomp-bpf filter that allows what a Rust program needs to run (memory management, futexes, reading and writing its three pipes, exit) and refuses opening files, sockets and starting processes.
+  - Windows: the plugin starts in an AppContainer with no capabilities (no file system, registry or network access beyond what an AppContainer always has), or under a restricted token where AppContainers aren't available, inside a job object that caps its memory and CPU time, allows no child processes, and kills it when Lysis's handle to the job closes, so a plugin never outlives Lysis.
+  - macOS: Lysis has no sandbox to offer (`sandbox-exec` is deprecated). So on macOS a plugin runs only when `plugin-sandbox-off` names it, which states that the owner accepts it running with their own rights; the docs say so plainly.
+- **Nothing leaks in.** The plugin gets an empty environment, only its three pipes (every other descriptor and handle closed, including a password file descriptor), and its standard error goes to a pipe that the host reads and shows with control characters escaped.
+- **Limits are settings**, in the reader-limit table with defaults and ceilings like the others: `plugin-max-memory` (default 1 GiB), `plugin-time-per-mib` (default 60 s per MiB of input or output, whichever is larger; preflate takes about 4 s per MiB), both with no built-in ceiling and raisable per plugin in the config file (see "Configurable values") and `max-expansion`, per codec and prep step (below). Memory is enforced by the job object on Windows and the cgroup or `RLIMIT_AS` on Linux; the time limit kills the whole process group (or job). Output is capped at the size the archive claims, which the expansion limit bounds.
+- **Prep has a size of its own.** `Content` gains `preppedSize [1] INTEGER (0..MAX) OPTIONAL`, present whenever `prep` isn't empty, and each `PrepStep` records its `outputSize`, the size after that step in the forward direction; the last step's is `preppedSize`. The parts' decoded sizes must add up to `preppedSize` exactly, as they add up to `originalSize` today, undoing each step must give exactly the previous step's `outputSize`, and undoing the first must give exactly `originalSize` bytes.
+- **Each step says how far it can expand** (Ronald, 2026-12-24, on the call: "something that tells Lysis what the cap should be. Per codec"). An earlier draft had one cap of 1,032 for every prep step, but that number is deflate's own limit and says nothing about other formats.
+  - Every transform declares its own bound on output over input, in the forward direction for a prep step and in decoding for a codec: `maxExpansion` in a plugin's signed `TransformOffer`, and a fixed value for each built-in. Stored is 1. Preflate's deflate prep is 1,032, deflate's limit. zstd, xz and OpenZL declare none, because they can expand without limit (a run of zeros).
+  - The config sets the cap Lysis applies, `max-expansion`, per built-in name or plugin id, with a default for prep steps (64). The applied cap is never above the step's own declared bound, so a config can tighten any step, and can set a cap where the step declares none.
+  - **Every step stops at its recorded size** (Ronald, 2026-12-24, on the call: "Anything that goes beyond the original size is a bug anyway"). The archive records the size of every step's output: each part's decoded size for its codec, each prep step's `outputSize` for undoing the steps after it, and `originalSize` for undoing the first. While decoding, the host stops any step, built-in or plugin, codec or prep, at the first octet past its recorded size and refuses that content as damaged or as a plugin bug; ending short of the size is refused too. So nothing writes more than the manifest says, which `list` shows before anything is extracted. The declared bounds and the config's `max-expansion` are extra checks on top, made before decoding. Raising a cap above its default follows the plugin-limit rule: only from the default config path, an explicit `--config` or a flag.
+  - Before decoding anything, a reader refuses a content whose `preppedSize` is above `originalSize` times the product of its prep steps' caps, and a blob part whose recorded decoded size is above its stored size times its codec's ratio cap, when one is set. While decoding, the host cuts off any step whose output passes its cap. So a small ZIP of zeros can't make it inflate gigabytes, and neither can any other step.
+
+### What a plugin must do
+
+- **Declare its limits before decoding.** Like zstd's window and xz's dictionary, a plugin's `params` are DER it defines (at most 1 KiB, a fixed format limit), and it answers "how much memory does decoding this need" before decoding, so a reader can refuse early. The host still enforces the limits itself and doesn't trust the answer.
+- **Keep its corrections in the stream.** A prep plugin returns one prepped stream that holds both the inflated data and whatever it needs to rebuild the original (for preflate, its corrections), in a layout it defines. That stream is what the codecs compress and the chunker cuts, so corrections are compressed and deduplicated like everything else, and the manifest stays small. A prep plugin may decline a file or a stream; it never loses data.
+- **Byte-exact only.** In interface version 1 a prep plugin must rebuild the original exactly (`reversible` is always TRUE for plugins). The non-reversible `inflateOnly` mode stays reserved and is decided together with the PDF scanner.
+- **Who picks prep.** Lysis offers each enabled prep plugin the file's first bytes and name; the plugin says whether it takes the file. The round-trip check then decides whether the prepped version is kept.
+- **Answer each request on its own.** A request may not depend on any earlier one. The writer runs each input file through a fresh plugin process, and the round-trip check after `finish` decodes in yet another fresh process, so a plugin that a crafted input file took over can't fake the check by answering from its own memory. A reader may reuse one process for a whole archive, because every decoded part is checked against its blob key, so a misbehaving plugin can make a restore fail but never pass with wrong bytes.
+- **Third-party codecs are experimental by default.** They win only by the experimental margin, unless the config lists them as stable.
+
+### Signed plugins
+
+- **What is signed.** Each plugin comes with a DER `SignedPluginManifest`: the plugin's OID and name, its version as text and as an increasing `versionNumber`, the interface version, the transform ids it offers (each in its codec or prep arc), the digest of each platform's binary, and the hash it uses for `signerId`. Signers sign a `PluginSignedContext` that starts with its own purpose OID, `id-lysis-pluginSignature`, so a plugin signature can never pass for an append signature or the other way round, whatever the algorithm (Ed25519 and ECDSA take no context string). The signature algorithms are those of "Signing appends", SLH-DSA-SHA2-256s by default, but the signer is identified by an X.509 certificate (below), not a Lysis key file.
+- **Trust is X.509, chained to Vlinder's CA** (Ronald, 2026-12-24: "Agreed on the X.509"), so Ronald, as the root of trust through his CA, can delegate plugin signing to other publishers, with expiry and revocation.
+  - `SignedPluginManifest` carries the signer's certificate and the intermediate certificates up to, but not including, Vlinder's CA.
+  - Each signature names its certificate: `signerId` is the digest of the whole DER signer certificate (in `digestAlgorithm`), and it is inside what is signed. So nobody can swap in another certificate for the same key, such as a reissue with wider arcs or an unrevoked twin. A bundle that holds two certificates with the same public key is refused. The distrust list can name a certificate or a public key.
+  - Path validation follows RFC 5280, with each certificate's validity checked at the signing time (below) and each one's signature verifying. The anchor's own dates aren't checked, as in RFC 5280.
+- **One trust anchor: Vlinder's, built in, always** (Ronald, 2026-12-24: "I want that Vlinder's built in. Always."). Every plugin certificate must chain to Vlinder's plugin CA, which is compiled into Lysis. No config key, flag or environment variable adds another CA, replaces it or turns it off, so no config file, however it was written, can make Lysis trust a plugin that Vlinder's CA didn't vouch for.
+  - Someone else's plugins still run, when Vlinder's CA vouches for them (Ronald, 2026-12-24: "My CA can always sign a certificate that would allow Lysis to run someone else's plugins. I just don't want it to be a configurable option."). The publisher gets a plugin-signing certificate, or a sub-CA, from Vlinder's CA, limited by `pluginArcs` to the publisher's own arcs (usually under its own IANA Private Enterprise Number), and signs its plugins with it. Lysis then accepts them like Vlinder's own, under the same checks.
+  - **A list of built-in roots, holding one for now** (Ronald, 2026-12-24, on the call: "there should be a place for more than one trusted" root). Lysis compiles in a list of Vlinder plugin roots, and a plugin is accepted if its chain reaches any of them; every rule above applies to each root alike. Today the list holds only the current root. Before Vlinder rotates it, a release adds the successor, so installs that upgrade ahead of the rotation trust plugins signed under either; the old root is dropped in a later release once it is no longer used. The list is still compiled in: no config key, flag or environment variable adds a root to it. A compromised root is removed the same way, by a release, together with its CRL.
+  - The config can still tighten: distrust certificates or keys, set minimum plugin versions, and turn the sandbox off for named plugins (below). Each referenced file (CRL, TSA anchor) gets the config file's ownership and permission check, or the entry gives its SHA-256 inline and Lysis checks it on load. Keys that loosen anything are read only from the default config path or an explicit `--config`, never from a file that `LYSIS_CONFIG` or `LYSIS_HOME` chose.
+- **Which certificate may sign what** (Ronald, 2026-12-24, on the call). Three things in the certificates decide it, all under Vlinder's arc (`id-lysis-purpose` is 1.3.6.1.4.1.49974.1.0.1.1):
+  - `id-lysis-kp-pluginSigning` (…1.1.3), an extended key usage: this certificate may sign Lysis plugins at all. The signer certificate's extended key usage extension must be critical and hold only Lysis purposes, so a key on a TLS server or a mail key can't sign plugins. `anyExtendedKeyUsage` never counts. The signer must be an end-entity certificate (`cA` false) with key usage `digitalSignature` only.
+  - `id-lysis-pe-pluginArcs` (…1.1.4), a critical extension: the ids it may sign. Each entry is either `exact`, one id, or `subtree`, an id and everything under it. A certificate lists as many entries as it needs, so it can grant one role or both: preflate's whole arc (`subtree { id-lysis-plugin 1 }`) covers its codecs and its prep steps, and so does listing both sub-arcs, while `subtree { id-lysis-plugin 1 2 }` alone grants only its prep steps. A publisher's certificate can likewise cover several plugins, or a whole arc of them. Every certificate below Vlinder's CA must have it, sub-CAs included, and each narrows what every certificate below it may claim; a certificate without it is refused, so no sub-CA is ever unlimited.
+  - `id-lysis-kp-pluginLoading` (…1.1.5), a second extended key usage, needed on top of plugin signing for a loader of unsigned plugins, so a codec's certificate can never pass as a loader. It counts only when every CA certificate in the path below Vlinder's also lists it, so a sub-CA trusted only for codecs can't mint a loader.
+  - Ids are compared component by component (`1.2.3` is not a prefix of `1.2.30`). Every id the manifest names, its `pluginId` and each transform id, must sit under `pluginId`, in its codec or prep arc, and be allowed by every `pluginArcs` in one signature's path. Arcs from different signers never add up. So no publisher can sign a plugin under Vlinder's arc, or under zstd's built-in name, unless Vlinder's CA gave it that arc.
+  - Lysis checks these twice: when it accepts a plugin, and when it reads an archive, where the id of each blob's `transformsUsed` entry must be one that the plugin chosen to decode it was accepted for. A blob whose id no accepted plugin covers is reported as needing that plugin, never handed to another one.
+  - The host takes the offered ids from the signed manifest, never from the plugin's hello, except for a loader (below).
+- **Valid when signed, not forever** (Ronald, 2026-12-24: the signing certificate "should only have to be valid when the signature was made").
+  - Each plugin signature carries an RFC 3161 timestamp token. Its message imprint is over the contents of `signerInfo.signature`, and its `genTime` is the signing time. The signer's chain is validated at that time, not today, so an expired signer certificate is fine, and a restore years later still runs the plugin.
+  - A timestamp is required by default (`plugin-timestamp-required: true`). Turned off, a signature with no timestamp is valid only while its whole chain is valid now and none of it is revoked.
+  - A `genTime` later than the local clock plus `plugin-clock-skew` (default 5 minutes) is refused. Revocation is compared with `genTime` plus the token's `accuracy`.
+  - The TSA is a separate trust: `plugin-tsa-anchors` in the config, or the TSA Vlinder uses, built in. Its certificate must carry `id-kp-timeStamping` as its only, critical extended key usage (RFC 3161 §2.3), and no Lysis purpose. A signer certificate that carries `id-kp-timeStamping` is refused. The token must bind the TSA certificate with `ESSCertIDv2`. A TSA anchor entry may list accepted TSA policy OIDs.
+  - The TSA's own chain and revocation are checked now, not at the time the token claims, because a stolen TSA key could otherwise stamp any time within its own certificate's life. Once a TSA certificate has expired, its tokens count only if a newer timestamp covers the old token (renewed before the TSA certificate expired, as in RFC 4998 or CAdES-A), or the plugin is pinned (below). Lysis ships a `lysis plugin retimestamp` command for publishers and keeps renewed tokens beside the manifest.
+  - A TSA anchor entry can require two tokens from independent TSAs, or a post-quantum TSA signature, because today's TSAs sign with RSA or ECDSA, which a future quantum attacker could forge even though the plugin's own signature is SLH-DSA.
+- **Revocation against the signing time, without the network.** Lysis never fetches anything while it reads or writes an archive.
+  - CRLs come from files: those bundled in the manifest's `crls`, those shipped beside the plugin, and those listed in the config (`plugin-crls`). For each issuer, Lysis uses the CRL with the highest `cRLNumber` from any source whose signature and scope check out, so a bundled CRL can never stand in for a newer one the user has. Only complete, direct CRLs are accepted; delta and indirect CRLs are refused.
+  - Whether revocation is checked is set by `plugin-crl-required` (default true), never by whether a certificate names a CRL distribution point.
+  - For a timestamped signature, the CRL used must have a `thisUpdate` at least `plugin-crl-grace` (default 7 days) after the signing time, so a CRL from just before the revocation doesn't count. Only a signature without a timestamp needs a CRL that is current today.
+  - A certificate revoked before the signing time makes the signature invalid; one revoked after leaves it valid. If the entry gives an `invalidityDate`, that date counts instead. Reason `keyCompromise` or `cACompromise` with no `invalidityDate` counts as compromised from the certificate's `notBefore`, so every signature it made fails.
+  - CAs that issue plugin certificates must keep revoked certificates on their CRLs after they expire, and say so with the `expiredCertsOnCRL` extension. A CRL without it is used only up to the certificate's `notAfter`. Vlinder's CA policy says so.
+- **One list of algorithms, everywhere.** Every signature in the path (certificates, CRLs, TSA tokens, the plugin signature) and every digest must be on one allowed list, which the config can narrow but never widen:
+  - Digests: SHA-256 or stronger, or SHA-3. A token's message imprint must be at least as strong as the plugin signature's security category: SHA-384 or SHA-512 for SLH-DSA-SHA2-256s.
+  - Signatures: those of "Signing appends", plus, for certificates, CRLs and TSA tokens only, RSA-3072 or larger, ECDSA P-256 or larger, and Ed25519, never with SHA-1.
+  - A hybrid key is a composite public key with exactly one `AlgorithmIdentifier`. Where an algorithm takes a context string (ML-DSA, SLH-DSA, Ed448), it is `"Lysis plugin"`.
+- **Pinning, as a last resort.** If the TSA's chain can no longer be checked, the config can pin a plugin (`pinned-plugins`, never from beside an archive) by the SHA-256 or stronger digest of its DER `PluginManifest` together with its signer certificate's digest. A pin waives only validity dates and the TSA checks. It never waives the extended key usages, the arcs, the one-id-one-plugin rule, a known revocation, the minimum `versionNumber` or the sandbox. Keep the pin with the plugin release next to an archive meant to last.
+- **Accepted when** one signature's whole check passes: its path reaches Vlinder's CA, its timestamp and revocation checks pass, its algorithms are allowed, and its certificates allow every id the manifest names. If any signature whose path reaches Vlinder's CA fails any check, the plugin is refused. Signatures whose path doesn't reach it are reported and otherwise ignored. If two installed plugins claim the same id, or one plugin is installed twice with the same `versionNumber`, Lysis refuses to use either and says which.
+- **Rollback.** Lysis uses, for each id and format version, the installed plugin with the highest `versionNumber` that reads it (above). If that version fails its check, Lysis refuses the plugin and says why; it never falls back to an older one, which would let someone downgrade a plugin by damaging the newest file. The config can set a minimum `versionNumber` per plugin and list distrusted certificates and keys, in addition to the CRLs.
+- **The sandbox setting is narrow.** `plugin-sandbox-off` lists arcs or signer certificate digests, so turning it off for Vlinder's own plugins doesn't turn it off for every publisher Vlinder delegates to. It never applies to a loader.
+- **Checked before it runs, and run as checked.** Plugins must be statically linked (no libraries of their own beside the system's). The host copies the binary once, checks that copy's digest against the signed manifest, and runs exactly that copy:
+  - Linux: into a sealed `memfd` (`F_SEAL_WRITE`, `F_SEAL_SHRINK`, `F_SEAL_GROW`), run with `fexecve`.
+  - Windows: into a fresh folder only the user can open, keeping the copy's handle open without share-write or share-delete through `CreateProcess`.
+  - macOS: into a fresh `mkdtemp` folder with mode 0700 (never the shared `temp-dir`), with an ad-hoc code signature where Apple Silicon requires one.
+- **Unsigned plugins run only through a signed loader** (Ronald, 2026-12-24: "I would want an unsigned plugin to be loaded through a signed plugin loader"). Lysis itself never starts an unsigned program: no flag, config entry or environment variable makes it.
+  - A loader is a signed plugin whose certificate also has `id-lysis-kp-pluginLoading` (above). It is an interpreter: it runs the unsigned code itself, for example as WebAssembly, inside its own unchanged sandbox and limits. It never starts another process and never opens a file, so the sandbox needs no exception for it, and the unsigned code has no more rights than the loader.
+  - The host, not the loader, finds the unsigned code. It comes only from a file the user names in the config (`loaded-plugins:`, each entry the file, its SHA-256 and the loader to run it with), with the config file's permission rules. The host reads it and hands it to the loader over the pipe. It never comes from an archive or from the data stream.
+  - A loader's signed manifest has `loadableArcs`, the arcs under which what it loads may offer ids, and they must also be allowed by its certificates. Here alone the host takes ids from the hello, only inside `loadableArcs`, and the codec or prep role still comes from the arc each id sits in. It refuses any id that another accepted plugin offers, so a loaded plugin can never claim zstd's built-in name, Vlinder's arc or a signed plugin's id.
+  - A loader is used for reading only when the config or command line names it, never just because it is in `plugin-dir`. `sandbox: false` never applies to a loader, so loaders don't run on macOS until Lysis has a sandbox there.
+  - `list` and `verify` say which installed loader would decode each blob. The archive itself records only the id, the format version and `impl`.
+  - Vlinder may ship a development loader for plugin authors, with `loadableArcs` set to a development arc only, that warns on stderr each time it runs.
+- **Turning plugins on.** For reading, plugins come from `plugin-dir` (default `~/.lysis/plugins`, or `$LYSIS_HOME/plugins`), which must follow the config file's ownership and permission rules. `--no-plugins` turns them off, and `--no-config` does too unless a plugin is named with a flag, so a service that opens untrusted archives runs none by accident. For writing, a plugin is used only when the config file or the command line names it (`plugin: [lysis-preflate]`), so dropping a file into the folder never changes what new archives need. Every archive a plugin helped write is flagged in `create`'s report and in `list`: it is the one exception to "the writer stays within the defaults", because a reader without the plugin can't read those files. When an append would reuse a blob made by a plugin this writer lacks, it writes the content again with its own codecs instead, so its read-back check still works.
+- **Plugins see plaintext.** On both sides they handle the decrypted contents of an encrypted archive, so a plugin is trusted with the data; the sandbox keeps it from passing that data on.
+
+### What changes in the plan
+
+- Step 4 becomes the plugin interface, the host and preflate as the first plugin (a separate crate, `lysis-preflate`, built and released on its own). With the plugin in place, a Lysis build without it has no LGPL code, which is what the Cargo feature was meant to give.
+- Built-in codecs stay built in: zstd, xz and stored are what every reader needs, so an archive made with only built-ins never needs a plugin. OpenZL moves to a plugin, `lysis-openzl` (Ronald, 2026-12-24), which takes its C++ build off the main release.
+- "Building for long-term restore" gains: keep each plugin's release and signed manifest next to an archive that uses it.
 
 ## Deduplication
 
@@ -194,12 +349,20 @@ While writing, the writer keeps the same two maps in memory as hash tables (blob
 
 Appending to an existing archive:
 
-1. Read the trailer from the end of the file (its length is in the last two octets), check its CRC-32, and read the newest manifest, checking its digest.
-2. Load its blob and content maps into the writer's hash tables.
+1. Read the trailer from the end of the file (its length is in the last two octets), check its CRC-32, and read the newest manifest, checking its digest; then walk `previous` back to the first manifest, checking each `previousDigest`, and apply the deltas in order.
+2. Load the chain's blob and content maps into the writer's hash tables.
 3. Write new blob records after the old trailer, only for keys not already present.
-4. Write a new manifest holding the old entries plus the new ones, with `previous` pointing at the old manifest's offset, then a new trailer.
+4. Write a new delta manifest holding only what this append adds, replaces or removes, with `previous` and `previousDigest` naming the old newest manifest, then a new trailer.
 
-A path that is added again replaces the old entry for that path in the new manifest; the old content and its blobs stay in the file (an append never rewrites earlier bytes) and are still reachable from the previous manifest. A later `lysis compact` could copy only the live blobs to a new archive.
+**Each manifest is a delta** (Ronald, 2026-12-24, on the call: a full snapshot in every append "doesn't make sense"). A manifest records only what its append changed, over the manifest its `previous` points at; the first manifest, with no `previous`, is a delta over an empty archive, so an archive that was never appended to reads exactly as before. There are no full checkpoints: a reader rebuilds the tree by hopping back along `previous` to the first manifest and applying the deltas in order (Ronald: "it's easy enough to just hop back to the previous manifest and continue from there").
+
+- **What a delta holds:** the blobs and contents it adds, the file and link entries it adds or replaces, the empty-folder entries it adds, the plugin steps it adds to `transformsUsed`, and `removed`, the paths of files and empty-folder entries it takes away. A path added again replaces the old entry; a delete is an entry in `removed`; a rename is a removal of the old path and an entry under the new one that points at the same content, so nothing is compressed again.
+- **Rules per delta.** Each list is sorted and unique, as today. A path may not be both added and removed in one delta (adding it already replaces). A removed path must exist in the tree before the delta, and a blob or content the chain already has may be listed again only unchanged, which is ignored; so today's appends, which repeat every entry, still read correctly as deltas. After each delta the tree must pass the same checks a writer's manifest does (paths, collisions on extract, empty folders as leaves), and each file must point at a content the chain lists.
+- **The chain is hash-linked.** Every manifest after the first carries `previousDigest`, the digest of the previous manifest record, beside `previous`. The trailer covers the newest manifest, so the whole chain is covered from the trailer back, and an append signature or a sealed manifest's authentication covers every earlier append through it. A reader refuses a chain whose digests don't match, a `previous` that doesn't point back to an earlier manifest, or a loop.
+- **Limits.** The walk counts against `max-records`, and the manifests' sizes add up against `max-manifest`, so a long chain of appends is bounded by the limits that exist.
+- **Cost.** Opening an archive now reads every manifest in the chain, so open time grows with the number of appends rather than staying flat; for tens to hundreds of appends that is small next to the data.
+- **What stays in the file.** A replaced, renamed or removed file's content and blobs stay in the file (an append never rewrites earlier bytes), and the chain still lists them, so a later append can deduplicate against them and adding the same file back costs nothing. `list` shows the current tree (with `--history`, each append's changes), and `verify` checks every blob the chain lists. Removed data is still readable by anyone who can read the archive; a later `lysis compact` could copy only the live blobs to a new archive.
+- **Encrypted appends.** Each sealed manifest is a delta in its epoch. With only an encapsulation key, a writer can't read the earlier manifests, but it doesn't need to: it starts a new epoch and writes a delta that only adds, with `previousDigest` taken over the previous sealed record as it is stored. It can't rename or remove, because it can't see what is there.
 
 ## Encryption
 
@@ -273,13 +436,15 @@ Section 10.3 notes that the paper's HKDF info doesn't include the parameter set.
 - **No silent downgrade to plaintext.** A reader that was given a key or password refuses a plain `[2] Manifest` as the newest manifest, so an attacker can't strip the encryption by appending an unencrypted manifest. Pointing a new trailer at an older sealed manifest doesn't work either: the newest manifest must be followed only by its signature record, if any, and then the trailer, and its offset is authenticated, so an old manifest can't be moved there. Truncating the whole file back to an older trailer can't be detected from the file alone; a caller that needs that guarantee keeps the newest manifest digest elsewhere.
 - **Replacing the whole archive is the reader's to refuse** (Ronald, 2026-12-19). The format can't stop someone from replacing an encrypted archive with a plaintext one they wrote themselves: that file is a valid archive, with nothing in it that says it was ever meant to be encrypted. So it is reader policy, or a signature (see "Signing appends"). A reader that was given a key or password, or told to expect encryption, refuses an archive whose newest manifest is plain, which covers every archive with no sealed records, and says so; it never falls back to reading it as plaintext. In the library this is an expectation passed to `open` (encryption required, or not); the CLI sets it whenever `--key` or `--password` is given, and a config option can set it for every archive. Expecting encryption doesn't say who wrote the archive: anyone with a recipient's encapsulation key can write a valid encrypted replacement, which only a signature under a trust policy catches.
 - **Once anything is sealed, everything must say so** (Ronald, 2026-12-19). If any record is sealed, a reader checks that the archive consistently says encrypted, and refuses it, with or without a key, where it doesn't: an archive that is encrypted in one place and plain in another is damaged or has been tampered with. The checks:
-  - A plain manifest is never newer than a `KeyEpoch` or a sealed manifest. `previous` is required in every manifest after the first, and may point at a `[2]` or a `[5]` record. A reader without a key checks the record type at `previous` (a sealed `[5]` under a plain newest manifest is refused); under an encryption or signing policy it walks the record headers, without reading payloads, so it checks the whole chain rather than trusting `previous`. `lysis verify` always walks every record. In the library this walk is `ContainerReader::check_chain`: it requires the header followed by groups of blobs, a manifest and its trailer; checks every older trailer and manifest the way the newest is checked; requires each manifest's blobs to be blob records before it; and requires `previous` to be absent in the first manifest and to name the manifest just before in every later one. Opening an archive checks only the newest manifest's `previous`: it must name a plain manifest record followed by a trailer that points back at it, both ending before the newest manifest. `check_chain` also requires every blob record to be well formed and every listed blob to hold the key its manifest gives, and it refuses to run on a file whose header or newest manifest changed since it was opened; callers that need a stable answer open the file read-only or work on a snapshot.
+  - A plain manifest is never newer than a `KeyEpoch` or a sealed manifest. `previous` is required in every manifest after the first, and may point at a `[2]` or a `[5]` record. A reader without a key checks the record type at `previous` (a sealed `[5]` under a plain newest manifest is refused); under an encryption or signing policy it walks the record headers, without reading payloads, so it checks the whole chain rather than trusting `previous`. `lysis verify` always walks every record. In the library this walk is `ContainerReader::check_chain`: it requires the header followed by groups of blobs, a manifest and its trailer; checks every older trailer and manifest the way the newest is checked; requires each manifest's blobs to be blob records before it; and requires `previous` to be absent in the first manifest and to name the manifest just before in every later one. Opening an archive with delta manifests walks and checks every manifest in the chain (see "Appending"); until that lands, it checks only the newest manifest's `previous`: it must name a plain manifest record followed by a trailer that points back at it, both ending before the newest manifest. `check_chain` also requires every blob record to be well formed and every listed blob to hold the key its manifest gives, and it refuses to run on a file whose header or newest manifest changed since it was opened; callers that need a stable answer open the file read-only or work on a snapshot.
   - A sealed manifest lists only sealed blobs (each with `sealing`), and every blob key, content digest, part and file content in it is keyed: it names the HMAC form of its epoch's hash, never a plain digest.
   - A plain manifest lists no sealed blob and no keyed digest.
   - Every sealed record names an epoch whose `KeyEpoch` record comes before it in the file.
   - An encrypted append to a plain archive can't carry the plain files forward (a sealed manifest lists only sealed blobs), so they stay reachable only through `previous`. Proposed: the writer refuses to start encryption on a plain archive unless told to, and says so.
 - **Who wrote an append.** Encryption doesn't say who wrote an epoch: anyone with a recipient's encapsulation key can append an epoch, blobs and a sealed manifest that decrypt correctly for that recipient. Signatures answer that; see "Signing appends" below (Ronald, 2026-12-19: "we definitely want to sign it").
 - **Trailer.** Stays in the clear (the manifest's offset and the digest of the sealed bytes), so a reader can still find the manifest before it has the key.
+
+Codec and prep plugins handle the plaintext of an encrypted archive, on the writer and on the reader, so a plugin is trusted with the data (see "Plugins").
 
 ### Encryption and deduplication
 
@@ -405,7 +570,18 @@ id-lysis-privateKey    OBJECT IDENTIFIER ::= { id-lysis-fileFormat 3 }  -- .lysk
 id-lysis-purpose       OBJECT IDENTIFIER ::= { id-lysis 1 }
 id-lysis-appendSignature OBJECT IDENTIFIER ::= { id-lysis-purpose 1 }
 
+-- Proposed (2026-12-24, "Plugins"): what a plugin signature is for, and
+-- Vlinder's own codec and prep plugins.
+id-lysis-pluginSignature OBJECT IDENTIFIER ::= { id-lysis-purpose 2 }
+id-lysis-plugin        OBJECT IDENTIFIER ::= { id-lysis 2 }
+id-lysis-plugin-preflate OBJECT IDENTIFIER ::= { id-lysis-plugin 1 }
+-- Under every plugin's OID (2026-12-24): { 1 } codecs, { 2 } prep steps.
+id-lysis-preflate-prep OBJECT IDENTIFIER ::= { id-lysis-plugin-preflate 2 }
+id-lysis-preflate-deflate OBJECT IDENTIFIER ::= { id-lysis-preflate-prep 1 }  -- ZIP, PNG, gzip
+id-lysis-preflate-pdf  OBJECT IDENTIFIER ::= { id-lysis-preflate-prep 2 }
+
 -- Security arc (decided): .0 security, .0.1 algorithms
+
 id-vlinder-security    OBJECT IDENTIFIER ::= { id-vlinder 0 }
 id-vlinder-algorithm   OBJECT IDENTIFIER ::= { id-vlinder-security 1 }
 -- Decided (Ronald, 2026-12-19)
@@ -482,14 +658,57 @@ Content ::= SEQUENCE {
     prep            SEQUENCE OF PrepStep, -- in the order applied; empty if none
     parts           SEQUENCE OF Digest,  -- blob keys; their decoded bytes, concatenated,
                                          -- are the prepped stream (one part if not chunked)
-    restoredDigest  [0] Digest OPTIONAL  -- present only when a prep step is not byte-exact
+    restoredDigest  [0] Digest OPTIONAL, -- present only when a prep step is not byte-exact
+    preppedSize     [1] INTEGER (0..MAX) OPTIONAL  -- proposed (2026-12-24): the prepped
+                                         -- stream's size; present when prep isn't empty
 }
 
 FileEntry ::= SEQUENCE {
     path      UTF8String,                -- relative, '/'-separated, normalised (NFC, no '..')
     content   Digest,                    -- originalDigest of a Content in this manifest
     modified  GeneralizedTime OPTIONAL,
-    mode      INTEGER OPTIONAL           -- POSIX permission bits, if recorded
+    mode      INTEGER OPTIONAL,          -- POSIX permission bits, if recorded
+    meta      [0] EntryMetadata OPTIONAL,  -- proposed (2026-12-24)
+    linkGroup [1] INTEGER (1..MAX) OPTIONAL  -- proposed: hard links share a number
+}
+
+-- Proposed (2026-12-24): what a faithful restore needs; every field optional.
+EntryMetadata ::= SEQUENCE {
+    accessed    [0] GeneralizedTime OPTIONAL,
+    created     [1] GeneralizedTime OPTIONAL,  -- birth time
+    changed     [2] GeneralizedTime OPTIONAL,  -- ctime: recorded, never restored
+    owner       [3] Principal OPTIONAL,
+    group       [4] Principal OPTIONAL,
+    winAttributes [5] INTEGER OPTIONAL,        -- FILE_ATTRIBUTE_* bits that can be set
+    xattrs      [6] SEQUENCE OF ExtendedAttribute OPTIONAL,  -- sorted by name, unique
+    winSecurity [7] OCTET STRING OPTIONAL,     -- self-relative SECURITY_DESCRIPTOR
+    ...
+}
+
+Principal ::= SEQUENCE {
+    id    INTEGER OPTIONAL,                    -- uid or gid
+    name  UTF8String (SIZE (1..256)) OPTIONAL
+}
+
+ExtendedAttribute ::= SEQUENCE {
+    name   UTF8String (SIZE (1..255)),         -- with its namespace, e.g. "user.mime_type"
+    value  OCTET STRING
+}
+
+LinkEntry ::= SEQUENCE {
+    path      UTF8String,                -- the same rules as FileEntry.path; nothing lies under it
+    target    UTF8String (SIZE (1..4096)),  -- relative, '/'-separated, NFC; must resolve
+                                         -- inside the archive root (see "Symbolic links")
+    modified  GeneralizedTime OPTIONAL,
+    meta      [0] EntryMetadata OPTIONAL   -- ownership and times, where the system has them
+}
+
+FolderEntry ::= SEQUENCE {
+    path      UTF8String,                -- the same rules as FileEntry.path; no file or
+                                         -- other FolderEntry lies under it
+    modified  GeneralizedTime OPTIONAL,
+    mode      INTEGER OPTIONAL,          -- POSIX permission bits, if recorded
+    meta      [0] EntryMetadata OPTIONAL
 }
 
 BlobLocation ::= SEQUENCE {
@@ -500,16 +719,40 @@ BlobLocation ::= SEQUENCE {
 Manifest ::= SEQUENCE {
     headerDigest Digest,                  -- of the DER ArchiveHeader, as in the AADs;
                                           -- binds the header
-    previous   [0] INTEGER (0..MAX) OPTIONAL, -- offset of the manifest this one supersedes;
+    previous   [0] INTEGER (0..MAX) OPTIONAL, -- offset of the manifest this delta applies to;
                                           -- required after the first append
     chunking   [1] ChunkingParams OPTIONAL,   -- absent if no content was chunked
-    blobs      SEQUENCE OF BlobLocation, -- sorted by the DER of key, no duplicates
-    contents   SEQUENCE OF Content,      -- sorted by the DER of originalDigest, no duplicates
-    files      SEQUENCE OF FileEntry,    -- sorted by path, no duplicates
+    blobs      SEQUENCE OF BlobLocation, -- added; sorted by the DER of key, no duplicates
+    contents   SEQUENCE OF Content,      -- added; sorted by the DER of originalDigest, no duplicates
+    files      SEQUENCE OF FileEntry,    -- added or replaced; sorted by path, no duplicates
     signers    [2] SEQUENCE SIZE (1..8) OF Digest OPTIONAL,  -- signerIds of this append's
                                           -- signatures (not yet in the code)
-    previousSignature [3] RecordRef OPTIONAL  -- the previous AppendSignature record
+    previousSignature [3] RecordRef OPTIONAL,  -- the previous AppendSignature record
+    transformsUsed [4] SEQUENCE SIZE (1..MAX) OF TransformUse OPTIONAL,
+                                          -- proposed (2026-12-24): the plugin steps this
+                                          -- delta adds; an index counts across the chain
+    emptyFolders [5] SEQUENCE SIZE (1..MAX) OF FolderEntry OPTIONAL,
+                                          -- proposed (2026-12-24): empty folders added,
+                                          -- sorted by path, no duplicates
+    removed    [6] SEQUENCE SIZE (1..MAX) OF UTF8String OPTIONAL,
+                                          -- proposed (2026-12-24): paths of files, links and
+                                          -- empty-folder entries removed; sorted, unique
+    previousDigest [7] Digest OPTIONAL,   -- proposed (2026-12-24): digest of the record
+                                          -- at previous; required whenever previous is
+    links      [8] SEQUENCE SIZE (1..MAX) OF LinkEntry OPTIONAL
+                                          -- proposed (2026-12-24): symbolic links added or
+                                          -- replaced, sorted by path, no duplicates; a
+                                          -- removed link's path goes in removed
 }
+
+TransformUse ::= SEQUENCE {
+    id             OBJECT IDENTIFIER,     -- under { pluginId 1 } (codec) or { pluginId 2 } (prep)
+    formatVersion  INTEGER (1..MAX),      -- what decides which plugin reads it
+    impl           UTF8String (SIZE (1..128))  -- the plugin's name and version, then the
+                                          -- library's; printable ASCII; for people only
+}
+
+TransformIndex ::= INTEGER (0..MAX)       -- an index into transformsUsed
 
 -- Always the last record. Its last field's content is the file's last two
 -- octets, so a reader reads those, jumps back that far and reads the trailer,
@@ -720,9 +963,13 @@ ChunkingAlgorithm ::= ENUMERATED {
 }
 
 PrepStep ::= SEQUENCE {
-    kind        PrepKind,
-    impl        UTF8String,              -- crate and exact version, e.g. "preflate-rs 0.7.6"
+    kind        PrepId,
+    impl        UTF8String (SIZE (1..128)) OPTIONAL,  -- crate and exact version, printable
+                                         -- ASCII; required for a built-in, absent for a
+                                         -- plugin step (its impl is in transformsUsed)
     reversible  BOOLEAN,
+    outputSize  INTEGER (0..MAX),        -- proposed (2026-12-24): size after this step,
+                                         -- forward; the last step's equals preppedSize
     params      OCTET STRING OPTIONAL
 }
 
@@ -733,10 +980,102 @@ PrepKind ::= ENUMERATED {
     ...
 }
 
+-- Proposed (2026-12-24, "Plugins"): a built-in keeps its ENUMERATED
+-- encoding, so existing archives stay valid; a plugin step is an index
+-- into the manifest's transformsUsed.
+PrepId ::= CHOICE {
+    builtin  PrepKind,
+    plugin   TransformIndex,               -- its entry's id must be in a prep arc
+    ...
+}
+
+CodecId ::= CHOICE {
+    builtin  Codec,
+    plugin   TransformIndex,               -- its entry's id must be in a codec arc
+    ...
+}
+
+-- Proposed (2026-12-24): a plugin's signed description, shipped beside it.
+SignedPluginManifest ::= SEQUENCE {
+    pluginManifest  PluginManifest,
+    signatures      SEQUENCE SIZE (1..8) OF PluginSignature,
+    certificates    SEQUENCE SIZE (1..MAX) OF Certificate,  -- RFC 5280: each signer's
+                                         -- certificate and the intermediates, not the anchor
+    crls        [0] SEQUENCE SIZE (1..MAX) OF CertificateList OPTIONAL  -- RFC 5280
+}
+
+PluginSignature ::= SEQUENCE {
+    signerInfo  SignerInfo,              -- signerId: digest of the whole DER
+                                         -- signer certificate, in digestAlgorithm
+    timestamps  SEQUENCE SIZE (1..MAX) OF TimeStampToken OPTIONAL
+                                         -- RFC 3161; the first over the contents of
+                                         -- signerInfo.signature, each later one a renewal
+                                         -- over the one before; required unless the config
+                                         -- says plugin-timestamp-required: false
+}
+
+-- Proposed (2026-12-24): what a plugin-signing certificate must carry.
+-- Extended key usage, so no other certificate can sign plugins:
+id-lysis-kp-pluginSigning OBJECT IDENTIFIER ::= { id-lysis-purpose 3 }
+-- Certificate extension: the OID arcs plugins may be signed under; a CA
+-- certificate with it narrows what every certificate below it may claim.
+-- The signer's extended key usage extension is critical and lists only Lysis
+-- purposes; anyExtendedKeyUsage never counts.
+id-lysis-pe-pluginArcs OBJECT IDENTIFIER ::= { id-lysis-purpose 4 }
+-- Extended key usage for a loader of unsigned plugins (with pluginSigning);
+-- counts only if every CA below Vlinder's in the path lists it:
+id-lysis-kp-pluginLoading OBJECT IDENTIFIER ::= { id-lysis-purpose 5 }
+PluginArcs ::= SEQUENCE SIZE (1..MAX) OF PluginArc  -- the extension is critical
+PluginArc ::= CHOICE {
+    exact    [0] OBJECT IDENTIFIER,  -- this id only
+    subtree  [1] OBJECT IDENTIFIER   -- this id and every id under it
+}
+
+PluginManifest ::= SEQUENCE {
+    pluginId          OBJECT IDENTIFIER,
+    name              UTF8String (SIZE (1..64)),
+    version           UTF8String (SIZE (1..64)),  -- shown to people
+    versionNumber     INTEGER (1..MAX),           -- higher is newer; used to choose
+    interfaceVersion  INTEGER (1..MAX),
+    digestAlgorithm   AlgorithmIdentifier,        -- for signerId and the binaries
+    transforms        SEQUENCE SIZE (1..MAX) OF TransformOffer,
+    binaries          SEQUENCE SIZE (1..MAX) OF PluginBinary,
+    loadableArcs  [0] SEQUENCE SIZE (1..MAX) OF PluginArc OPTIONAL
+                                     -- loaders only (id-lysis-kp-pluginLoading):
+                                     -- where what it loads may offer ids
+}
+
+TransformOffer ::= SEQUENCE {
+    id       OBJECT IDENTIFIER,              -- under { pluginId 1 } (a codec) or
+                                             -- { pluginId 2 } (a prep step); the arc is the role
+    writes   INTEGER (1..MAX),               -- the format version it writes
+    maxExpansion INTEGER (1..MAX) OPTIONAL,  -- most output per input octet (forward for
+                                             -- a prep step, decoding for a codec); absent:
+                                             -- no inherent bound
+    reads    SEQUENCE SIZE (1..MAX) OF INTEGER (1..MAX)  -- every format version it reads,
+                                             -- ascending; includes writes
+}
+
+-- Never stored: what each plugin signer signs, as DER.
+PluginSignedContext ::= SEQUENCE {
+    purpose         OBJECT IDENTIFIER,   -- id-lysis-pluginSignature
+    signerId        Digest,
+    algorithms      SEQUENCE SIZE (1..MAX) OF AlgorithmIdentifier,  -- all of the signer's
+    pluginManifest  PluginManifest
+}
+
+PluginBinary ::= SEQUENCE {
+    platform  UTF8String (SIZE (1..64)),  -- a Rust target triple, e.g.
+                                          -- "x86_64-unknown-linux-musl"
+    digest    Digest                      -- of the program or library file
+}
+
 CodecInfo ::= SEQUENCE {
-    codec   Codec,
-    impl    UTF8String (SIZE (1..128)),  -- library and exact version, printable ASCII;
-                                         -- for OpenZL "openzl <ver>; <crate> <ver>" (required)
+    codec   CodecId,
+    impl    UTF8String (SIZE (1..128)) OPTIONAL,  -- library and exact version, printable
+                                         -- ASCII;
+                                         -- required for a built-in, absent for a plugin
+                                         -- (its impl is in transformsUsed)
     params  OCTET STRING OPTIONAL        -- the DER of the codec's parameters below;
                                          -- absent for stored
 }
@@ -758,8 +1097,10 @@ Codec ::= ENUMERATED {
     stored (0),
     zstd   (1),
     xz     (2),
-    openzl (3),
-    cmix   (4),                          -- reserved; shelved
+    openzl (3),                          -- reserved, never written or accepted, never
+                                         -- reused: OpenZL is the lysis-openzl plugin
+                                         -- (2026-12-24); no archive ever used this value
+    cmix   (4),                          -- reserved; never written (a plugin, if ever)
     ...
 }
 
@@ -795,7 +1136,7 @@ Notes on the format:
 
 | Piece | Crate | Status | Licence | Apache-2.0 OK? |
 | --- | --- | --- | --- | --- |
-| Deflate re-creation | `preflate-rs` 0.7.6 (github.com/microsoft/preflate-rs) | Exists, pure Rust, `forbid(unsafe_code)`, Rust 1.89+. Container crate scans ZIP, PNG, JPEG. Says it runs in production cloud storage. No format-stability promise. | Apache-2.0 | Yes |
+| Deflate re-creation | `preflate-rs` 0.7.6 (github.com/microsoft/preflate-rs) | Exists, pure Rust, `forbid(unsafe_code)`, Rust 1.89+. Container crate scans ZIP, PNG, JPEG. Says it runs in production cloud storage. No format-stability promise. Its `preflate_whole_deflate_stream` hands back the plain text and the corrections, so Lysis can run its own codecs on them (checked 2026-12-24). | Apache-2.0, but it depends on `cabac` 0.15.0, which is LGPL-3.0-or-later and not optional (found 2026-12-24) | Only as a plugin (see "Plugins") |
 | zstd | `zstd` 0.14.5 (with `zstd-safe`, `zstd-sys`) | Mature. Bundled C source builds statically by default; `zstdmt` feature for threads; long-distance matching and window log exposed through `zstd-safe` parameters. | Bindings BSD-3-Clause; C library BSD or GPLv2 (use under BSD) | Yes |
 | xz / LZMA2 | `liblzma` 0.4.x (maintained successor to `xz2`) | Exists, can build xz statically. | MIT or Apache-2.0; xz itself 0BSD | Yes |
 | OpenZL | upstream facebook/openzl v0.2.0; Rust: `openzl-sys` (third-party raw FFI, binds 0.3.0), `rust-openzl` 0.1.0 | Pre-1.0. C11/C++17 library with a C header. Upstream says API, format and codec set may change; only release-tagged versions are for real use. Bindings tested on x86_64 glibc only. | Upstream BSD; `openzl-sys` MIT or Apache-2.0 | Yes |
@@ -823,18 +1164,19 @@ The name `lysis` is free on crates.io today.
 
 - Static musl binaries for x86_64 and aarch64, built in CI from a tagged commit with `Cargo.lock` committed and dependencies vendored (`cargo vendor`).
 - Each binary release, its source tarball (with vendored crates, including the OpenZL and zstd C sources) and this format spec should be stored next to any archive meant to last, so a restore in 10 years doesn't depend on crates.io or GitHub.
-- zstd, liblzma and preflate-rs build for musl without trouble. OpenZL's C++17 part on musl is unproven: the prototype needs to try it (zig or a musl C++ toolchain). If it fails, OpenZL is off until it works.
+- zstd, liblzma and preflate-rs build for musl without trouble. OpenZL's C++17 part on musl is unproven, but as a plugin it no longer holds up the main release: the `lysis-openzl` build tries it (zig or a musl C++ toolchain), and ships for musl only once it works.
 
 ## Risks
 
-1. **OpenZL format churn.** Pre-1.0, third-party bindings, "several years" promise. Mitigation: 10% experimental margin, the option to exclude it, the exact OpenZL version recorded in every OpenZL blob (required), release binaries kept next to archives as advice, and a one-off re-pack to zstd or xz later if needed.
+1. **OpenZL format churn.** Pre-1.0, third-party bindings, "several years" promise. Mitigation: 10% experimental margin, the option to exclude it, OpenZL as a separately installed plugin, the exact OpenZL version recorded for every OpenZL blob (required), release binaries kept next to archives as advice, and a one-off re-pack to zstd or xz later if needed.
 2. **preflate-rs corrections format** may change between versions. Mitigation: exact version in the archive and the matching binary kept.
-3. **Little gain on already-compressed media.** Mitigation: short-circuit to `stored` so it costs little time.
-4. **Memory and time.** zstd ultra with a big window and xz 9e are slow and memory-hungry on multi-GB files. Mitigation: window cap, size-based candidate list, bounded parallelism.
-5. **Custom cryptography.** The protocol KEM is a new construction, implemented on an unaudited ML-KEM crate and, for X448, a pre-release or old crate. Mitigation: test vectors from the paper's Python proof of concept, NIST vectors for every primitive, and an outside review before any archive relies on it.
-6. **Nonce reuse.** Removed as a design risk: every sealed record has its own key from a random 256-bit salt, and AES-256-GCM-SIV is the default. What remains is a broken random generator, which GCM-SIV limits to revealing whether two segments are identical.
-7. **Lost keys.** An archive whose every slot's secret is lost can't be recovered. Mitigation: encourage at least two slots (for example a recipient key and a password kept offline).
-8. **Manifest size.** The manifest is held in memory while writing and reading. Millions of files or chunks make it large. Mitigation: chunk-size floor, and splitting the manifest is possible in a later format version.
+3. **Plugins as a way in.** A plugin runs code on every file it sees, and an archive chooses which installed plugin runs on what. Mitigation: signed manifests whose X.509 chains, always to Vlinder's built-in CA, bind each signer to its arcs, checked and run as checked; plugin folders with the config file's permission rules; plugins off unless enabled, and named for writing; a host-installed sandbox for every plugin by default (turned off only for named plugins, in the config file; none on macOS yet) and limits that always apply; and third-party codecs experimental by default.
+4. **Little gain on already-compressed media.** Mitigation: short-circuit to `stored` so it costs little time.
+5. **Memory and time.** zstd ultra with a big window and xz 9e are slow and memory-hungry on multi-GB files. Mitigation: window cap, size-based candidate list, bounded parallelism.
+6. **Custom cryptography.** The protocol KEM is a new construction, implemented on an unaudited ML-KEM crate and, for X448, a pre-release or old crate. Mitigation: test vectors from the paper's Python proof of concept, NIST vectors for every primitive, and an outside review before any archive relies on it.
+7. **Nonce reuse.** Removed as a design risk: every sealed record has its own key from a random 256-bit salt, and AES-256-GCM-SIV is the default. What remains is a broken random generator, which GCM-SIV limits to revealing whether two segments are identical.
+8. **Lost keys.** An archive whose every slot's secret is lost can't be recovered. Mitigation: encourage at least two slots (for example a recipient key and a password kept offline).
+9. **Manifest size.** The manifest is held in memory while writing and reading. Millions of files or chunks make it large. Mitigation: chunk-size floor, and splitting the manifest is possible in a later format version.
 
 ## Rough gains by file type
 
@@ -872,12 +1214,13 @@ This follows the vln-devsecops `guidance` repository (compliance scaffold, relea
 1. Scaffolding (done, in review): workspace, licence, CI, Dependabot, release-please, SCA, bootstrap.
 2. DER records with `der` derive: writer, reader, trailer lookup, append, plus round-trip unit tests and an `asn1parse` check.
 3. Whole-file dedup, then zstd, xz and stored candidates with the winner rule, the margin, codec exclusion and the round-trip check; the `create`, `list`, `extract` and `verify` commands with the config file and its precedence.
-4. preflate-rs prep for ZIP, PNG and gzip; then the PDF stream scanner.
+4. The plugin interface and host (see "Plugins"), then preflate-rs prep for ZIP, PNG and gzip as the first plugin; then the PDF stream scanner. (Reordered 2026-12-24: Ronald asked for the plugin design before preflate is built in.)
 5. Block-level dedup with FastCDC, its options and CLI flags, and append that reuses the recorded parameters.
 6. The `pqt-kem` crate (KeyGen, Encapsulate, Decapsulate) with vectors from the Python proof of concept, then encryption: key epochs, recipient and password slots, sealed blobs and manifest, keyed digests and keyed chunking.
 7. Signing appends: `AppendSignature`, signing key files and the reader policy, once Ronald settles the choices in "Signing appends". The header digest in the manifest, the `previous` rule and per-digest hashes are already in the code (reader catch-up, 2026-12-23).
-8. OpenZL behind a feature flag, and the musl C++ build test.
-9. A `lysis stats` report on a sample folder, to replace the rough table above with measured numbers.
+8. OpenZL as the `lysis-openzl` plugin, and its musl C++ build test. No archive has used OpenZL, so there is nothing to stay compatible with: step 4 drops `Codec::OpenZl` from the code (the value stays reserved, and a reader refuses it like any unknown codec).
+9. Delta manifests (`removed`, `previousDigest`, reading the whole chain), empty folders (`emptyFolders`) in collect, the writer, extract and append, symbolic links inside the tree (`links`), the metadata a faithful restore needs (`EntryMetadata`, hard links), and `lysis rename`, `lysis remove` and `extract --as`, with their scenarios first. Delta manifests change the reader's open path, so they come before step 7's signatures.
+10. A `lysis stats` report on a sample folder, to replace the rough table above with measured numbers.
 
 ## Sources
 
