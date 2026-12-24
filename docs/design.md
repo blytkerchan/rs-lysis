@@ -189,7 +189,7 @@ The interface is versioned and public: `lysis-plugin` (a small crate with the pr
 
 ### Holding a plugin to its limits
 
-- **Every plugin is sandboxed by default, signed or not** (Ronald, 2026-12-24: "Default on, configurable"). A signature says who wrote a plugin, not that it has no bugs, and a plugin parses whatever file or archive it is handed, so a crafted input that hits a bug in a trusted decoder is the classic way in. The config file can turn the sandbox off for the plugins signed under one trust anchor (`sandbox: false` on that anchor's `plugin-trust-anchors` entry), never for an unsigned plugin and never from the command line or an environment variable. Turning it off drops the isolation from files and network only: the memory, time and output limits below always apply.
+- **Every plugin is sandboxed by default, signed or not** (Ronald, 2026-12-24: "Default on, configurable"). A signature says who wrote a plugin, not that it has no bugs, and a plugin parses whatever file or archive it is handed, so a crafted input that hits a bug in a trusted decoder is the classic way in. The config file can turn the sandbox off for the plugins signed under one trust anchor (`sandbox: false` on that anchor's `plugin-trust-anchors` entry), never for a loader of unsigned plugins and never from the command line or an environment variable. Turning it off drops the isolation from files and network only: the memory, time and output limits below always apply.
 - **The host sets up the sandbox, never the plugin.**
   - Linux: between fork and exec, the host sets `no_new_privs`, a Landlock rule set that allows no files, a new network namespace where unprivileged user namespaces allow it, and a seccomp-bpf filter that allows what a Rust program needs to run (memory management, futexes, reading and writing its three pipes, exit) and refuses opening files, sockets and starting processes.
   - Windows: the plugin starts in an AppContainer with no capabilities (no file system, registry or network access beyond what an AppContainer always has), or under a restricted token where AppContainers aren't available, inside a job object that caps its memory and CPU time, allows no child processes, and kills it when Lysis's handle to the job closes, so a plugin never outlives Lysis.
@@ -227,7 +227,12 @@ The interface is versioned and public: `lysis-plugin` (a small crate with the pr
   - Linux: into a sealed `memfd` (`F_SEAL_WRITE`, `F_SEAL_SHRINK`, `F_SEAL_GROW`), run with `fexecve`.
   - Windows: into a fresh folder only the user can open, keeping the copy's handle open without share-write or share-delete through `CreateProcess`.
   - macOS: into a fresh `mkdtemp` folder with mode 0700 (never the shared `temp-dir`), with an ad-hoc code signature where Apple Silicon requires one.
-- **Unsigned plugins.** A choice for Ronald: refused always, or allowed only by naming the file on the command line (`--allow-unsigned-plugin PATH`), never from the config file, for developing a plugin. I recommend the second, with a warning each time one runs, and an unsigned plugin may not claim an id that an installed signed plugin offers.
+- **Unsigned plugins run only through a signed loader** (Ronald, 2026-12-24: "I would want an unsigned plugin to be loaded through a signed plugin loader"). Lysis itself never starts an unsigned program: no flag, config entry or environment variable makes it.
+  - A loader is an ordinary signed plugin whose signer certificate also carries `id-lysis-kp-pluginLoading`. It starts the unsigned plugin and relays the protocol between Lysis and it, so the trust decision, and its responsibility, sit with whoever signed the loader.
+  - The loader runs in Lysis's sandbox like any plugin, and the unsigned plugin runs inside that same sandbox and limits, never outside them. `sandbox: false` on the loader's trust anchor doesn't carry over to what it loads: a loader always runs sandboxed.
+  - A loader may offer only ids under its own signed arcs, as any plugin, so a loaded plugin can never claim zstd's built-in name, Vlinder's arc or an id that another installed signed plugin offers.
+  - What the loader accepts, and from where, is its own policy, written down in its docs. Lysis reports in `list` and `verify` which loader produced each blob.
+  - Vlinder may ship a development loader for plugin authors, signed for a development arc only, that warns on stderr each time it runs.
 - **Turning plugins on.** For reading, plugins come from `plugin-dir` (default `~/.lysis/plugins`, or `$LYSIS_HOME/plugins`), which must follow the config file's ownership and permission rules. `--no-plugins` turns them off, and `--no-config` does too unless a plugin is named with a flag, so a service that opens untrusted archives runs none by accident. For writing, a plugin is used only when the config file or the command line names it (`plugin: [lysis-preflate]`), so dropping a file into the folder never changes what new archives need. Every archive a plugin helped write is flagged in `create`'s report and in `list`: it is the one exception to "the writer stays within the defaults", because a reader without the plugin can't read those files. When an append would reuse a blob made by a plugin this writer lacks, it writes the content again with its own codecs instead, so its read-back check still works.
 - **Plugins see plaintext.** On both sides they handle the decrypted contents of an encrypted archive, so a plugin is trusted with the data; the sandbox keeps it from passing that data on.
 
@@ -866,6 +871,8 @@ id-lysis-kp-pluginSigning OBJECT IDENTIFIER ::= { id-lysis-purpose 3 }
 -- Certificate extension: the OID arcs plugins may be signed under; a CA
 -- certificate with it narrows what every certificate below it may claim.
 id-lysis-pe-pluginArcs OBJECT IDENTIFIER ::= { id-lysis-purpose 4 }
+-- Extended key usage for a loader of unsigned plugins (with pluginSigning):
+id-lysis-kp-pluginLoading OBJECT IDENTIFIER ::= { id-lysis-purpose 5 }
 PluginArcs ::= SEQUENCE SIZE (1..MAX) OF OBJECT IDENTIFIER
 
 PluginManifest ::= SEQUENCE {
