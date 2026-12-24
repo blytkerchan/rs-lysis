@@ -23,8 +23,10 @@ add `unsafe` anywhere else.
 `lysis-trust`'s `dev-roots` feature (forwarded by `lysis-plugin`) lets a
 `TrustStore` trust plugin and timestamp roots a developer supplies. Only
 tests (through `lysis-testkit`) and development builds turn it on. Never put
-it in a crate's default features or a release build: release builds use
-`--cfg lysis_release`, which refuses to compile with it, and CI checks that.
+it in a crate's default features. A release-profile build, or one with
+`--cfg lysis_release`, refuses to compile with it, so build the release
+binary alone (`cargo build --release -p lysis-cli`): the test kit is a
+workspace member, and `cargo build --release --workspace` fails by design.
 
 ## Every change
 

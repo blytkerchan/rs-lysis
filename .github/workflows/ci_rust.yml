@@ -40,18 +40,29 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: release-guard
-      # Every release build is made with --cfg lysis_release. The test kit is
-      # left out: it turns on dev-roots, and only tests use it.
-      - name: The workspace builds as a release, without dev-roots
-        env:
-          RUSTFLAGS: --cfg lysis_release
-        run: cargo check --workspace --exclude lysis-testkit
-      - name: A release build with dev-roots refuses to compile
+      # The release binary is built in the test job with
+      # `cargo build --release -p lysis-cli` and --cfg lysis_release. Here:
+      # dev-roots refuses to compile in either kind of release build.
+      - name: A release-profile build with dev-roots refuses to compile
+        run: |
+          if cargo check --release -p lysis-trust --features dev-roots 2> guard.log; then
+            echo "a release-profile build compiled with dev-roots" >&2
+            exit 1
+          fi
+          grep -q "can't have the dev-roots feature" guard.log
+      - name: A --cfg lysis_release build with dev-roots refuses to compile
         env:
           RUSTFLAGS: --cfg lysis_release
         run: |
           if cargo check -p lysis-trust --features dev-roots 2> guard.log; then
-            echo "a release build compiled with dev-roots" >&2
+            echo "a --cfg lysis_release build compiled with dev-roots" >&2
+            exit 1
+          fi
+          grep -q "can't have the dev-roots feature" guard.log
+      - name: The whole workspace can't be built as a release, so the test kit never ships
+        run: |
+          if cargo check --release --workspace 2> guard.log; then
+            echo "the workspace, test kit included, compiled as a release" >&2
             exit 1
           fi
           grep -q "can't have the dev-roots feature" guard.log
@@ -99,8 +110,12 @@ jobs:
         env:
           LYSIS_REQUIRE_OPENSSL: ${{ matrix.require_openssl }}
         run: cargo test -p lysis --target ${{ matrix.target }} --test asn1parse
+      # Only the binary: the test kit (a workspace member) turns on
+      # dev-roots, which a release build refuses.
       - name: Release build
-        run: cargo build --workspace --release --target ${{ matrix.target }}
+        env:
+          RUSTFLAGS: ${{ matrix.rustflags }} --cfg lysis_release
+        run: cargo build --release -p lysis-cli --target ${{ matrix.target }}
       - uses: actions/upload-artifact@v7
         with:
           name: lysis-${{ matrix.target }}

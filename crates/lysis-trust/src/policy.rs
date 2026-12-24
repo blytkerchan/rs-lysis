@@ -24,9 +24,10 @@ const BUILTIN_ROOTS: &[&[u8]] = &[];
 
 /// The roots a plugin's chain may end at.
 ///
-/// A release uses [`Roots::builtin`] only. [`Roots::from_der`] is for tests
-/// and for library users who build their own tool: no config key, flag or
-/// environment variable reaches it.
+/// A release uses `Roots::builtin` only, and no other roots can be made in
+/// it: `Roots::from_der` exists only in this crate's tests and in
+/// development builds (the `dev-roots` feature), which a release-profile or
+/// `--cfg lysis_release` build refuses to compile.
 #[derive(Clone, Debug)]
 pub struct Roots {
     pub(crate) certs: Vec<Cert>,
