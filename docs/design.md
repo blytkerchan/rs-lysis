@@ -161,7 +161,7 @@ For each input file:
 5. **Prep (undo existing compression).**
    - ZIP family, PNG, gzip: preflate-rs. Deflate streams are inflated into plaintext plus a small corrections record, so the original bytes can be rebuilt bit for bit. Corrections are typically well under 1% of the inflated size.
    - PDF: find `/FlateDecode` streams and run them through preflate-rs the same way (the preflate-rs container crate lists ZIP, PNG and JPEG, so the PDF scanner may be ours to write).
-   - Default is reversible (byte-exact). An `inflate-only` mode, which leaves PDFs inflated, is allowed but marked non-reversible in the archive: the restored file is a valid PDF with different bytes, so it breaks signed PDFs and any hash recorded elsewhere. I suggest keeping the default reversible.
+   - Default is reversible (byte-exact), decided (Ronald, 2026-12-24). An `inflate-only` mode, which leaves PDFs inflated, is allowed but marked non-reversible in the archive: the restored file is a valid PDF with different bytes, so it breaks signed PDFs and any hash recorded elsewhere.
    - If preflate can't reproduce a stream exactly, that stream is left as is. Prep never loses data.
 6. **Candidates, in parallel.** Each candidate writes to its own temp file, so memory stays bounded for large files. Excluded codecs are skipped.
    - `zstd` level 19, and `--ultra` 22 with long-distance matching and a large window for big files (window capped to keep restore memory sane, e.g. 2^27 to 2^30).
