@@ -89,7 +89,9 @@ impl Outgoing {
 /// The state the platform's turn moves octets in and out of.
 pub(crate) struct Io {
     pub(crate) out: Outgoing,
+    /// Read and not yet taken, from `read_at` on.
     read: Vec<u8>,
+    read_at: usize,
     stderr: Vec<u8>,
     max_stderr: usize,
     stdin_broken: bool,
@@ -102,12 +104,30 @@ impl Io {
         Self {
             out: Outgoing::default(),
             read: Vec::new(),
+            read_at: 0,
             stderr: Vec::new(),
             max_stderr,
             stdin_broken: false,
             stdout_closed: false,
             stderr_closed: false,
         }
+    }
+
+    /// Add what was read, dropping what was taken: once per read, not once
+    /// per message.
+    fn add_read(&mut self, data: &[u8]) {
+        self.read.drain(..self.read_at);
+        self.read_at = 0;
+        self.read.extend_from_slice(data);
+    }
+
+    /// The next whole message read, if one is.
+    fn message(&mut self) -> Result<Option<Vec<u8>>> {
+        let rest = &self.read[self.read_at..];
+        Ok(frame::whole_len(rest)?.map(|n| {
+            self.read_at += n;
+            rest[..n].to_vec()
+        }))
     }
 
     /// Keep what fits of `b` under the standard error limit.
@@ -164,16 +184,18 @@ impl Pipes {
             Some(Err(_)) => io.stdin_broken = true,
             None => {}
         }
+        // Standard error first, so what it said is kept even when reading
+        // standard output fails.
+        match ev.stderr {
+            Some(Ok(0) | Err(_)) => io.stderr_closed = true,
+            Some(Ok(_)) => io.keep_stderr(self.sys.stderr_data()),
+            None => {}
+        }
         // On Windows a read started earlier may finish in a turn that didn't
         // ask for output; it is kept all the same.
         match ev.stdout.transpose()? {
             Some(0) => io.stdout_closed = true,
-            Some(n) => io.read.extend_from_slice(&self.sys.stdout_data()[..n]),
-            None => {}
-        }
-        match ev.stderr {
-            Some(Ok(0) | Err(_)) => io.stderr_closed = true,
-            Some(Ok(n)) => io.keep_stderr(&self.sys.stderr_data()[..n]),
+            Some(_) => io.add_read(self.sys.stdout_data()),
             None => {}
         }
         Ok(())
@@ -181,7 +203,7 @@ impl Pipes {
 
     /// The next whole message read, if one is.
     pub(crate) fn message(&mut self) -> Result<Option<Vec<u8>>> {
-        frame::take_message(&mut self.io.read)
+        self.io.message()
     }
 
     pub(crate) const fn stdin_broken(&self) -> bool {
@@ -258,6 +280,22 @@ mod tests {
         // Advancing past the end stays at the end.
         out.advance(10);
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn messages_are_taken_from_what_was_read_across_reads() {
+        let mut io = Io::new(0);
+        io.add_read(&[4, 1, 7, 4, 2, 8]);
+        assert_eq!(io.message().expect("one"), Some(vec![4, 1, 7]));
+        assert_eq!(io.message().expect("half"), None);
+        // The next read drops what was taken and completes the second.
+        io.add_read(&[9, 4]);
+        assert_eq!(io.read, [4, 2, 8, 9, 4]);
+        assert_eq!(io.message().expect("two"), Some(vec![4, 2, 8, 9]));
+        assert_eq!(io.message().expect("rest"), None);
+        io.add_read(&[0x80]);
+        let e = io.message().expect_err("indefinite");
+        assert!(e.to_string().contains("indefinite"), "{e}");
     }
 
     #[test]

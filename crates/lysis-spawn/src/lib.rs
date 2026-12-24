@@ -45,13 +45,14 @@ pub struct Want<'a> {
     pub stdout: bool,
     /// Read the child's standard error.
     pub stderr: bool,
-    /// Wake when the child exits.
+    /// Wake when the child exits, where the system can say so (a pidfd on
+    /// Linux, the process handle on Windows). Elsewhere the caller looks for
+    /// the exit itself, with a short timeout.
     pub exit: Option<&'a Child>,
 }
 
 /// What a turn moved. A read of 0 octets is the end of that pipe; the
-/// octets read are at the start of [`Pipes::stdout_data`] or
-/// [`Pipes::stderr_data`].
+/// octets read are [`Pipes::stdout_data`] or [`Pipes::stderr_data`].
 #[derive(Debug, Default)]
 pub struct Events {
     /// How much of [`Want::write`] was written, or why nothing can be.

@@ -87,20 +87,26 @@ pub fn read_message(r: &mut dyn Read) -> Result<Vec<u8>> {
     Ok(msg)
 }
 
-/// Take the first whole message out of `buf`, if `buf` holds one. Its tag
-/// and length are checked as soon as they are in `buf`, as
+/// How long the first message in `buf` is, once `buf` holds all of it. Its
+/// tag and length are checked as soon as they are in `buf`, as
 /// [`read_message`] checks them, before the rest of it is waited for.
 ///
 /// # Errors
 /// [`ErrorKind::Protocol`] for a bad tag or length.
+pub fn whole_len(buf: &[u8]) -> Result<Option<usize>> {
+    Ok(total_len(buf)?.filter(|&total| buf.len() >= total))
+}
+
+/// Take the first whole message out of `buf`, if `buf` holds one, checked
+/// as [`whole_len`] checks it.
+///
+/// # Errors
+/// [`ErrorKind::Protocol`] for a bad tag or length.
 pub fn take_message(buf: &mut Vec<u8>) -> Result<Option<Vec<u8>>> {
-    match total_len(buf)? {
-        Some(total) if buf.len() >= total => {
-            let rest = buf.split_off(total);
-            Ok(Some(std::mem::replace(buf, rest)))
-        }
-        _ => Ok(None),
-    }
+    Ok(whole_len(buf)?.map(|total| {
+        let rest = buf.split_off(total);
+        std::mem::replace(buf, rest)
+    }))
 }
 
 /// Read one message and decode it as `T`, naming `what` in the error.

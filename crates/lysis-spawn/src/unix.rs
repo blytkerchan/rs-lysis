@@ -20,6 +20,9 @@ pub struct Pipes {
     exit: Option<OwnedFd>,
     out_buf: Box<[u8]>,
     err_buf: Box<[u8]>,
+    /// How much the last turn read from each.
+    out_len: usize,
+    err_len: usize,
 }
 
 fn nonblocking(fd: impl AsFd) -> io::Result<()> {
@@ -58,6 +61,8 @@ pub fn spawn(mut cmd: Command) -> io::Result<(Child, Pipes)> {
         exit: exit_fd(&child),
         out_buf: vec![0; CHUNK].into_boxed_slice(),
         err_buf: vec![0; CHUNK].into_boxed_slice(),
+        out_len: 0,
+        err_len: 0,
     };
     let set = nonblocking(&pipes.stdin)
         .and_then(|()| nonblocking(&pipes.stdout))
@@ -83,6 +88,14 @@ fn moved(r: io::Result<usize>) -> Option<io::Result<usize>> {
             None
         }
         r => Some(r),
+    }
+}
+
+/// How many octets a read read.
+fn len(r: Option<&io::Result<usize>>) -> usize {
+    match r {
+        Some(Ok(n)) => *n,
+        _ => 0,
     }
 }
 
@@ -133,25 +146,31 @@ impl Pipes {
         if ready[0] {
             ev.written = moved(self.stdin.write(want.write));
         }
+        self.out_len = 0;
+        self.err_len = 0;
         if ready[1] {
             ev.stdout = moved(self.stdout.read(&mut self.out_buf));
+            self.out_len = len(ev.stdout.as_ref());
         }
         if ready[2] {
             ev.stderr = moved(self.stderr.read(&mut self.err_buf));
+            self.err_len = len(ev.stderr.as_ref());
         }
         Ok(ev)
     }
 
-    /// What the last turn read from standard output.
+    /// What the last turn read from standard output, as many octets as
+    /// [`Events::stdout`] said.
     #[must_use]
     pub fn stdout_data(&self) -> &[u8] {
-        &self.out_buf
+        &self.out_buf[..self.out_len]
     }
 
-    /// What the last turn read from standard error.
+    /// What the last turn read from standard error, as many octets as
+    /// [`Events::stderr`] said.
     #[must_use]
     pub fn stderr_data(&self) -> &[u8] {
-        &self.err_buf
+        &self.err_buf[..self.err_len]
     }
 }
 
@@ -185,12 +204,18 @@ mod tests {
             }
             match ev.stdout.map(|r| r.expect("read")) {
                 Some(0) => out_open = false,
-                Some(n) => out.extend_from_slice(&pipes.stdout_data()[..n]),
+                Some(n) => {
+                    assert_eq!(n, pipes.stdout_data().len());
+                    out.extend_from_slice(pipes.stdout_data());
+                }
                 None => {}
             }
             match ev.stderr.map(|r| r.expect("read")) {
                 Some(0) => err_open = false,
-                Some(n) => err.extend_from_slice(&pipes.stderr_data()[..n]),
+                Some(n) => {
+                    assert_eq!(n, pipes.stderr_data().len());
+                    err.extend_from_slice(pipes.stderr_data());
+                }
                 None => {}
             }
             // Without a pidfd, look for the exit at each turn.

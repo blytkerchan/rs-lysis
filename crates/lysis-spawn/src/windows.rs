@@ -1,45 +1,63 @@
 //! The Windows loop: overlapped pipes, waited on with
 //! `WaitForMultipleObjects`.
 //!
-//! [`pipe`] makes a pipe the way Rust's standard library makes a child's:
-//! a named pipe with a unique random name, its first and only instance,
-//! refusing remote clients, whose other end is opened at once, so no other
-//! process can join it. Unlike the standard library's, the host keeps its end
-//! as an [`AsyncPipe`]: one read or write at a time is started on it and
-//! finishes in the background, and [`wait_any`] waits for any of them, the
-//! child's exit or a deadline. Dropping an [`AsyncPipe`] cancels what it has
-//! started and waits for the cancel before the buffer and the `OVERLAPPED`
-//! are freed.
+//! [`pipe`] makes a pipe the way Rust's standard library makes a child's: an
+//! unnamed pipe on the named-pipe file system (`NtCreateNamedPipeFile` with no
+//! name), allowing one client, whose other end is opened from its handle at
+//! once. It has no name, so no other process can find or open it. Unlike the
+//! standard library's, the host keeps its end as an [`AsyncPipe`]: one read or
+//! write at a time is started on it and finishes in the background, and
+//! [`wait_any`] waits for any of them, the child's exit or a deadline.
+//! Dropping an [`AsyncPipe`] cancels what it has started and waits for the
+//! cancel before the buffer and the `OVERLAPPED` are freed.
 
 #![deny(unsafe_op_in_unsafe_fn, clippy::undocumented_unsafe_blocks)]
 
-use std::collections::hash_map::RandomState;
-use std::hash::{BuildHasher, Hasher};
 use std::io;
 use std::os::windows::io::{
     AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle, RawHandle,
 };
 use std::process::{Child, Command, Stdio};
 use std::ptr;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
+use windows_sys::Wdk::Storage::FileSystem::{
+    FILE_CREATE, FILE_NON_DIRECTORY_FILE, FILE_PIPE_BYTE_STREAM_MODE, FILE_PIPE_BYTE_STREAM_TYPE,
+    FILE_PIPE_QUEUE_OPERATION, FILE_SYNCHRONOUS_IO_NONALERT, NtOpenFile,
+};
 use windows_sys::Win32::Foundation::{
-    ERROR_BROKEN_PIPE, ERROR_HANDLE_EOF, ERROR_IO_INCOMPLETE, ERROR_IO_PENDING, GENERIC_READ,
-    GENERIC_WRITE, GetLastError, HANDLE, INVALID_HANDLE_VALUE, WAIT_FAILED, WAIT_OBJECT_0,
+    ERROR_BROKEN_PIPE, ERROR_HANDLE_EOF, ERROR_IO_INCOMPLETE, ERROR_IO_PENDING,
+    ERROR_OPERATION_ABORTED, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE,
+    INVALID_HANDLE_VALUE, RtlNtStatusToDosError, UNICODE_STRING, WAIT_FAILED, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_READ_ATTRIBUTES,
-    FILE_WRITE_ATTRIBUTES, OPEN_EXISTING, PIPE_ACCESS_INBOUND, PIPE_ACCESS_OUTBOUND, ReadFile,
-    WriteFile,
+    FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, ReadFile, SYNCHRONIZE, WriteFile,
 };
-use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
-use windows_sys::Win32::System::Pipes::{
-    CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
+use windows_sys::Win32::System::IO::{
+    CancelIoEx, GetOverlappedResult, IO_STATUS_BLOCK, OVERLAPPED,
 };
 use windows_sys::Win32::System::Threading::{
     CreateEventW, INFINITE, WaitForMultipleObjects, WaitForSingleObject,
 };
+use windows_sys::core::NTSTATUS;
+
+windows_link::link!("ntdll.dll" "system" fn NtCreateNamedPipeFile(
+    filehandle: *mut HANDLE,
+    desiredaccess: u32,
+    objectattributes: *const OBJECT_ATTRIBUTES,
+    iostatusblock: *mut IO_STATUS_BLOCK,
+    shareaccess: u32,
+    createdisposition: u32,
+    createoptions: u32,
+    namedpipetype: u32,
+    readmode: u32,
+    completionmode: u32,
+    maximuminstances: u32,
+    inboundquota: u32,
+    outboundquota: u32,
+    defaulttimeout: *const i64
+) -> NTSTATUS);
 
 use crate::{CHUNK, Events, IDLE, Want};
 
@@ -69,12 +87,20 @@ pub(crate) struct AsyncPipe {
     overlapped: Box<OVERLAPPED>,
     buf: Box<[u8]>,
     state: State,
+    /// How much the last finished read read.
+    last: usize,
 }
 
 // SAFETY: the raw pointer in `overlapped` is the event handle this value owns;
 // the system may finish the I/O whatever thread owns the value, and the boxes
-// keep the addresses the system holds while it is moved.
+// keep the addresses the system holds while it is moved. Windows cancels the
+// I/O a thread started when that thread exits; `take` then lets the next turn
+// start it again.
 unsafe impl Send for AsyncPipe {}
+
+// SAFETY: a shared reference only reads the state, the event handle and,
+// through `data`, the buffer of a finished read, which nothing writes.
+unsafe impl Sync for AsyncPipe {}
 
 impl std::fmt::Debug for AsyncPipe {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -90,17 +116,6 @@ fn last_error() -> u32 {
     unsafe { GetLastError() }
 }
 
-/// A unique pipe name: this process, a counter and a random number.
-fn name() -> Vec<u16> {
-    static N: AtomicU64 = AtomicU64::new(0);
-    let random = RandomState::new().build_hasher().finish();
-    let n = N.fetch_add(1, Ordering::Relaxed);
-    format!(r"\\.\pipe\lysis-{}-{n}-{random:016x}", std::process::id())
-        .encode_utf16()
-        .chain(Some(0))
-        .collect()
-}
-
 fn owned(h: HANDLE) -> io::Result<OwnedHandle> {
     if h.is_null() || h == INVALID_HANDLE_VALUE {
         return Err(io::Error::last_os_error());
@@ -110,46 +125,106 @@ fn owned(h: HANDLE) -> io::Result<OwnedHandle> {
     Ok(unsafe { OwnedHandle::from_raw_handle(h as RawHandle) })
 }
 
+/// The error for an NT status that isn't success.
+fn nt(status: NTSTATUS) -> io::Result<()> {
+    if status >= 0 {
+        Ok(())
+    } else {
+        // SAFETY: a pure conversion of a status code.
+        let code = unsafe { RtlNtStatusToDosError(status) };
+        Err(io::Error::from_raw_os_error(code as i32))
+    }
+}
+
 /// Make a pipe for a child: the host's end, going `direction`, with a
 /// buffer of `size` octets for each read or write, and the child's end, for
 /// `std::process::Stdio::from` (which makes an inheritable copy of it).
 ///
 /// # Errors
-/// When the system can't make the pipe, its event or its buffer.
+/// When the system can't make the pipe or its event.
 pub(crate) fn pipe(direction: Direction, size: usize) -> io::Result<(AsyncPipe, OwnedHandle)> {
-    let name = name();
+    // The capacity Rust's standard library gives a child's pipes.
+    const CAPACITY: u32 = 64 * 1024;
     let size = size.clamp(1, u32::MAX as usize);
-    let (access, theirs) = match direction {
-        Direction::Read => (PIPE_ACCESS_INBOUND, GENERIC_WRITE | FILE_READ_ATTRIBUTES),
-        Direction::Write => (PIPE_ACCESS_OUTBOUND, GENERIC_READ | FILE_WRITE_ATTRIBUTES),
+    let mut io_status = IO_STATUS_BLOCK::default();
+    let mut attrs = OBJECT_ATTRIBUTES {
+        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+        ..OBJECT_ATTRIBUTES::default()
     };
-    // SAFETY: `name` is a NUL-terminated UTF-16 string that outlives the call;
-    // no security attributes, so the default ones, as the standard library's.
-    let ours = owned(unsafe {
-        CreateNamedPipeW(
-            name.as_ptr(),
-            access | FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED,
-            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+    let fs_path: Vec<u16> = PIPE_FS.encode_utf16().collect();
+    let fs_ustr = UNICODE_STRING {
+        Length: (fs_path.len() * 2) as u16,
+        MaximumLength: (fs_path.len() * 2) as u16,
+        Buffer: fs_path.as_ptr().cast_mut(),
+    };
+    attrs.ObjectName = &raw const fs_ustr;
+    let mut raw = ptr::null_mut();
+    // SAFETY: every pointer is to a live local for the call; open the
+    // named-pipe file system for synchronous access, as the standard library.
+    nt(unsafe {
+        NtOpenFile(
+            &mut raw,
+            SYNCHRONIZE | GENERIC_READ,
+            &attrs,
+            &mut io_status,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            FILE_SYNCHRONOUS_IO_NONALERT,
+        )
+    })?;
+    let pipe_fs = owned(raw)?;
+    // From here on the pipes are named by handle, with an empty name.
+    let empty = UNICODE_STRING::default();
+    attrs.ObjectName = &raw const empty;
+    attrs.RootDirectory = pipe_fs.as_raw_handle() as HANDLE;
+    let (ours_access, share, theirs_access) = match direction {
+        Direction::Read => (
+            GENERIC_READ,
+            FILE_SHARE_WRITE,
+            GENERIC_WRITE | FILE_READ_ATTRIBUTES,
+        ),
+        Direction::Write => (GENERIC_WRITE, FILE_SHARE_READ, GENERIC_READ),
+    };
+    // Relative, in units of 100 ns: 50 ms, as `CreateNamedPipeW`'s default.
+    let timeout: i64 = -50 * 10_000;
+    let mut raw = ptr::null_mut();
+    // SAFETY: as above. No name under the pipe file system's root makes an
+    // unnamed pipe; no create options, so the host's end is overlapped; one
+    // instance only.
+    nt(unsafe {
+        NtCreateNamedPipeFile(
+            &mut raw,
+            SYNCHRONIZE | ours_access,
+            &attrs,
+            &mut io_status,
+            share,
+            FILE_CREATE,
+            0,
+            FILE_PIPE_BYTE_STREAM_TYPE,
+            FILE_PIPE_BYTE_STREAM_MODE,
+            FILE_PIPE_QUEUE_OPERATION,
             1,
-            4096,
-            4096,
-            0,
-            ptr::null(),
+            CAPACITY,
+            CAPACITY,
+            &timeout,
         )
     })?;
-    // SAFETY: as above; no sharing, no security attributes, synchronous I/O
-    // for the child.
-    let theirs = owned(unsafe {
-        CreateFileW(
-            name.as_ptr(),
-            theirs,
+    let ours = owned(raw)?;
+    // The child's end, opened from the host's handle; synchronous, not
+    // inheritable (`Stdio::from` makes the inheritable copy).
+    attrs.RootDirectory = ours.as_raw_handle() as HANDLE;
+    let mut raw = ptr::null_mut();
+    // SAFETY: as above.
+    nt(unsafe {
+        NtOpenFile(
+            &mut raw,
+            SYNCHRONIZE | theirs_access,
+            &attrs,
+            &mut io_status,
             0,
-            ptr::null(),
-            OPEN_EXISTING,
-            0,
-            ptr::null_mut(),
+            FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
         )
     })?;
+    let theirs = owned(raw)?;
     // SAFETY: no security attributes, manual reset, not signalled, no name.
     let event = owned(unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) })?;
     let pipe = AsyncPipe {
@@ -159,9 +234,13 @@ pub(crate) fn pipe(direction: Direction, size: usize) -> io::Result<(AsyncPipe, 
         overlapped: Box::default(),
         buf: vec![0; size].into_boxed_slice(),
         state: State::Idle,
+        last: 0,
     };
     Ok((pipe, theirs))
 }
+
+/// The named-pipe file system.
+const PIPE_FS: &str = r"\Device\NamedPipe\";
 
 /// Whether `code` says the other end of the pipe is closed.
 const fn closed(code: u32) -> bool {
@@ -189,6 +268,7 @@ impl AsyncPipe {
         if !matches!(self.state, State::Idle) {
             return;
         }
+        self.last = 0;
         *self.overlapped = OVERLAPPED::default();
         self.overlapped.hEvent = self.event.as_raw_handle() as HANDLE;
         let len = u32::try_from(len.min(self.buf.len())).unwrap_or(u32::MAX);
@@ -265,8 +345,8 @@ impl AsyncPipe {
 
     /// The result of the read or write, once it has finished, without
     /// waiting: how many octets moved (0 at the end of a pipe being read).
-    /// A read's octets are at the start of [`Self::data`]. After this the
-    /// pipe is free for the next one.
+    /// A read's octets are then [`Self::data`]. After this the pipe is free
+    /// for the next one.
     pub(crate) fn take(&mut self) -> Option<io::Result<usize>> {
         if matches!(self.state, State::Pending) {
             let mut n = 0u32;
@@ -277,15 +357,26 @@ impl AsyncPipe {
             if ok != 0 {
                 self.state = State::Done(Ok(n as usize));
             } else {
-                let code = last_error();
-                if code == ERROR_IO_INCOMPLETE {
-                    return None;
+                match last_error() {
+                    ERROR_IO_INCOMPLETE => return None,
+                    // Cancelled because the thread that started it exited:
+                    // the next turn starts it again.
+                    ERROR_OPERATION_ABORTED => {
+                        self.state = State::Idle;
+                        return None;
+                    }
+                    code => self.state = State::Done(self.failed(code)),
                 }
-                self.state = State::Done(self.failed(code));
             }
         }
         match std::mem::replace(&mut self.state, State::Idle) {
-            State::Done(r) => Some(r),
+            State::Done(r) => {
+                self.last = match (&r, self.direction) {
+                    (Ok(n), Direction::Read) => *n,
+                    _ => 0,
+                };
+                Some(r)
+            }
             s => {
                 self.state = s;
                 None
@@ -293,10 +384,13 @@ impl AsyncPipe {
         }
     }
 
-    /// The buffer a read fills.
-    #[must_use]
+    /// What the last finished read read; nothing while a read is under way,
+    /// since the system may be writing the buffer.
     pub(crate) fn data(&self) -> &[u8] {
-        &self.buf
+        match self.state {
+            State::Idle => &self.buf[..self.last],
+            _ => &[],
+        }
     }
 }
 
@@ -417,15 +511,127 @@ impl Pipes {
         })
     }
 
-    /// What the last turn read from standard output.
+    /// What the last turn read from standard output, as many octets as
+    /// [`Events::stdout`] said.
     #[must_use]
     pub fn stdout_data(&self) -> &[u8] {
         self.stdout.data()
     }
 
-    /// What the last turn read from standard error.
+    /// What the last turn read from standard error, as many octets as
+    /// [`Events::stderr`] said.
     #[must_use]
     pub fn stderr_data(&self) -> &[u8] {
         self.stderr.data()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::windows::process::CommandExt;
+    use std::time::Instant;
+
+    fn cmd(script: &str) -> Command {
+        let mut c = Command::new("cmd.exe");
+        c.args(["/D", "/C"]).raw_arg(script);
+        c
+    }
+
+    #[test]
+    fn a_turn_moves_both_ways_and_sees_the_ends_and_the_exit() {
+        let (mut child, mut pipes) =
+            spawn(cmd("set /p line=& echo out %line%& echo err>&2")).expect("spawn");
+        let mut input: &[u8] = b"hi\r\n";
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let (mut out_open, mut err_open, mut exited) = (true, true, false);
+        let start = Instant::now();
+        while out_open || err_open || !exited {
+            assert!(start.elapsed() < Duration::from_secs(20), "stuck");
+            let want = Want {
+                write: input,
+                stdout: out_open,
+                stderr: err_open,
+                exit: Some(&child),
+            };
+            let ev = pipes
+                .turn(want, Some(Duration::from_secs(1)))
+                .expect("turn");
+            if let Some(n) = ev.written {
+                input = &input[n.expect("write")..];
+            }
+            match ev.stdout.map(|r| r.expect("read")) {
+                Some(0) => out_open = false,
+                Some(n) => {
+                    assert_eq!(n, pipes.stdout_data().len());
+                    out.extend_from_slice(pipes.stdout_data());
+                }
+                None => {}
+            }
+            match ev.stderr.map(|r| r.expect("read")) {
+                Some(0) => err_open = false,
+                Some(n) => {
+                    assert_eq!(n, pipes.stderr_data().len());
+                    err.extend_from_slice(pipes.stderr_data());
+                }
+                None => {}
+            }
+            exited |= ev.exited;
+        }
+        assert!(input.is_empty());
+        let out = String::from_utf8_lossy(&out);
+        let err = String::from_utf8_lossy(&err);
+        assert!(out.contains("out hi"), "{out:?}");
+        assert!(err.contains("err"), "{err:?}");
+        assert!(child.wait().expect("wait").success());
+    }
+
+    #[test]
+    fn dropping_a_pipe_cancels_a_read_a_process_still_holds_open() {
+        let (mut child, mut pipes) = spawn(cmd("ping -n 30 127.0.0.1 >nul")).expect("spawn");
+        let want = Want {
+            stdout: true,
+            ..Want::default()
+        };
+        let ev = pipes
+            .turn(want, Some(Duration::from_millis(100)))
+            .expect("turn");
+        assert!(ev.stdout.is_none(), "nothing written yet");
+        // Nothing to show while the read is under way.
+        assert!(pipes.stdout_data().is_empty());
+        let start = Instant::now();
+        drop(pipes);
+        assert!(start.elapsed() < Duration::from_secs(5), "drop waited");
+        let _ = child.kill();
+        child.wait().expect("wait");
+    }
+
+    #[test]
+    fn a_write_to_a_child_that_exited_fails_and_a_turn_with_nothing_sleeps() {
+        let (mut child, mut pipes) = spawn(cmd("exit 0")).expect("spawn");
+        child.wait().expect("wait");
+        let want = Want {
+            write: b"x",
+            ..Want::default()
+        };
+        let start = Instant::now();
+        let e = loop {
+            assert!(start.elapsed() < Duration::from_secs(10), "stuck");
+            let ev = pipes
+                .turn(want, Some(Duration::from_millis(100)))
+                .expect("turn");
+            if let Some(Err(e)) = ev.written {
+                break e;
+            }
+        };
+        assert!(e.raw_os_error().is_some(), "{e}");
+        let ev = pipes.turn(Want::default(), None).expect("idle");
+        assert!(ev.written.is_none() && ev.stdout.is_none() && ev.stderr.is_none());
+        let want = Want {
+            stdout: true,
+            ..Want::default()
+        };
+        let ev = pipes.turn(want, Some(Duration::MAX)).expect("eof");
+        assert_eq!(ev.stdout.expect("eof").expect("read"), 0);
     }
 }
