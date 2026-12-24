@@ -50,6 +50,16 @@ Feature: Accepting a plugin by its signed manifest
     When the plugin is checked
     Then it is untrusted because "reaches a trusted built-in root"
 
+  Scenario: A development build trusts a developer's roots beside the built-in ones
+    Given a development build with the test roots as developer roots
+    When the plugin is checked
+    Then it is accepted as "lysis-test-plugin" version 3
+
+  Scenario: Developer roots follow the rules for roots
+    Given a development build with the issuing CA as a developer root
+    When the plugin is checked
+    Then it is refused because "must be SLH-DSA-SHA2-256s"
+
   Scenario: A release with no built-in root yet accepts no plugin
     Given only the built-in roots
     When the plugin is checked

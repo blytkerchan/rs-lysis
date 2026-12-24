@@ -16,6 +16,9 @@ use lysis_trust::{AcceptedPlugin, Error, ErrorKind, Roots, TrustLimits, TrustPol
 use x509_cert::Certificate;
 use x509_cert::ext::pkix::KeyUsages;
 
+/// The test kit turns on developer roots for every test build.
+const _: () = assert!(lysis_trust::DEV_ROOTS);
+
 /// A second signature beside the standard one.
 #[derive(Debug)]
 enum Second {
@@ -76,6 +79,7 @@ struct TrustWorld {
     extra_crls: Vec<Vec<u8>>,
     store_crls: Vec<Vec<u8>>,
     not_a_crl: bool,
+    dev_roots: Option<Vec<Vec<u8>>>,
 }
 
 const SIGNER_CN: &str = "Test Plugin Signer";
@@ -132,6 +136,7 @@ impl TrustWorld {
             extra_crls: Vec::new(),
             store_crls: Vec::new(),
             not_a_crl: false,
+            dev_roots: None,
         }
     }
 
@@ -704,6 +709,16 @@ fn no_control(w: &mut TrustWorld) {
 fn checked(w: &mut TrustWorld) {
     let der = w.build();
     let mut store = lysis_testkit::store();
+    if let Some(dev) = &w.dev_roots {
+        let dev: Vec<&[u8]> = dev.iter().map(Vec::as_slice).collect();
+        match lysis_trust::TrustStore::with_dev_roots(&dev, &dev) {
+            Ok(s) => store = s,
+            Err(e) => {
+                w.result = Some(Err(e));
+                return;
+            }
+        }
+    }
     if w.builtin_roots {
         store.roots = Roots::builtin();
     }
@@ -1329,4 +1344,14 @@ fn compromised_after_expiry(w: &mut TrustWorld) {
     r.reason = Some(1);
     crl.revoked = vec![r];
     w.extra_crls.push(crl.issue(&issuing(i).key));
+}
+
+#[given("a development build with the test roots as developer roots")]
+fn dev_roots(w: &mut TrustWorld) {
+    w.dev_roots = Some(roots().iter().map(|r| r.der.clone()).collect());
+}
+
+#[given("a development build with the issuing CA as a developer root")]
+fn dev_root_bad(w: &mut TrustWorld) {
+    w.dev_roots = Some(vec![issuing(0).der.clone()]);
 }
