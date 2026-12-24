@@ -106,20 +106,32 @@ impl Path<'_> {
     }
 
     /// Check every certificate of a timestamp authority's path where it
-    /// sits, at `now`: the authority signs timestamps and nothing else, and
-    /// an intermediate with an extended key usage must allow timestamping.
-    pub(crate) fn check_tsa(&self, policy: &TrustPolicy, now: u64) -> Result<()> {
+    /// sits, at `now`, and valid through the window its token gives (`lo`
+    /// through `hi`): the authority signs timestamps and nothing else, and
+    /// every CA below the root is for timestamping, with a critical extended
+    /// key usage that lists it and no `pluginArcs`, so no CA that issues
+    /// plugin signers can mint an authority.
+    pub(crate) fn check_tsa(&self, policy: &TrustPolicy, now: u64, lo: u64, hi: u64) -> Result<()> {
         self.each(policy, At::Now(now), &|i, c| {
+            if !c.valid_at(lo) || !c.valid_at(hi) {
+                return refused(
+                    "a certificate on a timestamp authority's path wasn't valid at the time its timestamp gives",
+                );
+            }
+            if c.arcs.is_some() {
+                return refused("a certificate on a timestamp authority's path has pluginArcs");
+            }
             if i == 0 {
-                tsa_rules(c)
-            } else {
-                ca_rules(c, i - 1)?;
-                match &c.eku {
-                    Some(eku) if !eku.purposes.contains(&oids::ID_KP_TIME_STAMPING) => refused(
-                        "an intermediate above a timestamp authority has an extended key usage without timestamping",
-                    ),
-                    _ => Ok(()),
+                return tsa_rules(c);
+            }
+            ca_rules(c, i - 1)?;
+            match &c.eku {
+                Some(eku) if eku.critical && eku.purposes.contains(&oids::ID_KP_TIME_STAMPING) => {
+                    Ok(())
                 }
+                _ => refused(
+                    "a CA above a timestamp authority must have a critical extended key usage with timestamping",
+                ),
             }
         })
     }
@@ -291,7 +303,7 @@ mod tests {
 
     fn std_path_parts() -> (Cert, Cert, Roots) {
         let tsa = Cert::parse(&lysis_testkit::tsa(0).der).unwrap();
-        let issuing = Cert::parse(&lysis_testkit::issuing(0).der).unwrap();
+        let issuing = Cert::parse(&lysis_testkit::tsa_ca(0).der).unwrap();
         let roots = Roots::from_der(&lysis_testkit::root_ders()).unwrap();
         (tsa, issuing, roots)
     }
@@ -303,12 +315,13 @@ mod tests {
         let limits = TrustLimits::default();
         let path = find(&tsa, &bundle, &roots, &limits).unwrap().unwrap();
         let policy = TrustPolicy::default();
-        path.check_tsa(&policy, NOW).unwrap();
-        assert!(path.check_tsa(&policy, 1).is_err());
+        path.check_tsa(&policy, NOW, NOW, NOW).unwrap();
+        assert!(path.check_tsa(&policy, 1, NOW, NOW).is_err());
+        assert!(path.check_tsa(&policy, NOW, 1, NOW).is_err());
         let mut p = TrustPolicy::default();
         p.distrust(tsa.digest);
         assert!(
-            path.check_tsa(&p, NOW)
+            path.check_tsa(&p, NOW, NOW, NOW)
                 .unwrap_err()
                 .message()
                 .contains("distrusted")
@@ -316,7 +329,7 @@ mod tests {
         let mut p = TrustPolicy::default();
         p.narrow_certificate_algorithms(&[]);
         assert!(
-            path.check_tsa(&p, NOW)
+            path.check_tsa(&p, NOW, NOW, NOW)
                 .unwrap_err()
                 .message()
                 .contains("isn't allowed")
@@ -325,30 +338,26 @@ mod tests {
         let mut spec = lysis_testkit::tsa_spec(0);
         spec.bad_signature = true;
         let forged =
-            Cert::parse(&spec.issue(&Key::ml_dsa(70), &lysis_testkit::issuing(0).key)).unwrap();
+            Cert::parse(&spec.issue(&Key::ml_dsa(70), &lysis_testkit::tsa_ca(0).key)).unwrap();
         let path = find(&forged, &bundle, &roots, &limits).unwrap().unwrap();
         assert!(
-            path.check_tsa(&policy, NOW)
+            path.check_tsa(&policy, NOW, NOW, NOW)
                 .unwrap_err()
                 .message()
                 .contains("doesn't verify")
         );
         // An intermediate that isn't a CA, above a TSA.
-        let mut not_ca = CertSpec::ca(
-            &lysis_testkit::issuing(0).cn,
-            lysis_testkit::ROOT_CN[0],
-            vec![PluginArc::Subtree(oid("1.2.3"))],
-        );
+        let mut not_ca = lysis_testkit::tsa_ca_spec(0);
         not_ca.basic = None;
         let not_ca = Cert::parse(&not_ca.issue(
-            &lysis_testkit::issuing(0).key,
+            &lysis_testkit::tsa_ca(0).key,
             &lysis_testkit::roots()[0].key,
         ))
         .unwrap();
         let bundle = vec![not_ca];
         let path = find(&tsa, &bundle, &roots, &limits).unwrap().unwrap();
         assert!(
-            path.check_tsa(&policy, NOW)
+            path.check_tsa(&policy, NOW, NOW, NOW)
                 .unwrap_err()
                 .message()
                 .contains("isn't a CA")

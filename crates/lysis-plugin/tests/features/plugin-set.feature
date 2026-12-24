@@ -147,6 +147,17 @@ Feature: Choosing which installed plugin serves an id
     When the plugin folder is scanned
     Then the folder "lysis-test-plugin" is refused because "revoked before the signature was made"
 
+  Scenario: A CRL's extension may be in any case
+    Given the test plugin is installed as "lysis-test-plugin" version 1
+    And a CRL named "REVOKED.CRL" beside "lysis-test-plugin" revokes its signer before it was signed
+    When the plugin folder is scanned
+    Then the folder "lysis-test-plugin" is refused because "revoked before the signature was made"
+
+  Scenario: A plugin whose name ends in .crl isn't read as its own CRL
+    Given the test plugin is installed as "test.crl" version 1
+    When the plugin folder is scanned
+    Then "test.crl" is accepted
+
   Scenario: A CRL from the config counts for every plugin
     Given the test plugin is installed as "lysis-test-plugin" version 1
     And the config gives a CRL that revokes the standard signer before it signed

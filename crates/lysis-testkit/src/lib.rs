@@ -670,8 +670,36 @@ pub fn generalized_time(secs: u64, fraction: &str) -> Vec<u8> {
     )
 }
 
-/// The test timestamp authority's certificate spec under issuing CA `i`:
-/// for timestamping alone, with a subjectKeyIdentifier.
+/// The test TSA CAs' CNs, one under each root.
+pub const TSA_CA_CN: [&str; 2] = ["Test TSA CA 0", "Test TSA CA 1"];
+
+/// The spec of the CA for timestamp authorities under root `i`: a critical
+/// extended key usage for timestamping, no `pluginArcs`.
+#[must_use]
+pub fn tsa_ca_spec(i: usize) -> CertSpec {
+    CertSpec {
+        eku: Some((true, vec![oids::ID_KP_TIME_STAMPING])),
+        arcs: None,
+        ..CertSpec::ca(TSA_CA_CN[i], ROOT_CN[i], Vec::new())
+    }
+}
+
+/// The CA for timestamp authorities under root `i` (key seed 72 + i).
+pub fn tsa_ca(i: usize) -> &'static Issuing {
+    static CA: [OnceLock<Issuing>; 2] = [OnceLock::new(), OnceLock::new()];
+    CA[i].get_or_init(|| {
+        let key = Key::ml_dsa(72 + u8::try_from(i).unwrap());
+        let der = tsa_ca_spec(i).issue(&key, &roots()[i].key);
+        Issuing {
+            key,
+            der,
+            cn: TSA_CA_CN[i].into(),
+        }
+    })
+}
+
+/// The test timestamp authority's certificate spec under the TSA CA of
+/// root `i`: for timestamping alone, with a subjectKeyIdentifier.
 #[must_use]
 pub fn tsa_spec(i: usize) -> CertSpec {
     let key = Key::ml_dsa(70);
@@ -685,7 +713,7 @@ pub fn tsa_spec(i: usize) -> CertSpec {
         eku: Some((true, vec![oids::ID_KP_TIME_STAMPING])),
         arcs: None,
         extra: vec![ext("2.5.29.14", false, &ski)],
-        ..CertSpec::ca(TSA_CN[i], &issuing(i).cn, Vec::new())
+        ..CertSpec::ca(TSA_CN[i], TSA_CA_CN[i], Vec::new())
     }
 }
 
@@ -695,7 +723,7 @@ pub fn tsa(i: usize) -> &'static Issuing {
     static TSA: [OnceLock<Issuing>; 2] = [OnceLock::new(), OnceLock::new()];
     TSA[i].get_or_init(|| Issuing {
         key: Key::ml_dsa(70),
-        der: tsa_spec(i).issue(&Key::ml_dsa(70), &issuing(i).key),
+        der: tsa_spec(i).issue(&Key::ml_dsa(70), &tsa_ca(i).key),
         cn: TSA_CN[i].into(),
     })
 }
@@ -945,7 +973,7 @@ impl TokenSpec {
         let certs = self
             .certs
             .clone()
-            .unwrap_or_else(|| vec![tsa_der.clone(), issuing(self.root).der.clone()]);
+            .unwrap_or_else(|| vec![tsa_der.clone(), tsa_ca(self.root).der.clone()]);
         let digests = if self.list_digest {
             vec![digest_id]
         } else {
@@ -1019,6 +1047,8 @@ pub struct CrlSpec {
     pub revoked: Vec<Revoked>,
     /// expiredCertsOnCRL.
     pub expired_certs_on_crl: bool,
+    /// The time expiredCertsOnCRL gives.
+    pub keeps_expired_from: u64,
     /// More CRL extensions.
     pub extra: Vec<Extension>,
     /// Flip a bit of the signature.
@@ -1040,6 +1070,7 @@ impl CrlSpec {
             number: Some(vec![1]),
             revoked: Vec::new(),
             expired_certs_on_crl: false,
+            keeps_expired_from: NOT_BEFORE,
             extra: Vec::new(),
             bad_signature: false,
             outer_alg: None,
@@ -1062,7 +1093,7 @@ impl CrlSpec {
             exts.push(ext(
                 "2.5.29.60",
                 false,
-                &GeneralizedTime::from_unix_duration(Duration::from_secs(NOT_BEFORE))
+                &GeneralizedTime::from_unix_duration(Duration::from_secs(self.keeps_expired_from))
                     .unwrap()
                     .to_der()
                     .unwrap(),
@@ -1143,7 +1174,7 @@ struct TbsCrl {
 }
 
 /// The standard CRLs, made once per process: one current, empty CRL from
-/// each test root and each standard issuing CA.
+/// each test root, each standard issuing CA and each TSA CA.
 pub fn standard_crls() -> &'static [Vec<u8>] {
     static CRLS: OnceLock<Vec<Vec<u8>>> = OnceLock::new();
     CRLS.get_or_init(|| {
@@ -1153,6 +1184,8 @@ pub fn standard_crls() -> &'static [Vec<u8>] {
             CrlSpec::new(&issuing(0).cn).issue(&issuing(0).key),
             CrlSpec::new(&issuing(1).cn).issue(&issuing(1).key),
             CrlSpec::new(&issuing_wide().cn).issue(&issuing_wide().key),
+            CrlSpec::new(TSA_CA_CN[0]).issue(&tsa_ca(0).key),
+            CrlSpec::new(TSA_CA_CN[1]).issue(&tsa_ca(1).key),
         ]
     })
 }

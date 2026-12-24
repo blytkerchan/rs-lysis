@@ -83,7 +83,7 @@ pub(crate) fn check(
     if let Some(why) = path.untrusted_root(policy) {
         return refused(format!("a timestamp's authority isn't trusted: {why}"));
     }
-    path.check_tsa(policy, now)?;
+    path.check_tsa(policy, now, stamp.lo, stamp.hi)?;
     crl::check(&path, crls, crl::When::Now(now), policy)?;
     Ok(stamp)
 }
@@ -185,7 +185,7 @@ fn signer_info<'c>(parts: &Parts<'_>, certs: &'c [Cert], policy: &TrustPolicy) -
             let [issuer, serial] = ias.as_slice() else {
                 return Err(bad());
             };
-            if issuer.tag != SEQUENCE || serial.tag != INTEGER {
+            if issuer.tag != SEQUENCE || !tlv::is_integer(serial) {
                 return Err(bad());
             }
             certs
@@ -245,6 +245,7 @@ fn signer_info<'c>(parts: &Parts<'_>, certs: &'c [Cert], policy: &TrustPolicy) -
         if values.tag != SET {
             return damaged("a timestamp's attribute values aren't a SET");
         }
+        tlv::set_of(values.value)?;
         let one = || -> Result<Tlv<'_>> {
             match tlv::set_of(values.value)?.as_slice() {
                 [v] => Ok(*v),
@@ -291,7 +292,14 @@ fn ess_cert_id(v: &Tlv<'_>, tsa: &Cert, policy: &TrustPolicy) -> Result<()> {
         .ok_or_else(bad)?;
     let id = tlv::elements(first.value)?;
     let (digest, hash) = match id.as_slice() {
-        [h, ..] if h.tag == OCTET_STRING => (DigestAlgorithm::Sha256, h),
+        [h, ..] if h.tag == OCTET_STRING => {
+            if !policy.digest_allows(DigestAlgorithm::Sha256) {
+                return refused(
+                    "a timestamp's signing-certificate-v2 uses a digest the trust policy doesn't allow",
+                );
+            }
+            (DigestAlgorithm::Sha256, h)
+        }
         [a, h, ..] if a.tag == SEQUENCE && h.tag == OCTET_STRING => {
             match DigestAlgorithm::from_identifier(&alg(a)?) {
                 // DER leaves out a DEFAULT value.
@@ -340,7 +348,7 @@ fn tst_info(der: &[u8], signature: &[u8], policy: &TrustPolicy, now: u64) -> Res
     if hashed.tag != OCTET_STRING || hashed.value != d.digest(signature) {
         return refused("a timestamp isn't over this signature");
     }
-    it.next().filter(|t| t.tag == INTEGER).ok_or_else(bad)?;
+    it.next().filter(|t| tlv::is_integer(t)).ok_or_else(bad)?;
     let gen_time = it
         .next()
         .filter(|t| t.tag == GENERALIZED_TIME)
@@ -356,7 +364,12 @@ fn tst_info(der: &[u8], signature: &[u8], policy: &TrustPolicy, now: u64) -> Res
         // DER leaves out ordering's DEFAULT FALSE.
         return Err(bad());
     }
-    let _nonce = it.next_if(|t| t.tag == INTEGER);
+    if it
+        .next_if(|t| t.tag == INTEGER)
+        .is_some_and(|n| !tlv::is_integer(n))
+    {
+        return Err(bad());
+    }
     let _tsa = it.next_if(|t| t.tag == 0xa0);
     if let Some(exts) = it.next_if(|t| t.tag == 0xa1) {
         for e in tlv::elements(exts.value)? {
@@ -768,6 +781,11 @@ mod tests {
         assert!(check(seq(&[seq(&[enc(4, &[])])])).is_err());
         assert!(check(seq(&[seq(&[seq(&[])])])).is_err());
         assert!(check(seq(&[seq(&[seq(&[enc(5, &[])])])])).is_err());
+        let mut narrow = TrustPolicy::default();
+        narrow.narrow_digests(&[DigestAlgorithm::Sha512]);
+        let der = seq(&[seq(&[seq(&[enc(4, &hash)])])]);
+        let (t, _) = tlv::read(&der).unwrap();
+        assert!(ess_cert_id(&t, &tsa_cert, &narrow).is_err());
         let unknown = seq(&[enc(6, &[0x2a, 0x03])]);
         assert!(check(seq(&[seq(&[seq(&[unknown, enc(4, &hash)])])])).is_err());
     }

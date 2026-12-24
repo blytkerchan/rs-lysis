@@ -220,10 +220,30 @@ Feature: Timestamps on plugin signatures
     When the plugin is checked
     Then it is refused because "timestamp authority's key usage"
 
-  Scenario: An intermediate above the authority must allow timestamping if it lists purposes
-    Given the timestamp authority's issuing CA lists only plugin signing
+  Scenario: A CA above a timestamp authority must be for timestamping
+    Given the timestamp authority's CA lists only plugin signing
     When the plugin is checked
-    Then it is refused because "extended key usage without timestamping"
+    Then it is refused because "must have a critical extended key usage with timestamping"
+
+  Scenario: A CA without purposes can't vouch for a timestamp authority
+    Given the timestamp authority's CA has no extended key usage
+    When the plugin is checked
+    Then it is refused because "must have a critical extended key usage with timestamping"
+
+  Scenario: A CA that issues plugin signers can't mint a timestamp authority
+    Given the timestamp authority is issued by the plugin issuing CA
+    When the plugin is checked
+    Then it is refused because "timestamp authority's path has pluginArcs"
+
+  Scenario: A timestamp authority with pluginArcs is refused
+    Given the timestamp authority's certificate has pluginArcs
+    When the plugin is checked
+    Then it is refused because "timestamp authority's path has pluginArcs"
+
+  Scenario: A timestamp authority's certificate must cover the time it gives
+    Given the timestamp authority's certificate starts after the signing time
+    When the plugin is checked
+    Then it is refused because "wasn't valid at the time its timestamp gives"
 
   Scenario: A timestamp carrying two certificates with one subject is refused
     Given the timestamp carries its authority's certificate twice

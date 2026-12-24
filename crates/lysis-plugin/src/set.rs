@@ -333,7 +333,7 @@ fn install(
     let mut store = trust.store.clone();
     store
         .crls
-        .extend(crls_beside(folder, &trust.limits).map_err(fail)?);
+        .extend(crls_beside(folder, name, &trust.limits).map_err(fail)?);
     let accepted = lysis_trust::accept(&bytes, &store, &trust.policy, &trust.limits, now)
         .map_err(|e| fail(e.to_string()))?;
     let Some(binary) = accepted.binary(PLATFORM) else {
@@ -354,19 +354,40 @@ fn install(
     Ok(InstalledPlugin { accepted, program })
 }
 
-/// The `*.crl` files in a plugin's folder, in name order: regular files
-/// only, each at most `max-crl` octets, and at most one more than
-/// `max-crls`, so the count is refused without reading every file.
-fn crls_beside(folder: &Path, limits: &TrustLimits) -> Result<Vec<Vec<u8>>, String> {
-    let mut paths: Vec<PathBuf> = fs::read_dir(folder)
-        .map_err(|e| format!("can't list its folder: {e}"))?
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.extension().is_some_and(|x| x == CRL_EXTENSION))
-        .collect();
+/// The `*.crl` files in a plugin's folder (the extension in any case), in
+/// name order, never the plugin's own program or manifest: regular files
+/// only, each at most `max-crl` octets. Listing stops at one more than
+/// `max-crls`, so that count is refused without reading every entry; an
+/// entry that can't be read refuses the plugin, so no revocation is lost.
+fn crls_beside(folder: &Path, name: &str, limits: &TrustLimits) -> Result<Vec<Vec<u8>>, String> {
+    let program = format!("{name}{EXE_SUFFIX}");
+    let manifest = format!("{name}.{MANIFEST_EXTENSION}");
+    let mut paths = Vec::new();
+    for entry in fs::read_dir(folder).map_err(|e| format!("can't list its folder: {e}"))? {
+        let path = entry
+            .map_err(|e| format!("can't list its folder: {e}"))?
+            .path();
+        let file = path.file_name().map(|n| n.to_string_lossy().into_owned());
+        let is_crl = path
+            .extension()
+            .is_some_and(|x| x.eq_ignore_ascii_case(CRL_EXTENSION));
+        if is_crl
+            && file
+                .as_deref()
+                .is_some_and(|f| f != program && f != manifest)
+        {
+            paths.push(path);
+            if paths.len() > limits.max_crls {
+                return Err(format!(
+                    "its folder holds more than {} CRL files (max-crls)",
+                    limits.max_crls
+                ));
+            }
+        }
+    }
     paths.sort();
     paths
         .iter()
-        .take(limits.max_crls.saturating_add(1))
         .map(|p| {
             read_limited(p, limits.max_crl, "max-crl").map_err(|e| {
                 format!(

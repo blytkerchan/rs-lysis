@@ -75,7 +75,20 @@ Feature: Revocation of plugin signers against the signing time
     Then it is accepted as "lysis-test-plugin" version 3
 
   Scenario: A revoked timestamp authority is refused
-    Given the issuing CA revoked the timestamp authority's certificate 1 day after the signing time
+    Given the TSA CA revoked the timestamp authority's certificate 1 day after the signing time
+    When the plugin is checked
+    Then it is refused because "is revoked"
+
+  Scenario: Two different CRLs with the same number are refused
+    Given the issuing CA's CRL number 1 revokes the signer's certificate from 1 day before the signing time
+    When the plugin is checked
+    Then it is refused because "same cRLNumber"
+
+  Scenario: A newer CRL that dropped an expired signer doesn't hide an older revocation
+    Given the trust policy doesn't require CRLs
+    And the signer's certificate expired 2 days before now
+    And the issuing CA's CRL number 2, issued 8 days after the signing time, revokes the signer's certificate from 1 day before it
+    And the issuing CA's CRL number 3 revokes nothing
     When the plugin is checked
     Then it is refused because "revoked before the signature was made"
 
@@ -111,6 +124,12 @@ Feature: Revocation of plugin signers against the signing time
     Given the signer's certificate expired 2 days before now
     When the plugin is checked
     Then it is refused because "expiredCertsOnCRL"
+
+  Scenario: expiredCertsOnCRL keeps only certificates that expired after its date
+    Given the signer's certificate expired 2 days before now
+    And the issuing CA's newest CRL keeps only certificates that expired after it was issued
+    When the plugin is checked
+    Then it is refused because "none keeps expired certificates"
 
   Scenario: Without a timestamp, the CRL must be current now
     Given the trust policy doesn't require timestamps

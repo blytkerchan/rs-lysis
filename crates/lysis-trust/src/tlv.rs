@@ -61,6 +61,17 @@ pub(crate) fn only(input: &[u8], tag: u8) -> Result<Tlv<'_>> {
     Ok(t)
 }
 
+/// Whether `t` is a DER INTEGER: present and minimally encoded.
+pub(crate) fn is_integer(t: &Tlv<'_>) -> bool {
+    t.tag == 0x02
+        && match t.value {
+            [] => false,
+            [0x00, b, ..] => b & 0x80 != 0,
+            [0xff, b, ..] => b & 0x80 == 0,
+            _ => true,
+        }
+}
+
 /// Every element in `value`, in order.
 pub(crate) fn elements(mut value: &[u8]) -> Result<Vec<Tlv<'_>>> {
     let mut out = Vec::new();
@@ -121,6 +132,26 @@ mod tests {
         assert!(only(&[0x04, 0x00, 0x05, 0x00], 0x04).is_err());
         assert!(only(&[0x05, 0x00], 0x04).is_err());
         assert!(only(&[0x04, 0x00], 0x04).is_ok());
+    }
+
+    #[test]
+    fn integers_are_minimal() {
+        let int = |v: &'static [u8]| Tlv {
+            tag: 0x02,
+            value: v,
+            whole: &[],
+        };
+        assert!(is_integer(&int(&[0x00])));
+        assert!(is_integer(&int(&[0x00, 0x80])));
+        assert!(is_integer(&int(&[0xff, 0x00])));
+        assert!(!is_integer(&int(&[])));
+        assert!(!is_integer(&int(&[0x00, 0x01])));
+        assert!(!is_integer(&int(&[0xff, 0x80])));
+        assert!(!is_integer(&Tlv {
+            tag: 0x04,
+            value: &[1],
+            whole: &[]
+        }));
     }
 
     #[test]

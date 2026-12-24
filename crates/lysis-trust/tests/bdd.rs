@@ -8,7 +8,7 @@ use der::{Decode, Encode};
 use lysis_testkit::{
     CertSpec, CrlSpec, DAY, Ess, Key, NOT_BEFORE, NOW, ROOT_CN, Revoked, SIGNED_AT, Signer,
     TEST_PLUGIN, TSA_POLICY, TokenSpec, digest, ext, generalized_time, issuing, manifest, oid,
-    roots, serial_for, sign, standard_crls, tsa, tsa_spec,
+    roots, serial_for, sign, standard_crls, tsa, tsa_ca, tsa_ca_spec, tsa_spec,
 };
 use lysis_trust::algs::{DigestAlgorithm, SignatureAlgorithm, sha256};
 use lysis_trust::asn1::{PluginArc, PluginManifest};
@@ -64,6 +64,8 @@ struct TrustWorld {
     token: Option<TokenSpec>,
     tsa: Option<Spec>,
     tsa_issuing_eku: bool,
+    tsa_ca_no_eku: bool,
+    tsa_by_issuing: bool,
     tsa_twice: bool,
     no_timestamp: bool,
     two_timestamps: bool,
@@ -118,6 +120,8 @@ impl TrustWorld {
             token: None,
             tsa: None,
             tsa_issuing_eku: false,
+            tsa_ca_no_eku: false,
+            tsa_by_issuing: false,
             tsa_twice: false,
             no_timestamp: false,
             two_timestamps: false,
@@ -163,19 +167,23 @@ impl TrustWorld {
     fn stamp(&mut self, signed: &mut lysis_trust::asn1::SignedPluginManifest) {
         use der::asn1::Any;
         let i = self.root;
-        if self.tsa.is_some() || self.tsa_issuing_eku || self.tsa_twice {
-            let tsa_der = self.tsa().issue(&Key::ml_dsa(70), &issuing(i).key);
-            let issuing_der = if self.tsa_issuing_eku {
-                let mut spec = CertSpec::ca(
-                    &issuing(i).cn,
-                    ROOT_CN[i],
-                    vec![PluginArc::Subtree(oid(lysis_testkit::PLUGIN_ARC))],
-                );
-                spec.eku = Some((true, vec![lysis_trust::oids::ID_LYSIS_KP_PLUGIN_SIGNING]));
-                spec.issue(&issuing(i).key, &roots()[i].key)
+        let custom_tsa = self.tsa_issuing_eku || self.tsa_ca_no_eku || self.tsa_by_issuing;
+        if self.tsa.is_some() || custom_tsa || self.tsa_twice {
+            let by_issuing = self.tsa_by_issuing;
+            let tsa_spec = self.tsa();
+            let (ca_key, issuing_der) = if by_issuing {
+                tsa_spec.issuer.clone_from(&issuing(i).cn);
+                (&issuing(i).key, issuing(i).der.clone())
+            } else if self.tsa_issuing_eku || self.tsa_ca_no_eku {
+                let mut spec = tsa_ca_spec(i);
+                spec.eku = self
+                    .tsa_issuing_eku
+                    .then(|| (true, vec![lysis_trust::oids::ID_LYSIS_KP_PLUGIN_SIGNING]));
+                (&tsa_ca(i).key, spec.issue(&tsa_ca(i).key, &roots()[i].key))
             } else {
-                issuing(i).der.clone()
+                (&tsa_ca(i).key, tsa_ca(i).der.clone())
             };
+            let tsa_der = self.tsa().issue(&Key::ml_dsa(70), ca_key);
             let mut certs = vec![tsa_der.clone(), issuing_der];
             if self.tsa_twice {
                 certs.push(tsa_der.clone());
@@ -1011,7 +1019,7 @@ fn tsa_eku_not_critical(w: &mut TrustWorld) {
 }
 
 #[given("the timestamp authority's certificate is a CA certificate")]
-fn tsa_ca(w: &mut TrustWorld) {
+fn tsa_is_ca(w: &mut TrustWorld) {
     w.tsa().basic = Some((true, true, None));
 }
 
@@ -1020,9 +1028,29 @@ fn tsa_ku(w: &mut TrustWorld) {
     w.tsa().key_usage = Some(vec![KeyUsages::DigitalSignature, KeyUsages::KeyCertSign]);
 }
 
-#[given("the timestamp authority's issuing CA lists only plugin signing")]
+#[given("the timestamp authority's CA lists only plugin signing")]
 fn tsa_issuing_eku(w: &mut TrustWorld) {
     w.tsa_issuing_eku = true;
+}
+
+#[given("the timestamp authority's CA has no extended key usage")]
+fn tsa_ca_no_eku(w: &mut TrustWorld) {
+    w.tsa_ca_no_eku = true;
+}
+
+#[given("the timestamp authority is issued by the plugin issuing CA")]
+fn tsa_by_issuing(w: &mut TrustWorld) {
+    w.tsa_by_issuing = true;
+}
+
+#[given("the timestamp authority's certificate has pluginArcs")]
+fn tsa_arcs(w: &mut TrustWorld) {
+    w.tsa().arcs = Some((true, vec![PluginArc::Subtree(oid(TEST_PLUGIN))]));
+}
+
+#[given("the timestamp authority's certificate starts after the signing time")]
+fn tsa_not_yet(w: &mut TrustWorld) {
+    w.tsa().not_before = SIGNED_AT + 1;
 }
 
 #[given("the timestamp carries its authority's certificate twice")]
@@ -1104,14 +1132,47 @@ fn crl_3(w: &mut TrustWorld) {
     w.extra_crls.push(crl.issue(&issuing(i).key));
 }
 
-#[given(
-    "the issuing CA revoked the timestamp authority's certificate 1 day after the signing time"
-)]
+#[given("the TSA CA revoked the timestamp authority's certificate 1 day after the signing time")]
 fn revoked_tsa(w: &mut TrustWorld) {
     let i = w.root;
     let r = Revoked::of(&tsa_spec(i), SIGNED_AT + DAY);
     assert_eq!(r.serial, serial_for(&tsa(i).cn));
-    w.issuing_crl(vec![r]);
+    let mut crl = CrlSpec::new(&tsa_ca(i).cn);
+    crl.number = Some(vec![2]);
+    crl.revoked = vec![r];
+    w.extra_crls.push(crl.issue(&tsa_ca(i).key));
+}
+
+#[given("the issuing CA's newest CRL keeps only certificates that expired after it was issued")]
+fn keeps_later(w: &mut TrustWorld) {
+    let i = w.root;
+    let mut crl = CrlSpec::new(&issuing(i).cn);
+    crl.number = Some(vec![2]);
+    crl.expired_certs_on_crl = true;
+    crl.keeps_expired_from = NOW - DAY;
+    w.extra_crls.push(crl.issue(&issuing(i).key));
+}
+
+#[given(
+    "the issuing CA's CRL number 2, issued 8 days after the signing time, revokes the signer's certificate from 1 day before it"
+)]
+fn older_revocation(w: &mut TrustWorld) {
+    let i = w.root;
+    let mut crl = CrlSpec::new(&issuing(i).cn);
+    crl.number = Some(vec![2]);
+    crl.this_update = SIGNED_AT + 8 * DAY;
+    crl.revoked = vec![Revoked::of(&w.signer.0, SIGNED_AT - DAY)];
+    w.extra_crls.push(crl.issue(&issuing(i).key));
+}
+
+#[given(
+    "the issuing CA's CRL number 1 revokes the signer's certificate from 1 day before the signing time"
+)]
+fn same_number(w: &mut TrustWorld) {
+    let i = w.root;
+    let mut crl = CrlSpec::new(&issuing(i).cn);
+    crl.revoked = vec![Revoked::of(&w.signer.0, SIGNED_AT - DAY)];
+    w.extra_crls.push(crl.issue(&issuing(i).key));
 }
 
 #[given("the manifest bundles no CRLs")]

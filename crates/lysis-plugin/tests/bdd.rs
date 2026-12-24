@@ -711,3 +711,9 @@ fn crl_link(w: &mut HostWorld, name: String) {
 fn config_crl(w: &mut HostWorld) {
     w.given_crl = true;
 }
+
+#[given(expr = "a CRL named {string} beside {string} revokes its signer before it was signed")]
+fn named_crl_beside(w: &mut HostWorld, file: String, name: String) {
+    let dir = folder(w).join(&name);
+    std::fs::write(dir.join(file), revoking_crl()).expect("write");
+}
