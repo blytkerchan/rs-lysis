@@ -40,6 +40,8 @@ Planned CLI (thin, one flag per option):
   - `NEW` follows the usual path rules, and the result must pass the same checks a writer's manifest does: Lysis refuses a `NEW` that already exists, a rename of a folder into itself, and a result that would collide on extract (a file under a file's path, or two names that differ only by case, which the writer refuses too).
   - It is signed like any other append: `--sign` as for `create` and `append`, and once an archive is signed, a rename must be signed as well.
   - On an encrypted archive it needs a recipient key or password that opens the current epoch, because the manifest is sealed and its paths and keyed digests can only be read and rewritten with that epoch's content key; the new manifest is sealed in the same epoch. With only an encapsulation key there is nothing it can read, so it is refused.
+- `lysis remove <archive> PATH...` (not in the code yet) removes files, or folders with everything under them. Like rename, it is an append whose new manifest leaves those paths out, signed like any other append and, on an encrypted archive, needing a key that opens the current epoch. If removing a folder's last file leaves a folder the user named only as a parent, that folder is dropped too; `--keep-folder` keeps it as an empty-folder entry.
+  - **Removing doesn't erase.** The removed files' blobs stay in the file, readable through the previous manifests by anyone who can read the archive. `remove` says so each time, and the docs say that the way to get rid of the data is `lysis compact`, which writes a new archive with only the live blobs, then deleting the old file.
 - In the code (2026-12-24):
   - `create` takes `-C dir` to read the paths relative to `dir`, as tar does. It writes the archive to a temp file beside it and moves it into place only once it has been read back. It never replaces an existing archive. The paths must be relative and stay inside the current folder (or `-C`).
   - Folders are walked in name order. Symbolic links, devices and names the format refuses (not NFC, for example) are skipped, and each one is named on stderr. Today the code skips empty folders. They are to be kept (Ronald, 2026-12-24, on the call; plan step 9): a folder with no file under it gets an entry of its own in the manifest's `emptyFolders`, so extract gives back the same tree. A folder whose only contents were skipped (a symbolic link, say) counts as empty.
@@ -331,7 +333,9 @@ Appending to an existing archive:
 3. Write new blob records after the old trailer, only for keys not already present.
 4. Write a new manifest holding the old entries plus the new ones, with `previous` pointing at the old manifest's offset, then a new trailer.
 
-A path that is added again replaces the old entry for that path in the new manifest; the old content and its blobs stay in the file (an append never rewrites earlier bytes) and are still reachable from the previous manifest. A later `lysis compact` could copy only the live blobs to a new archive.
+Each manifest is a full snapshot of the tree, not a change list over the previous one: a reader reads only the newest manifest to know what is in the archive. So a delete needs no entry of its own; the new manifest simply leaves the path out (Ronald, 2026-12-24, on the call: "the manifest is going to need to contain a delete as well").
+
+A path that is added again replaces the old entry for that path in the new manifest; the old content and its blobs stay in the file (an append never rewrites earlier bytes) and are still reachable from the previous manifest. The same holds for a rename or a removal. The new manifest lists only the contents and blobs its own files use, so `list` and `verify` describe exactly the current tree, and an unreferenced blob is not reused by later appends: adding the same file again writes it again. A later `lysis compact` could copy only the live blobs to a new archive.
 
 ## Encryption
 
@@ -1146,7 +1150,7 @@ This follows the vln-devsecops `guidance` repository (compliance scaffold, relea
 6. The `pqt-kem` crate (KeyGen, Encapsulate, Decapsulate) with vectors from the Python proof of concept, then encryption: key epochs, recipient and password slots, sealed blobs and manifest, keyed digests and keyed chunking.
 7. Signing appends: `AppendSignature`, signing key files and the reader policy, once Ronald settles the choices in "Signing appends". The header digest in the manifest, the `previous` rule and per-digest hashes are already in the code (reader catch-up, 2026-12-23).
 8. OpenZL as the `lysis-openzl` plugin, and its musl C++ build test. No archive has used OpenZL, so there is nothing to stay compatible with: step 4 drops `Codec::OpenZl` from the code (the value stays reserved, and a reader refuses it like any unknown codec).
-9. Empty folders (`emptyFolders`) in collect, the writer, extract and append, and `lysis rename`, with their scenarios first.
+9. Empty folders (`emptyFolders`) in collect, the writer, extract and append, and `lysis rename` and `lysis remove`, with their scenarios first.
 10. A `lysis stats` report on a sample folder, to replace the rough table above with measured numbers.
 
 ## Sources
