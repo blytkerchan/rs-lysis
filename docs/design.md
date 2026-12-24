@@ -107,7 +107,7 @@ Decided by Ronald (2026-12-19): the CLI takes a YAML config file, and each layer
     | `max-segment` | 16 MiB | 16 MiB (the format's) |
     | `max-zstd-window-log` (per decode) | 27 | 31 |
     | `max-xz-memory` (per decode) | 1 GiB | 4 GiB |
-    | `max-expansion` (output over input, per codec and prep step, proposed) | 64 for a prep step, none for a codec | the step's own bound (below) |
+    | `max-expansion` (output over input, per codec and prep step, proposed) | 64 for a prep step; for a codec, the recorded size | the step's own bound (below) |
     | `plugin-max-memory` (per plugin process, proposed) | 1 GiB | none built in (below) |
     | `plugin-time-per-mib` (proposed) | 60 s | none built in (below) |
 
@@ -207,8 +207,9 @@ The interface is versioned and public: `lysis-plugin` (a small crate with the pr
 - **Prep has a size of its own.** `Content` gains `preppedSize [1] INTEGER (0..MAX) OPTIONAL`, present whenever `prep` isn't empty. The parts' decoded sizes must add up to `preppedSize` exactly, as they add up to `originalSize` today, and undoing the prep must give exactly `originalSize` bytes.
 - **Each step says how far it can expand** (Ronald, 2026-12-24, on the call: "something that tells Lysis what the cap should be. Per codec"). An earlier draft had one cap of 1,032 for every prep step, but that number is deflate's own limit and says nothing about other formats.
   - Every transform declares its own bound on output over input, in the forward direction for a prep step and in decoding for a codec: `maxExpansion` in a plugin's signed `TransformOffer`, and a fixed value for each built-in. Stored is 1. Preflate's deflate prep is 1,032, deflate's limit. zstd, xz and OpenZL declare none, because they can expand without limit (a run of zeros).
-  - The config sets the cap Lysis applies, `max-expansion`, per built-in name or plugin id, with a default for prep steps (64) and for codecs (none). The applied cap is never above the step's own declared bound, so a config can tighten any step, and can set a cap where the step declares none. Raising a cap above its default follows the plugin-limit rule: only from the default config path, an explicit `--config` or a flag.
-  - Before decoding anything, a reader refuses a content whose `preppedSize` is above `originalSize` times the product of its prep steps' caps, and a blob part whose decoded size is above its stored size times its codec's cap. While decoding, the host cuts off any step whose output passes its cap. So a small ZIP of zeros can't make it inflate gigabytes, and neither can any other step.
+  - The config sets the cap Lysis applies, `max-expansion`, per built-in name or plugin id, with a default for prep steps (64). The applied cap is never above the step's own declared bound, so a config can tighten any step, and can set a cap where the step declares none.
+  - A codec that declares no bound is never uncapped (Ronald, 2026-12-24, on the call). By default it is bounded by the decoded size the archive records for that part: the host stops it at the first octet past that size and refuses the part, so it can never write more than the manifest said it would, which `list` shows before anything is extracted. A `max-expansion` ratio from the config applies on top of that. Raising a cap above its default follows the plugin-limit rule: only from the default config path, an explicit `--config` or a flag.
+  - Before decoding anything, a reader refuses a content whose `preppedSize` is above `originalSize` times the product of its prep steps' caps, and a blob part whose recorded decoded size is above its stored size times its codec's ratio cap, when one is set. While decoding, the host cuts off any step whose output passes its cap. So a small ZIP of zeros can't make it inflate gigabytes, and neither can any other step.
 
 ### What a plugin must do
 
