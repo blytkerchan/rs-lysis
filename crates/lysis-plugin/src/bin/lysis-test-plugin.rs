@@ -1,0 +1,250 @@
+//! A plugin for the host's tests, never for archives: its first argument
+//! picks how it behaves, well or badly. See `tests/features`.
+
+#![cfg_attr(coverage_nightly, feature(coverage_attribute))]
+// It runs in a child process, often killed, so its own profile can't be
+// counted; `serve`, which it uses, is tested in the library itself.
+#![cfg_attr(coverage_nightly, coverage(off))]
+
+use std::io::{Read, Write};
+use std::time::Duration;
+
+use der::asn1::{Null, ObjectIdentifier};
+use lysis_plugin::frame;
+use lysis_plugin::proto::{
+    Answer, Data, Forwarded, HostHello, Offer, PluginHello, Request, octets,
+};
+use lysis_plugin::serve::{Transform, send_data, serve};
+
+const X: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.6.1.4.1.49974.1.0.1.2.99.1.1");
+const P: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.6.1.4.1.49974.1.0.1.2.99.2.1");
+
+fn offers() -> Vec<Offer> {
+    vec![
+        Offer {
+            id: X,
+            writes: 1,
+            reads: vec![1, 2],
+            max_expansion: Some(1),
+        },
+        Offer {
+            id: P,
+            writes: 1,
+            reads: vec![1],
+            max_expansion: Some(1),
+        },
+    ]
+}
+
+/// X xors every octet with 0x5a; P takes files that start with "PK" and
+/// passes them through.
+struct Test {
+    implementation: String,
+}
+
+impl Transform for Test {
+    fn hello(&self) -> (String, Vec<Offer>) {
+        (self.implementation.clone(), offers())
+    }
+
+    fn takes(&mut self, _: &ObjectIdentifier, _: &str, head: &[u8]) -> bool {
+        head.starts_with(b"PK")
+    }
+
+    fn memory(&mut self, _: &ObjectIdentifier, _: u64, params: &[u8]) -> Result<u64, String> {
+        if params == b"fail" {
+            Err("can't say".into())
+        } else {
+            Ok(4096)
+        }
+    }
+
+    fn forward(
+        &mut self,
+        id: &ObjectIdentifier,
+        input: Vec<u8>,
+        _: u64,
+    ) -> Result<Forwarded, String> {
+        match &input[..] {
+            b"fail" => Err("asked to fail".into()),
+            b"decline me" => Ok(Forwarded::Declined),
+            b"allocate" => {
+                let mut v = vec![0u8; 4 << 30];
+                v[1 << 29] = 1;
+                Ok(Forwarded::Output {
+                    params: vec![],
+                    data: v[..1].to_vec(),
+                })
+            }
+            _ if *id == P => Ok(Forwarded::Output {
+                params: vec![],
+                data: input,
+            }),
+            _ => Ok(Forwarded::Output {
+                params: b"x5a".to_vec(),
+                data: input.iter().map(|b| b ^ 0x5a).collect(),
+            }),
+        }
+    }
+
+    fn inverse(
+        &mut self,
+        _: &ObjectIdentifier,
+        _: u64,
+        params: &[u8],
+        input: Vec<u8>,
+        _: u64,
+    ) -> Result<Vec<u8>, String> {
+        if params == b"x5a" {
+            Ok(input.iter().map(|b| b ^ 0x5a).collect())
+        } else {
+            Ok(input)
+        }
+    }
+}
+
+fn hang() -> ! {
+    loop {
+        std::thread::sleep(Duration::from_secs(3600));
+    }
+}
+
+/// A hello of this shape, sent after reading the host's.
+fn hello(i: &mut dyn Read, o: &mut dyn Write, h: PluginHello) {
+    let _: HostHello = frame::read(i, "host hello").expect("host hello");
+    frame::write(o, &h).expect("hello");
+}
+
+fn good_hello() -> PluginHello {
+    PluginHello {
+        version: 1,
+        implementation: "lysis-test-plugin 0.0.0".into(),
+        offers: offers(),
+    }
+}
+
+/// Answer the first forward or inverse badly, as `mode` says.
+fn misbehave(mode: &str, i: &mut dyn Read, o: &mut dyn Write) {
+    hello(i, o, good_hello());
+    let req: Request = frame::read(i, "request").expect("request");
+    let (size, limit) = match &req {
+        Request::Forward(f) => (f.input_size, f.output_limit),
+        Request::Inverse(v) => (v.input_size, v.output_size),
+        _ => (0, 0),
+    };
+    if matches!(req, Request::Forward(_) | Request::Inverse(_)) {
+        let mut got = 0;
+        while got < size {
+            match frame::read::<Data>(i, "data").expect("data") {
+                Data::Chunk(c) => got += c.as_bytes().len() as u64,
+                _ => break,
+            }
+        }
+        let _: Data = frame::read(i, "end").expect("end");
+    }
+    let n = usize::try_from(limit).expect("small");
+    match mode {
+        "overflow" => {
+            frame::write(o, &Answer::Start(octets(b"").expect("o"))).expect("start");
+            send_data(o, &vec![1u8; n + 1]).expect("data");
+            hang();
+        }
+        "short" => {
+            frame::write(o, &Answer::Start(octets(b"").expect("o"))).expect("start");
+            send_data(o, &vec![1u8; n - 1]).expect("data");
+            hang();
+        }
+        "wrong-kind" => frame::write(o, &Answer::Declined(Null)).expect("answer"),
+        "start-params" => frame::write(o, &Answer::Start(octets(b"p").expect("o"))).expect("start"),
+        "fail-midway" => {
+            frame::write(o, &Answer::Start(octets(b"").expect("o"))).expect("start");
+            frame::write(o, &Data::Chunk(octets(b"ab").expect("o"))).expect("chunk");
+            frame::write(o, &Data::Failed("gave up".into())).expect("failed");
+            // Then keep serving: a memory request, then bye.
+            let _: Request = frame::read(i, "memory").expect("memory");
+            frame::write(o, &Answer::Memory(4096)).expect("answer");
+            let _: Request = frame::read(i, "bye").expect("bye");
+            std::process::exit(0);
+        }
+        "huge-frame" => o.write_all(&[0xa2, 0x83, 0x20, 0, 0]).expect("header"),
+        "garbage" => o.write_all(&[0xa2, 0x02, 0xff, 0xff]).expect("garbage"),
+        "hang" => hang(),
+        "exit" => std::process::exit(3),
+        "stderr" => {
+            eprint!("red \x1b[31malert");
+            let filler = vec![b'x'; 1 << 20];
+            let _ = std::io::stderr().write_all(&filler);
+            std::process::exit(4);
+        }
+        _ => unreachable!("mode {mode}"),
+    }
+    o.flush().expect("flush");
+    hang();
+}
+
+fn main() {
+    let mode = std::env::args().nth(1).unwrap_or_default();
+    let mut i = std::io::stdin().lock();
+    let mut o = std::io::stdout().lock();
+    let h = good_hello();
+    match mode.as_str() {
+        "good" | "env" | "stay" | "bad-exit" => {
+            let implementation = if mode == "env" {
+                let n = std::env::vars_os()
+                    .filter(|(k, _)| {
+                        // Coverage's own: the host passes the first under
+                        // coverage only, and the profiler sets the second.
+                        !k.to_string_lossy().contains("LLVM_PROFILE")
+                    })
+                    .count();
+                format!("env {n}")
+            } else {
+                h.implementation
+            };
+            if let Err(e) = serve(&mut i, &mut o, &mut Test { implementation }) {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+            match mode.as_str() {
+                "stay" => hang(),
+                "bad-exit" => std::process::exit(5),
+                _ => {}
+            }
+        }
+        "hello-twice" => {
+            let mut h = h;
+            h.offers.push(h.offers[0].clone());
+            hello(&mut i, &mut o, h);
+            hang();
+        }
+        "hello-impl" => {
+            hello(
+                &mut i,
+                &mut o,
+                PluginHello {
+                    implementation: "bad\u{7}".into(),
+                    ..h
+                },
+            );
+            hang();
+        }
+        "hello-version" => {
+            hello(&mut i, &mut o, PluginHello { version: 9, ..h });
+            hang();
+        }
+        "hello-none" => {
+            hello(
+                &mut i,
+                &mut o,
+                PluginHello {
+                    offers: vec![],
+                    ..h
+                },
+            );
+            hang();
+        }
+        "hello-hang" => hang(),
+        "hello-exit" => std::process::exit(2),
+        m => misbehave(m, &mut i, &mut o),
+    }
+}

@@ -233,6 +233,15 @@ version = "0.0.0"
 dependencies = [
  "libfuzzer-sys",
  "lysis",
+ "lysis-plugin",
+]
+
+[[package]]
+name = "lysis-plugin"
+version = "0.0.0"
+dependencies = [
+ "der",
+ "rustix",
 ]
 
 [[package]]

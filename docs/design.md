@@ -142,6 +142,7 @@ Decided by Ronald (2026-12-19): the CLI takes a YAML config file, and each layer
     | `max-xattrs` (extended attributes per entry, proposed) | 1,024 | 65,536 |
     | `plugin-max-memory` (per plugin process, proposed) | 1 GiB | none built in (below) |
     | `plugin-time-per-mib` (proposed) | 60 s | none built in (below) |
+    | `plugin-max-stderr` (kept of one plugin's standard error, proposed) | 64 KiB | none built in |
 
   - **One rule for the limits.** Any limit can be lowered anywhere, except that the Argon2id memory and budget never go below what the default profile needs, so a default archive still opens. A limit goes above its default only with its flag on the command line, never from the config file or an environment variable, and never above its ceiling. So a config file, or whoever controls `LYSIS_CONFIG` and `LYSIS_HOME`, can make a reader stricter but never looser. The plugin limits are the exception, below.
   - **Plugin limits have no built-in ceiling** (Ronald, 2026-12-24: the 16 GiB was a number picked, not a fact). A plugin's memory and time are bounded by the job object or cgroup, not by what the format can describe, and a plugin like cmix can need far more than any number Lysis could pick. So the config file can raise `plugin-max-memory` and `plugin-time-per-mib` above their defaults, for all plugins or for one (`plugin-limits:` with an entry per plugin name), and can set its own ceiling for each (`plugin-max-memory-ceiling`, `plugin-time-per-mib-ceiling`) that no flag can pass. Like the trust keys, these are read only from the default config path or an explicit `--config`, never from a file that `LYSIS_CONFIG` or `LYSIS_HOME` chose. With no config, the defaults are also the ceilings, so a service that runs `--no-config` gets them and only them unless its flags say otherwise. The CLI refuses a config file that anyone but the current user can write to, since it can also name recipients and trusted signers (Ronald, 2026-12-20). On Unix the file must be owned by the current user with no group or other write permission, and so must the directory it is in (as ssh checks `~/.ssh`). On Windows its access list may grant write access only to the current user, SYSTEM and Administrators. The error names the file and what to change. A service that opens untrusted archives runs with `--no-config` and passes any limit it needs as a flag.
@@ -193,7 +194,7 @@ For each input file:
 
 ## Plugins: codecs and prep from outside Lysis
 
-Decided (Ronald, 2026-12-24): codecs and prep steps are pluggable, through a public interface that others can build against if Lysis is published. Plugins are signed in CI: Vlinder's CA, which Ronald holds, signs a CI signing certificate, and the CI release job signs each plugin build with it, so Ronald doesn't sign each binary by hand (Ronald, 2026-12-24). That makes the CI signing key the one to protect, so each release gets its own short-lived signing certificate (Ronald, 2026-12-24), valid for as long as the CA sets when it issues it. An expired one is expected and is no problem: the signature's RFC 3161 timestamp proves it was made while the certificate was valid, and that is all Lysis checks ("Valid when signed, not forever", below). Every blob names, through the manifest's table, the plugin step, format version and plugin build that made it, so a reader without that plugin says what it needs instead of failing obscurely. Preflate becomes the first plugin (step 4 resumes on this design), which also contains its LGPL-3.0 dependency `cabac`: it lives in a separate program that users can rebuild and replace, so Lysis itself stays Apache-2.0 only. Everything below the decisions is a proposal for Ronald to settle, revised after both Opus reviews (2026-12-24). Only the archive format's half of "Naming plugins in the archive" is in the code (step 4a, below); the host, the trust checks and the plugins are not yet.
+Decided (Ronald, 2026-12-24): codecs and prep steps are pluggable, through a public interface that others can build against if Lysis is published. Plugins are signed in CI: Vlinder's CA, which Ronald holds, signs a CI signing certificate, and the CI release job signs each plugin build with it, so Ronald doesn't sign each binary by hand (Ronald, 2026-12-24). That makes the CI signing key the one to protect, so each release gets its own short-lived signing certificate (Ronald, 2026-12-24), valid for as long as the CA sets when it issues it. An expired one is expected and is no problem: the signature's RFC 3161 timestamp proves it was made while the certificate was valid, and that is all Lysis checks ("Valid when signed, not forever", below). Every blob names, through the manifest's table, the plugin step, format version and plugin build that made it, so a reader without that plugin says what it needs instead of failing obscurely. Preflate becomes the first plugin (step 4 resumes on this design), which also contains its LGPL-3.0 dependency `cabac`: it lives in a separate program that users can rebuild and replace, so Lysis itself stays Apache-2.0 only. Everything below the decisions is a proposal for Ronald to settle, revised after both Opus reviews (2026-12-24). The archive format's half of "Naming plugins in the archive" is in the code (step 4a, below), and so are the protocol and a host that runs a plugin and holds it to its limits (step 4b, "The protocol, interface version 1"); the trust checks, the sandbox and the plugins are not yet, and nothing in `lysis` runs a plugin until the trust checks are in.
 
 Why it is worth it: preflate prep made 97 sample files 40% smaller than the best of zstd and xz (36.2 MB to 21.7 MB, corrections included; ZIP, JAR and wheel files 43%, PNG 28%, gzip 16%), measured on 2026-12-24 on software packages and images, not documents or photos. It is slow: 2 minutes 47 seconds for 43 MB on one core.
 
@@ -227,6 +228,81 @@ Decided (Ronald, 2026-12-24): a plugin is a separate program that Lysis talks to
 2. **A shared library with a C interface (not chosen).** Lysis loads it with `dlopen` or `LoadLibrary` and calls `lysis_plugin_v1()`, which returns a table of functions with caller-owned buffers, error codes and no panics across the boundary. Faster, but it needs dynamically linked release builds and `unsafe` loading code in its own crate (as `lysis-winacl` does). Worse, the host can't limit a plugin in its own process, and the plugin shares memory with the content key and the private key of an encrypted archive. That is why it wasn't chosen.
 
 The interface is versioned and public: `lysis-plugin` (a small crate with the protocol types, and their DER definitions for plugins in other languages) is what a third party builds against, and a plugin states the interface version it speaks. Lysis supports version 1 until it says otherwise.
+
+### The protocol, interface version 1
+
+A proposal (step 4b, 2026-12-24), in the code in `lysis-plugin` but not yet used by `lysis` itself: no command runs a plugin until the trust checks (step 4c) are in. Every message is one DER value on the pipe. The host speaks first; after the hellos, each request gets its answer before the next one is sent.
+
+```asn1
+LysisPluginProtocol DEFINITIONS IMPLICIT TAGS ::= BEGIN
+
+-- Every message is at most 1,048,832 octets (a 1 MiB chunk and 256 octets
+-- more), tag and length included. A side reads the tag and the length
+-- first and refuses a longer message before reading its value. Only
+-- low-tag-number tags and definite lengths of at most four octets occur.
+
+HostHello ::= SEQUENCE {
+    versions  SEQUENCE SIZE (1..8) OF INTEGER (1..MAX)  -- interface versions
+}                                                       -- the host speaks
+
+PluginHello ::= SEQUENCE {
+    version  INTEGER (1..MAX),          -- one of the host's versions
+    impl     UTF8String (SIZE (1..128)), -- printable ASCII, as in TransformUse
+    offers   SEQUENCE SIZE (1..256) OF Offer
+}
+
+Offer ::= SEQUENCE {
+    id            OBJECT IDENTIFIER,     -- in its plugin's codec or prep arc
+    writes        INTEGER (1..MAX),      -- the format version forward writes
+    reads         SEQUENCE SIZE (1..64) OF INTEGER (1..MAX),
+    maxExpansion  INTEGER (1..MAX) OPTIONAL  -- output over input; absent: none
+}
+
+Request ::= CHOICE {
+    takes    [0] Takes,      -- a prep step: do you take this file?
+    memory   [1] Memory,     -- how much memory does undoing this need?
+    forward  [2] Forward,    -- prep a file, or compress with a codec
+    inverse  [3] Inverse,    -- undo a prep step, or decompress
+    bye      [4] NULL        -- no more requests: exit
+}
+
+Takes   ::= SEQUENCE { id OBJECT IDENTIFIER,
+                       name UTF8String (SIZE (0..4096)),
+                       head OCTET STRING (SIZE (0..65536)) }
+Memory  ::= SEQUENCE { id OBJECT IDENTIFIER, formatVersion INTEGER (1..MAX),
+                       params OCTET STRING (SIZE (0..1024)) }
+Forward ::= SEQUENCE { id OBJECT IDENTIFIER,
+                       inputSize INTEGER (0..MAX),
+                       outputLimit INTEGER (0..MAX) }
+Inverse ::= SEQUENCE { id OBJECT IDENTIFIER, formatVersion INTEGER (1..MAX),
+                       params OCTET STRING (SIZE (0..1024)),
+                       inputSize INTEGER (0..MAX),
+                       outputSize INTEGER (0..MAX) }
+
+-- After Forward or Inverse, the host sends exactly inputSize octets as
+-- chunks and an end. The plugin answers with start (forward: the params to
+-- record) and its output as chunks and an end, or with declined (forward
+-- only) or failed. Either side may send failed in place of its next chunk.
+Data ::= CHOICE {
+    chunk   [0] OCTET STRING (SIZE (1..1048576)),
+    end     [1] NULL,
+    failed  [2] UTF8String (SIZE (0..1024))
+}
+
+Answer ::= CHOICE {
+    takes     [0] BOOLEAN,
+    memory    [1] INTEGER (0..MAX),       -- octets
+    start     [2] OCTET STRING (SIZE (0..1024)),  -- forward's params
+    declined  [3] NULL,
+    failed    [4] UTF8String (SIZE (0..1024))
+}
+
+END
+```
+
+- **The host checks every answer.** A message that isn't the one expected, a field out of its range, a hello offering an id twice (whether each id sits in a codec or prep arc the signer may sign is the trust checks' job, step 4c), an `impl` that isn't printable ASCII, a forward's output past `outputLimit`, or an inverse's output that is not exactly `outputSize` octets is a protocol error: the host kills the plugin and reports it, with what the plugin wrote on standard error, escaped. The host sends no request for an id the plugin doesn't offer, or an inverse for a format version it doesn't read.
+- **What a host may send is checked by the plugin too.** `lysis-plugin`'s `serve` reads the host's messages under the same rules, so a plugin built on it never answers a request it didn't offer.
+- **Limits in the code so far.** The time limit is `plugin-time-per-mib` for each MiB, or part, of the larger of a request's input and its output limit or size, at least one MiB's worth, and the same for the hellos and for exiting after `bye`. When it runs out, the host kills the plugin's whole process group (on Windows, the process; the job object comes with the sandbox, step 4d). On Linux, `plugin-max-memory` is set as the plugin's address-space limit right after it starts and before anything is sent to it; Windows gets its memory limit from the job object (step 4d), and on other systems there is none yet. Standard error is kept up to `plugin-max-stderr` (default 64 KiB) and the rest dropped. The plugin gets an empty environment and only its three pipes (Rust opens every other file and handle so that no child inherits it). These limits are settings of the host (`PluginLimits`); the config file and the command line set them once a command runs plugins (step 4e).
 
 ### Holding a plugin to its limits
 
@@ -1217,7 +1293,7 @@ This follows the vln-devsecops `guidance` repository (compliance scaffold, relea
 1. Scaffolding (done, in review): workspace, licence, CI, Dependabot, release-please, SCA, bootstrap.
 2. DER records with `der` derive: writer, reader, trailer lookup, append, plus round-trip unit tests and an `asn1parse` check.
 3. Whole-file dedup, then zstd, xz and stored candidates with the winner rule, the margin, codec exclusion and the round-trip check; the `create`, `list`, `extract` and `verify` commands with the config file and its precedence.
-4. The plugin interface and host (see "Plugins"), then preflate-rs prep for ZIP, PNG and gzip as the first plugin; then the PDF stream scanner. (Reordered 2026-12-24: Ronald asked for the plugin design before preflate is built in.)
+4. The plugin interface and host (see "Plugins"), then preflate-rs prep for ZIP, PNG and gzip as the first plugin; then the PDF stream scanner. (Reordered 2026-12-24: Ronald asked for the plugin design before preflate is built in.) Split into stacked pull requests: 4a the archive format (done), 4b the protocol and the host with its limits (`lysis-plugin`), 4c the trust checks, 4d the sandbox (and the Windows job object), 4e the preflate plugin and the commands that run plugins, with the config file's plugin settings.
 5. Block-level dedup with FastCDC, its options and CLI flags, and append that reuses the recorded parameters.
 6. The `pqt-kem` crate (KeyGen, Encapsulate, Decapsulate) with vectors from the Python proof of concept, then encryption: key epochs, recipient and password slots, sealed blobs and manifest, keyed digests and keyed chunking.
 7. Signing appends: `AppendSignature`, signing key files and the reader policy, once Ronald settles the choices in "Signing appends". The header digest in the manifest, the `previous` rule and per-digest hashes are already in the code (reader catch-up, 2026-12-23).

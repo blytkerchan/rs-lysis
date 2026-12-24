@@ -966,6 +966,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "lysis-plugin"
+version = "0.0.0"
+dependencies = [
+ "cucumber",
+ "der",
+ "rustix",
+ "tokio",
+]
+
+[[package]]
 name = "lysis-winacl"
 version = "0.0.0"
 dependencies = [

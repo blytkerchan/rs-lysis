@@ -12,6 +12,7 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4.10"
 lysis = { path = "../crates/lysis" }
+lysis-plugin = { path = "../crates/lysis-plugin" }
 
 # Not part of the main workspace: the targets need nightly and libFuzzer,
 # and every other build uses stable on Linux and Windows.
@@ -83,6 +84,13 @@ bench = false
 [[bin]]
 name = "decode"
 path = "fuzz_targets/decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "plugin_messages"
+path = "fuzz_targets/plugin_messages.rs"
 test = false
 doc = false
 bench = false
