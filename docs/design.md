@@ -44,10 +44,18 @@ Planned CLI (thin, one flag per option):
   - **Removing doesn't erase.** The removed files' blobs stay in the file, readable by anyone who can read the archive, through the earlier manifests in the chain. `remove` says so each time, and the docs say that the way to get rid of the data is `lysis compact`, which writes a new archive with only the live blobs, then deleting the old file.
 - In the code (2026-12-24):
   - `create` takes `-C dir` to read the paths relative to `dir`, as tar does. It writes the archive to a temp file beside it and moves it into place only once it has been read back. It never replaces an existing archive. The paths must be relative and stay inside the current folder (or `-C`).
-  - Folders are walked in name order. Symbolic links, devices and names the format refuses (not NFC, for example) are skipped, and each one is named on stderr. Today the code skips empty folders. They are to be kept (Ronald, 2026-12-24, on the call; plan step 9): a folder with no file under it gets an entry of its own in the manifest's `emptyFolders`, so extract gives back the same tree. A folder whose only contents were skipped (a symbolic link, say) counts as empty.
+  - Folders are walked in name order. Symbolic links (for now; see below), devices and names the format refuses (not NFC, for example) are skipped, and each one is named on stderr. Today the code skips empty folders. They are to be kept (Ronald, 2026-12-24, on the call; plan step 9): a folder with no file under it gets an entry of its own in the manifest's `emptyFolders`, so extract gives back the same tree. A folder whose only contents were skipped (a symbolic link, say) counts as empty.
   - **Empty-folder entries** follow the file path rules (relative, `/`-separated, NFC, no `..`), are sorted by path with no duplicates, and carry the folder's modification time and mode when recorded. An entry is refused if it equals a file's path, or if any file or other empty-folder entry lies under it, so only true leaves are listed. The collision checks on extract (folder against file prefix always, case-folding on macOS and Windows) cover them as they cover files.
   - **On extract** an empty folder is created the same way as the folders on a file's path: no symbolic link is followed, the mode is masked to 0o755, an existing folder is accepted, and an existing file is a collision. `--paths` selects empty folders by the same matching as files.
   - **On append** a delta adds the empty folders it found and removes, in `removed`, any empty-folder entry under which it adds a file, so the tree stays valid after every delta.
+  - **Symbolic links** (Ronald, 2026-12-24, on the call: links inside the tree are captured, links that go outside it are never followed). Today the code skips every link; this is the plan for step 9.
+    - A link inside the tree is stored as a link, never followed: the manifest's `links` gets a `LinkEntry` with its path and its target text, and extract creates the same link. Following it would store the same data twice, and could loop.
+    - "Inside" is decided by resolving the target the way the operating system would, but against the archive's own entries rather than the disk: from the link's own folder, component by component, through any link already in the tree, up to `max-link-hops` links (default 40, as Linux), and `..` that would rise above the archive root counts as outside. An absolute target is always outside. A target that resolves inside but names nothing in the tree (a dangling link) is stored, with a warning.
+    - A link that resolves outside the tree is skipped and named on stderr by default. `outside-links: skip | error` (config key and flag) makes it an error instead. No setting makes Lysis follow it or store it, so an archive never holds a link that points out of itself.
+    - `inside-links: store | skip` (default `store`) lets a run leave links out.
+    - A link's path follows the file path rules, and no file, empty folder or other link may lie under a link's path, so writing a file can never pass through a link. It records no mode (links have none that matters), but may record its modification time.
+    - **On extract** each link is checked again, because the archive may be hostile: its target must resolve inside the extract root through the archive's own entries, by the same rule, or the archive is refused before anything is written. Links are created after every file, and never over anything that exists unless `--overwrite`, which replaces the link itself and never writes through it; extract already opens every folder on the way without following links. On Windows, where creating a link may need Developer Mode or a privilege, a link that can't be created is an error that names it, and `--links skip` extracts the rest.
+    - **On append, rename and remove** a link is an entry like a file: a delta adds, replaces or removes it by path. Renaming a link keeps its target text; renaming a folder moves the links under it. Either way the result is checked again, and a rename that would make any link resolve outside the tree is refused.
   - `extract` checks every destination before writing anything. It refuses two entries that would land on one file (a file `a` and a file `a/b`, and on macOS and Windows names that differ only in case), a file that exists (unless `--overwrite`), a folder on the way that is a symbolic link or a file, and, on Windows, names Windows can't create (`CON`, `COM¹`, `a?b`, a trailing dot or space).
   - **Windows names are only Windows' problem** (Ronald, 2026-12-24, on the call). The format and the writer accept such names on every system, and readers elsewhere extract them as they are. Only extract on Windows refuses one, and its error names the path and says how to get past it: `lysis rename` in the archive, or a new name for this extract only. That second way is `extract --as OLD=NEW` (repeatable, proposed, not in the code yet): it extracts `OLD` under `NEW` without changing the archive, so it works on an archive the user can't or doesn't want to write to, and `NEW` goes through every destination check, Windows' included.
   - Then it decodes every file into a temp file beside its destination and checks it. Only when all of them pass does any move into place, so a damaged archive leaves nothing behind: the temp files and the folders the extract made are removed.
@@ -119,6 +127,7 @@ Decided by Ronald (2026-12-19): the CLI takes a YAML config file, and each layer
     | `max-zstd-window-log` (per decode) | 27 | 31 |
     | `max-xz-memory` (per decode) | 1 GiB | 4 GiB |
     | `max-expansion` (output over input, per codec and prep step, proposed) | 64 for a prep step, none for a codec (every step also stops at its recorded size) | the step's own bound (below) |
+    | `max-link-hops` (links followed to resolve one link's target, proposed) | 40 | 255 |
     | `plugin-max-memory` (per plugin process, proposed) | 1 GiB | none built in (below) |
     | `plugin-time-per-mib` (proposed) | 60 s | none built in (below) |
 
@@ -336,7 +345,7 @@ Appending to an existing archive:
 
 **Each manifest is a delta** (Ronald, 2026-12-24, on the call: a full snapshot in every append "doesn't make sense"). A manifest records only what its append changed, over the manifest its `previous` points at; the first manifest, with no `previous`, is a delta over an empty archive, so an archive that was never appended to reads exactly as before. There are no full checkpoints: a reader rebuilds the tree by hopping back along `previous` to the first manifest and applying the deltas in order (Ronald: "it's easy enough to just hop back to the previous manifest and continue from there").
 
-- **What a delta holds:** the blobs and contents it adds, the file entries it adds or replaces, the empty-folder entries it adds, the plugin steps it adds to `transformsUsed`, and `removed`, the paths of files and empty-folder entries it takes away. A path added again replaces the old entry; a delete is an entry in `removed`; a rename is a removal of the old path and an entry under the new one that points at the same content, so nothing is compressed again.
+- **What a delta holds:** the blobs and contents it adds, the file and link entries it adds or replaces, the empty-folder entries it adds, the plugin steps it adds to `transformsUsed`, and `removed`, the paths of files and empty-folder entries it takes away. A path added again replaces the old entry; a delete is an entry in `removed`; a rename is a removal of the old path and an entry under the new one that points at the same content, so nothing is compressed again.
 - **Rules per delta.** Each list is sorted and unique, as today. A path may not be both added and removed in one delta (adding it already replaces). A removed path must exist in the tree before the delta, and a blob or content the chain already has may be listed again only unchanged, which is ignored; so today's appends, which repeat every entry, still read correctly as deltas. After each delta the tree must pass the same checks a writer's manifest does (paths, collisions on extract, empty folders as leaves), and each file must point at a content the chain lists.
 - **The chain is hash-linked.** Every manifest after the first carries `previousDigest`, the digest of the previous manifest record, beside `previous`. The trailer covers the newest manifest, so the whole chain is covered from the trailer back, and an append signature or a sealed manifest's authentication covers every earlier append through it. A reader refuses a chain whose digests don't match, a `previous` that doesn't point back to an earlier manifest, or a loop.
 - **Limits.** The walk counts against `max-records`, and the manifests' sizes add up against `max-manifest`, so a long chain of appends is bounded by the limits that exist.
@@ -650,6 +659,13 @@ FileEntry ::= SEQUENCE {
     mode      INTEGER OPTIONAL           -- POSIX permission bits, if recorded
 }
 
+LinkEntry ::= SEQUENCE {
+    path      UTF8String,                -- the same rules as FileEntry.path; nothing lies under it
+    target    UTF8String (SIZE (1..4096)),  -- relative, '/'-separated, NFC; must resolve
+                                         -- inside the archive root (see "Symbolic links")
+    modified  GeneralizedTime OPTIONAL
+}
+
 FolderEntry ::= SEQUENCE {
     path      UTF8String,                -- the same rules as FileEntry.path; no file or
                                          -- other FolderEntry lies under it
@@ -681,10 +697,14 @@ Manifest ::= SEQUENCE {
                                           -- proposed (2026-12-24): empty folders added,
                                           -- sorted by path, no duplicates
     removed    [6] SEQUENCE SIZE (1..MAX) OF UTF8String OPTIONAL,
-                                          -- proposed (2026-12-24): paths of files and
+                                          -- proposed (2026-12-24): paths of files, links and
                                           -- empty-folder entries removed; sorted, unique
-    previousDigest [7] Digest OPTIONAL    -- proposed (2026-12-24): digest of the record
+    previousDigest [7] Digest OPTIONAL,   -- proposed (2026-12-24): digest of the record
                                           -- at previous; required whenever previous is
+    links      [8] SEQUENCE SIZE (1..MAX) OF LinkEntry OPTIONAL
+                                          -- proposed (2026-12-24): symbolic links added or
+                                          -- replaced, sorted by path, no duplicates; a
+                                          -- removed link's path goes in removed
 }
 
 TransformUse ::= SEQUENCE {
@@ -1161,7 +1181,7 @@ This follows the vln-devsecops `guidance` repository (compliance scaffold, relea
 6. The `pqt-kem` crate (KeyGen, Encapsulate, Decapsulate) with vectors from the Python proof of concept, then encryption: key epochs, recipient and password slots, sealed blobs and manifest, keyed digests and keyed chunking.
 7. Signing appends: `AppendSignature`, signing key files and the reader policy, once Ronald settles the choices in "Signing appends". The header digest in the manifest, the `previous` rule and per-digest hashes are already in the code (reader catch-up, 2026-12-23).
 8. OpenZL as the `lysis-openzl` plugin, and its musl C++ build test. No archive has used OpenZL, so there is nothing to stay compatible with: step 4 drops `Codec::OpenZl` from the code (the value stays reserved, and a reader refuses it like any unknown codec).
-9. Delta manifests (`removed`, `previousDigest`, reading the whole chain), empty folders (`emptyFolders`) in collect, the writer, extract and append, and `lysis rename`, `lysis remove` and `extract --as`, with their scenarios first. Delta manifests change the reader's open path, so they come before step 7's signatures.
+9. Delta manifests (`removed`, `previousDigest`, reading the whole chain), empty folders (`emptyFolders`) in collect, the writer, extract and append, symbolic links inside the tree (`links`), and `lysis rename`, `lysis remove` and `extract --as`, with their scenarios first. Delta manifests change the reader's open path, so they come before step 7's signatures.
 10. A `lysis stats` report on a sample folder, to replace the rough table above with measured numbers.
 
 ## Sources
