@@ -634,6 +634,14 @@ impl<R: Read + Seek> Source for ContainerReader<R> {
     }
 }
 
+fn parts_of(src: &mut dyn Source, content: &Digest) -> Result<Vec<BlobInfo>> {
+    let parts = content_of(src.manifest(), content)
+        .ok_or_else(|| Error::Format("a file names a content the manifest doesn't hold".into()))?
+        .parts
+        .clone();
+    parts.iter().map(|k| src.blob_info(k)).collect()
+}
+
 /// The content with this original digest, by binary search on the DER the
 /// manifest is sorted by.
 fn content_of<'a>(m: &'a Manifest, digest: &Digest) -> Option<&'a Content> {
@@ -791,6 +799,16 @@ impl<R: Read + Seek> ArchiveReader<R> {
         content_of(self.inner.manifest(), &entry.content)
     }
 
+    /// The blobs a file entry's content is made of, in order, with each
+    /// one's codec and sizes, for listing. Nothing is decoded.
+    ///
+    /// # Errors
+    /// `Format` when the entry's content isn't in the manifest, and the
+    /// container's errors for a blob it can't read.
+    pub fn parts(&mut self, entry: &FileEntry) -> Result<Vec<BlobInfo>> {
+        parts_of(&mut self.inner, &entry.content)
+    }
+
     /// The underlying container reader, for record-level access.
     #[must_use]
     pub fn container(&self) -> &ContainerReader<R> {
@@ -896,6 +914,20 @@ mod tests {
         let mut out = Vec::new();
         open(bytes).extract(path, &mut out)?;
         Ok(out)
+    }
+
+    #[test]
+    fn parts_name_each_blob_and_its_codec() {
+        let (bytes, _) = write(Options::default(), &[("a", &text(5000))]);
+        let mut r = open(&bytes);
+        let entry = r.entries()[0].clone();
+        let parts = r.parts(&entry).expect("parts");
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0].decoded_size, 5000);
+        assert_ne!(parts[0].codec.codec, Codec::Stored);
+        let mut odd = entry;
+        odd.content = parts[0].payload_digest.clone();
+        assert!(r.parts(&odd).is_err());
     }
 
     #[test]

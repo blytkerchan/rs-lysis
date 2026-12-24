@@ -271,6 +271,16 @@ pub fn extract(data: &[u8]) {
     let verified = r.verify().is_ok();
     let entries = r.entries().to_vec();
     for e in &entries {
+        // What `lysis list` reads: never decodes, so never over a limit.
+        if let Ok(parts) = r.parts(e) {
+            let listed: u64 = parts.iter().map(|p| p.decoded_size).sum();
+            if verified {
+                let content = r.content(e).expect("verify found it");
+                assert_eq!(listed, content.original_size, "listed size");
+            }
+        } else {
+            assert!(!verified, "verify passed but {:?} doesn't list", e.path);
+        }
         let mut out = Vec::new();
         let ok = r.extract(&e.path, &mut out);
         if let Ok(n) = ok {

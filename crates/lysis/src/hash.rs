@@ -59,6 +59,30 @@ impl HashAlgorithm {
         }
     }
 
+    /// The name `--hash` and the config file use, e.g. `sha2-256`.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Sha2_256 => "sha2-256",
+            Self::Sha2_384 => "sha2-384",
+            Self::Sha2_512 => "sha2-512",
+            Self::Sha3_256 => "sha3-256",
+            Self::Sha3_384 => "sha3-384",
+            Self::Sha3_512 => "sha3-512",
+        }
+    }
+
+    /// The algorithm with this name.
+    ///
+    /// # Errors
+    /// `Usage` for an unknown name.
+    pub fn by_name(s: &str) -> crate::Result<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|h| h.name() == s)
+            .ok_or_else(|| crate::Error::Usage(format!("unknown hash {s:?}")))
+    }
+
     /// The algorithm for an object identifier, if Lysis knows it.
     #[must_use]
     pub fn from_oid(oid: &ObjectIdentifier) -> Option<Self> {
@@ -172,6 +196,14 @@ impl Hasher {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_round_trip() {
+        for h in HashAlgorithm::ALL {
+            assert_eq!(HashAlgorithm::by_name(h.name()).expect("known"), h);
+        }
+        assert!(HashAlgorithm::by_name("md5").is_err());
+    }
 
     #[test]
     fn oids_round_trip() {
