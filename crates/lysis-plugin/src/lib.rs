@@ -9,7 +9,10 @@
 //!   ceiling checked before a message is read;
 //! - [`host`]: starting a plugin, talking to it and holding it to its
 //!   limits;
-//! - [`serve`]: the plugin's side, for plugins written in Rust.
+//! - [`serve`]: the plugin's side, for plugins written in Rust;
+//! - [`set`]: the installed plugins, each accepted by its signed manifest,
+//!   and which one serves an id. The host runs only an
+//!   [`set::InstalledPlugin`].
 
 #![cfg_attr(coverage_nightly, feature(coverage_attribute))]
 
@@ -19,5 +22,6 @@ pub mod host;
 mod pipes;
 pub mod proto;
 pub mod serve;
+pub mod set;
 
 pub use error::{Error, ErrorKind, Result};

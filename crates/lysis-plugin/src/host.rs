@@ -24,6 +24,8 @@ use crate::proto::{
     Answer, Data, Forward, Forwarded, HostHello, Inverse, MAX_HEAD, MAX_NAME, MAX_PARAMS, Memory,
     Offer, PluginHello, Request, Takes, octets,
 };
+use crate::set::InstalledPlugin;
+use lysis_trust::AcceptedPlugin;
 
 const MIB: u64 = 1 << 20;
 
@@ -202,15 +204,51 @@ pub fn read_output(out: &mut dyn Read, limit: u64, exact: bool) -> Result<Vec<u8
     Ok(data)
 }
 
+/// Whether a plugin's hello matches its signed manifest: the same interface
+/// version and exactly the same offers, in any order.
+fn matches_manifest(hello: &PluginHello, accepted: &AcceptedPlugin) -> Result<()> {
+    let m = accepted.manifest();
+    let mut said: Vec<(&ObjectIdentifier, u64, &[u64], Option<u64>)> = hello
+        .offers
+        .iter()
+        .map(|o| (&o.id, o.writes, o.reads.as_slice(), o.max_expansion))
+        .collect();
+    let mut signed: Vec<(&ObjectIdentifier, u64, &[u64], Option<u64>)> = m
+        .transforms
+        .iter()
+        .map(|t| (&t.id, t.writes, t.reads.as_slice(), t.max_expansion))
+        .collect();
+    said.sort_unstable();
+    signed.sort_unstable();
+    if (hello.version, said) != (m.interface_version, signed) {
+        return Err(Error::protocol(format!(
+            "the plugin's hello doesn't match the signed manifest of {}",
+            m.name
+        )));
+    }
+    Ok(())
+}
+
 impl Plugin {
-    /// Start `program` with `args`, an empty environment, only its three
-    /// pipes, its own process group and its own folder as its working
-    /// folder, and exchange hellos.
+    /// Start an accepted plugin's program with `args` (none in normal use),
+    /// an empty environment, only its three pipes, its own process group
+    /// and its own folder as its working folder, and exchange hellos. Its
+    /// hello must match its signed manifest exactly: the interface version
+    /// and every offer.
     ///
     /// # Errors
-    /// When it can't be started, or its hello breaks the protocol, comes too
-    /// late or doesn't come; the plugin is then stopped.
-    pub fn start(program: &Path, args: &[&OsStr], limits: PluginLimits) -> Result<Self> {
+    /// When it can't be started, or its hello breaks the protocol, doesn't
+    /// match its signed manifest, comes too late or doesn't come; the plugin
+    /// is then stopped.
+    pub fn start(plugin: &InstalledPlugin, args: &[&OsStr], limits: PluginLimits) -> Result<Self> {
+        let mut p = Self::spawn(plugin.program(), args, limits)?;
+        if let Err(e) = matches_manifest(&p.hello, plugin.accepted()) {
+            return Err(p.fail(e));
+        }
+        Ok(p)
+    }
+
+    fn spawn(program: &Path, args: &[&OsStr], limits: PluginLimits) -> Result<Self> {
         if !program.is_absolute() {
             return Err(Self::refuse("a plugin is started by its absolute path"));
         }
@@ -671,7 +709,7 @@ mod tests {
 
     #[test]
     fn a_plugin_is_started_by_its_absolute_path() {
-        let e = Plugin::start(Path::new("relative"), &[], PluginLimits::default())
+        let e = Plugin::spawn(Path::new("relative"), &[], PluginLimits::default())
             .expect_err("relative");
         assert!(e.to_string().contains("absolute path"), "{e}");
     }

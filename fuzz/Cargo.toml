@@ -13,6 +13,9 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4.10"
 lysis = { path = "../crates/lysis" }
 lysis-plugin = { path = "../crates/lysis-plugin" }
+lysis-trust = { path = "../crates/lysis-trust" }
+# Test roots for the plugin_manifest target, made from fixed seeds.
+lysis-testkit = { path = "../crates/lysis-testkit" }
 
 # Not part of the main workspace: the targets need nightly and libFuzzer,
 # and every other build uses stable on Linux and Windows.
@@ -91,6 +94,13 @@ bench = false
 [[bin]]
 name = "plugin_messages"
 path = "fuzz_targets/plugin_messages.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "plugin_manifest"
+path = "fuzz_targets/plugin_manifest.rs"
 test = false
 doc = false
 bench = false

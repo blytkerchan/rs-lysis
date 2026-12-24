@@ -1,0 +1,30 @@
+[package]
+name = "lysis-trust"
+description = "Whether Lysis may use a plugin: its signed manifest, the X.509 path from its signer to one of Vlinder's built-in roots, the arcs each certificate grants, and the owner's trust policy (step 4c in docs/design.md)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+der.workspace = true
+x509-cert.workspace = true
+spki.workspace = true
+sha2.workspace = true
+sha3.workspace = true
+ml-dsa.workspace = true
+slh-dsa.workspace = true
+
+[dev-dependencies]
+lysis-testkit.workspace = true
+cucumber.workspace = true
+tokio.workspace = true
+
+[[test]]
+name = "bdd"
+harness = false
+
+[lints]
+workspace = true

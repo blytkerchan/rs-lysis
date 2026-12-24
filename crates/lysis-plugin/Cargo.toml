@@ -10,21 +10,27 @@ publish.workspace = true
 
 [dependencies]
 der.workspace = true
+# Whether a plugin may run: its signed manifest and certificate chain.
+lysis-trust.workspace = true
 
 # The loop over the plugin's pipes, one way per platform.
 lysis-spawn.workspace = true
 
 [target.'cfg(unix)'.dependencies]
-# Kill the plugin's process group; on Linux, its address-space limit.
-rustix = { workspace = true, features = ["process"] }
+# Kill the plugin's process group; on Linux, its address-space limit. Open a
+# plugin's files without following a link or blocking on a pipe.
+rustix = { workspace = true, features = ["process", "fs"] }
 
 [dev-dependencies]
+lysis-testkit.workspace = true
+tempfile.workspace = true
 cucumber.workspace = true
 tokio.workspace = true
 
 [target.'cfg(unix)'.dev-dependencies]
-# The tests look whether a process the plugin started is gone.
-rustix = { workspace = true, features = ["process"] }
+# The tests look whether a process the plugin started is gone, and make a
+# named pipe.
+rustix = { workspace = true, features = ["process", "fs"] }
 
 [[test]]
 name = "bdd"

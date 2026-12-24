@@ -148,6 +148,8 @@ jobs:
             seeds: seeds/paths
           - target: plugin_messages
             seeds: seeds/plugin
+          - target: plugin_manifest
+            seeds: seeds/plugin-manifests
     defaults:
       run:
         working-directory: fuzz
