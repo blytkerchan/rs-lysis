@@ -56,6 +56,15 @@ Planned CLI (thin, one flag per option):
     - A link's path follows the file path rules, and no file, empty folder or other link may lie under a link's path, so writing a file can never pass through a link. It records no mode (links have none that matters), but may record its modification time.
     - **On extract** each link is checked again, because the archive may be hostile: its target must resolve inside the extract root through the archive's own entries, by the same rule, or the archive is refused before anything is written. Links are created after every file, and never over anything that exists unless `--overwrite`, which replaces the link itself and never writes through it; extract already opens every folder on the way without following links. On Windows, where creating a link may need Developer Mode or a privilege, a link that can't be created is an error that names it, and `--links skip` extracts the rest.
     - **On append, rename and remove** a link is an entry like a file: a delta adds, replaces or removes it by path. Renaming a link keeps its target text; renaming a folder moves the links under it. Either way the result is checked again, and a rename that would make any link resolve outside the tree is refused.
+  - **Metadata, for a faithful restore** (Ronald, 2026-12-24, on the call: delta manifests make Lysis a versioned backup, "let's make sure that it does keep the metadata it would need"). Today a file entry records its path, its content, its modification time (`GeneralizedTime`, whole seconds in the code) and its permission bits (`mode & 0o7777`), and extract restores the time and the mode masked to 0o755. Planned for step 9, each entry (file, empty folder or link) gains an optional `EntryMetadata`, so an archive stays portable: a field a system can't record is left out, and one a system can't restore is skipped with a note.
+    - **Times:** modification, access and creation (birth) time, with nanoseconds (a `GeneralizedTime` fraction). The change time (ctime) is recorded but never restored, because no system lets a program set it.
+    - **Ownership:** owner and group as numeric ids and, when the system knows them, names.
+    - **Permissions:** the full mode, set-id and sticky bits included; on Windows, the file attributes (read-only, hidden, system, archive).
+    - **Extended attributes** (name and value), and **ACLs**: POSIX ACLs travel as their extended attributes; a Windows security descriptor as its binary form; a macOS ACL is out of scope until there is a macOS build. Reader limits `max-xattr-size` (per value, default 64 KiB, ceiling 64 MiB) and `max-xattrs` (per entry, default 1,024, ceiling 65,536) bound them, and they count toward `max-manifest`.
+    - **Hard links:** files that were one inode on disk share a `linkGroup` number (numbers count across the chain, so a later append can add a name to an earlier group, and every file in a group must point at the same content), and extract recreates them as hard links rather than copies. Their data is stored once either way, through deduplication.
+    - **What the writer records** is a setting, `record-metadata` (config and flag), listing the kinds above; the default is all of them, as a backup wants. Leaving names, extended attributes or ACLs out is the choice for an archive meant to be shared, because they can say more about the machine than the files do.
+    - **What extract restores** is a setting too, `restore-metadata`, with these defaults: times and permission bits always; the set-id bits only with `--preserve-setid` (or the config); ownership only when running as root or with `--same-owner`, by name first and then by id (`owner-by: name | id`); extended attributes in the `user.` namespace by default and the others (`security.`, `trusted.`, `system.`, which hold ACLs and capabilities) only with `--xattrs all`; Windows attributes on Windows; hard links always, unless `--no-hard-links`. The current 0o755 mask becomes the default only when no `restore-metadata` asks for the full mode.
+    - **Growth.** A backup that appends forever only grows; the planned `lysis compact` (see "Appending") is how old versions are let go.
   - `extract` checks every destination before writing anything. It refuses two entries that would land on one file (a file `a` and a file `a/b`, and on macOS and Windows names that differ only in case), a file that exists (unless `--overwrite`), a folder on the way that is a symbolic link or a file, and, on Windows, names Windows can't create (`CON`, `COM¹`, `a?b`, a trailing dot or space).
   - **Windows names are only Windows' problem** (Ronald, 2026-12-24, on the call). The format and the writer accept such names on every system, and readers elsewhere extract them as they are. Only extract on Windows refuses one, and its error names the path and says how to get past it: `lysis rename` in the archive, or a new name for this extract only. That second way is `extract --as OLD=NEW` (repeatable, proposed, not in the code yet): it extracts `OLD` under `NEW` without changing the archive, so it works on an archive the user can't or doesn't want to write to, and `NEW` goes through every destination check, Windows' included.
   - Then it decodes every file into a temp file beside its destination and checks it. Only when all of them pass does any move into place, so a damaged archive leaves nothing behind: the temp files and the folders the extract made are removed.
@@ -128,6 +137,8 @@ Decided by Ronald (2026-12-19): the CLI takes a YAML config file, and each layer
     | `max-xz-memory` (per decode) | 1 GiB | 4 GiB |
     | `max-expansion` (output over input, per codec and prep step, proposed) | 64 for a prep step, none for a codec (every step also stops at its recorded size) | the step's own bound (below) |
     | `max-link-hops` (links followed to resolve one link's target, proposed) | 40 | 255 |
+    | `max-xattr-size` (one extended attribute's value, proposed) | 64 KiB | 64 MiB |
+    | `max-xattrs` (extended attributes per entry, proposed) | 1,024 | 65,536 |
     | `plugin-max-memory` (per plugin process, proposed) | 1 GiB | none built in (below) |
     | `plugin-time-per-mib` (proposed) | 60 s | none built in (below) |
 
@@ -656,21 +667,48 @@ FileEntry ::= SEQUENCE {
     path      UTF8String,                -- relative, '/'-separated, normalised (NFC, no '..')
     content   Digest,                    -- originalDigest of a Content in this manifest
     modified  GeneralizedTime OPTIONAL,
-    mode      INTEGER OPTIONAL           -- POSIX permission bits, if recorded
+    mode      INTEGER OPTIONAL,          -- POSIX permission bits, if recorded
+    meta      [0] EntryMetadata OPTIONAL,  -- proposed (2026-12-24)
+    linkGroup [1] INTEGER (1..MAX) OPTIONAL  -- proposed: hard links share a number
+}
+
+-- Proposed (2026-12-24): what a faithful restore needs; every field optional.
+EntryMetadata ::= SEQUENCE {
+    accessed    [0] GeneralizedTime OPTIONAL,
+    created     [1] GeneralizedTime OPTIONAL,  -- birth time
+    changed     [2] GeneralizedTime OPTIONAL,  -- ctime: recorded, never restored
+    owner       [3] Principal OPTIONAL,
+    group       [4] Principal OPTIONAL,
+    winAttributes [5] INTEGER OPTIONAL,        -- FILE_ATTRIBUTE_* bits that can be set
+    xattrs      [6] SEQUENCE OF ExtendedAttribute OPTIONAL,  -- sorted by name, unique
+    winSecurity [7] OCTET STRING OPTIONAL,     -- self-relative SECURITY_DESCRIPTOR
+    ...
+}
+
+Principal ::= SEQUENCE {
+    id    INTEGER OPTIONAL,                    -- uid or gid
+    name  UTF8String (SIZE (1..256)) OPTIONAL
+}
+
+ExtendedAttribute ::= SEQUENCE {
+    name   UTF8String (SIZE (1..255)),         -- with its namespace, e.g. "user.mime_type"
+    value  OCTET STRING
 }
 
 LinkEntry ::= SEQUENCE {
     path      UTF8String,                -- the same rules as FileEntry.path; nothing lies under it
     target    UTF8String (SIZE (1..4096)),  -- relative, '/'-separated, NFC; must resolve
                                          -- inside the archive root (see "Symbolic links")
-    modified  GeneralizedTime OPTIONAL
+    modified  GeneralizedTime OPTIONAL,
+    meta      [0] EntryMetadata OPTIONAL   -- ownership and times, where the system has them
 }
 
 FolderEntry ::= SEQUENCE {
     path      UTF8String,                -- the same rules as FileEntry.path; no file or
                                          -- other FolderEntry lies under it
     modified  GeneralizedTime OPTIONAL,
-    mode      INTEGER OPTIONAL           -- POSIX permission bits, if recorded
+    mode      INTEGER OPTIONAL,          -- POSIX permission bits, if recorded
+    meta      [0] EntryMetadata OPTIONAL
 }
 
 BlobLocation ::= SEQUENCE {
@@ -1181,7 +1219,7 @@ This follows the vln-devsecops `guidance` repository (compliance scaffold, relea
 6. The `pqt-kem` crate (KeyGen, Encapsulate, Decapsulate) with vectors from the Python proof of concept, then encryption: key epochs, recipient and password slots, sealed blobs and manifest, keyed digests and keyed chunking.
 7. Signing appends: `AppendSignature`, signing key files and the reader policy, once Ronald settles the choices in "Signing appends". The header digest in the manifest, the `previous` rule and per-digest hashes are already in the code (reader catch-up, 2026-12-23).
 8. OpenZL as the `lysis-openzl` plugin, and its musl C++ build test. No archive has used OpenZL, so there is nothing to stay compatible with: step 4 drops `Codec::OpenZl` from the code (the value stays reserved, and a reader refuses it like any unknown codec).
-9. Delta manifests (`removed`, `previousDigest`, reading the whole chain), empty folders (`emptyFolders`) in collect, the writer, extract and append, symbolic links inside the tree (`links`), and `lysis rename`, `lysis remove` and `extract --as`, with their scenarios first. Delta manifests change the reader's open path, so they come before step 7's signatures.
+9. Delta manifests (`removed`, `previousDigest`, reading the whole chain), empty folders (`emptyFolders`) in collect, the writer, extract and append, symbolic links inside the tree (`links`), the metadata a faithful restore needs (`EntryMetadata`, hard links), and `lysis rename`, `lysis remove` and `extract --as`, with their scenarios first. Delta manifests change the reader's open path, so they come before step 7's signatures.
 10. A `lysis stats` report on a sample folder, to replace the rough table above with measured numbers.
 
 ## Sources
