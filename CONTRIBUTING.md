@@ -16,7 +16,7 @@ Run both:
 ```bash
 cargo test --lib --bins          # unit tests
 cargo test --test bdd            # acceptance tests
-cargo test --test properties     # property tests
+cargo test --test properties --test archive_properties  # property tests
 ```
 
 CI runs both on Linux (static musl) and Windows (static CRT), plus `cargo fmt`
@@ -28,7 +28,9 @@ isn't ready for review.
 Every archive is untrusted input, so the code that reads one gets two more
 kinds of test:
 
-- **Property tests** in `crates/lysis/tests/properties.rs`
+- **Property tests** in `crates/lysis/tests/properties.rs` and
+  `crates/lysis/tests/archive_properties.rs` (compressed files, any mix of
+  excluded codecs, appends and damage)
   ([proptest](https://crates.io/crates/proptest)), over generated archives
   that use every manifest field (several parts, codecs with parameters, prep
   steps, restored digests, chunking, times, modes):
@@ -57,6 +59,10 @@ kinds of test:
   - `sealed_chain`: the input becomes the three manifests of a valid archive
     with every trailer recomputed, so the chain check sees damaged older
     manifests and links;
+  - `extract`: open with the archive reader, verify and extract every file;
+    what extracts must match its content digest;
+  - `decode`: the input becomes a zstd, xz or stored payload with honest or
+    lying parameters; decoding must never write more than the recorded size;
   - `paths`: an accepted path must stay under the extraction directory.
 
   CI runs each target for 60 seconds with overflow checks and debug

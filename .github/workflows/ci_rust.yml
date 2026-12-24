@@ -66,7 +66,9 @@ jobs:
       - name: Acceptance tests (BDD)
         run: cargo test --workspace --target ${{ matrix.target }} --test bdd
       - name: Property tests (proptest)
-        run: cargo test -p lysis --target ${{ matrix.target }} --test properties
+        run: >-
+          cargo test -p lysis --target ${{ matrix.target }}
+          --test properties --test archive_properties
       - name: DER cross-check (openssl asn1parse)
         env:
           LYSIS_REQUIRE_OPENSSL: ${{ matrix.require_openssl }}
@@ -138,6 +140,10 @@ jobs:
             seeds: seeds/trailers
           - target: sealed_chain
             seeds: seeds/chains
+          - target: extract
+            seeds: seeds/archives
+          - target: decode
+            seeds: seeds/payloads
           - target: paths
             seeds: seeds/paths
     defaults:

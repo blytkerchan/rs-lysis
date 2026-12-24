@@ -10,10 +10,13 @@
 
 #![cfg_attr(coverage_nightly, feature(coverage_attribute))]
 
+pub mod archive;
+pub mod codec;
 pub mod container;
 pub mod error;
 pub mod format;
 pub mod hash;
+pub mod limits;
 
 /// The DER crate the format types are built on, so callers (and the fuzz
 /// targets) encode and decode with the same version.
