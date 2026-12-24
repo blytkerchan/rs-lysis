@@ -410,7 +410,7 @@ pub fn check_decodable(info: &CodecInfo, limits: &ReaderLimits) -> Result<()> {
 /// doesn't know. The reader resolves a plugin step against the chain's
 /// table before it gets here, to name the plugin.
 pub fn builtin_of(info: &CodecInfo) -> Result<Codec> {
-    match info.codec {
+    match &info.codec {
         StepId::Plugin(i) => {
             if info.implementation.is_some() {
                 return format_err("a plugin codec's blob names an implementation");
@@ -419,16 +419,18 @@ pub fn builtin_of(info: &CodecInfo) -> Result<Codec> {
                 "a plugin codec (plugin step {i})"
             )))
         }
+        StepId::Other(_) => Err(crate::steps::other_refusal(crate::steps::Role::Codec)),
         StepId::Builtin(v) => {
             let Some(codec) = info.codec.codec() else {
-                return Err(crate::steps::builtin_refusal(crate::steps::Role::Codec, v));
+                return Err(crate::steps::builtin_refusal(crate::steps::Role::Codec, *v));
             };
-            if info.implementation.is_none() {
+            let Some(s) = &info.implementation else {
                 return format_err(format!(
                     "a {} blob doesn't name its implementation",
                     name(codec)
                 ));
-            }
+            };
+            crate::steps::check_impl(s, "a codec's implementation")?;
             Ok(codec)
         }
     }

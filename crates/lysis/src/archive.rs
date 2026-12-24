@@ -191,14 +191,18 @@ pub struct ArchiveWriter<F: Read + Write + Seek> {
 trait Sink {
     fn has_content(&self, d: &Digest) -> bool;
     fn has_blob(&self, d: &Digest) -> bool;
+    fn check_reuse(&mut self, d: &Digest, content: bool) -> Result<()>;
     fn write_blob(&mut self, key: Digest, info: CodecInfo, size: u64, p: &mut File) -> Result<u64>;
     fn add_content(&mut self, c: Content) -> Result<()>;
     fn add_file(&mut self, f: FileEntry) -> Result<()>;
 }
 
-impl<W: Write + Seek> Sink for ContainerWriter<W> {
+impl<W: Read + Write + Seek> Sink for ContainerWriter<W> {
     fn has_content(&self, d: &Digest) -> bool {
         Self::has_content(self, d)
+    }
+    fn check_reuse(&mut self, d: &Digest, content: bool) -> Result<()> {
+        Self::check_reuse(self, d, content)
     }
     fn has_blob(&self, d: &Digest) -> bool {
         Self::has_blob(self, d)
@@ -429,8 +433,10 @@ impl WriterCore {
         let hash = self.opts.hash;
         let (digest, size) = hash_reader(hash, &mut open()?)?;
         let outcome = if sink.has_content(&digest) {
+            sink.check_reuse(&digest, true)?;
             Outcome::Found
         } else if size > 0 && sink.has_blob(&digest) {
+            sink.check_reuse(&digest, false)?;
             sink.add_content(Content {
                 original_digest: digest.clone(),
                 original_size: size,
@@ -646,32 +652,30 @@ impl<R: Read + Seek> Source for ContainerReader<R> {
     }
 }
 
-fn describe_codec(src: &mut dyn Source, codec: StepId) -> String {
-    match codec {
+fn describe_codec(src: &mut dyn Source, codec: &StepId) -> Result<String> {
+    Ok(match codec {
         StepId::Builtin(v) => codec
             .codec()
             .map_or_else(|| format!("codec {v}"), |c| codec::name(c).to_owned()),
-        StepId::Plugin(i) => src
-            .transforms()
-            .ok()
-            .and_then(|t| usize::try_from(i).ok().and_then(|i| t.get(i)))
-            .map_or_else(
-                || format!("plugin step {i}"),
-                |t| format!("{} format {}", t.id, t.format_version),
-            ),
-    }
+        StepId::Plugin(i) => {
+            let t = steps::resolve(src.transforms()?, *i, Role::Codec)?;
+            format!("{} format {}", t.id, t.format_version)
+        }
+        StepId::Other(_) => "an unknown codec".to_owned(),
+    })
 }
 
 /// Refuse a step this version can't run, by its id: a plugin step is looked
 /// up in the chain's table first, so a bad index or role is reported as
 /// damage and a good one names the plugin it needs.
-fn refuse_step(src: &mut dyn Source, id: StepId, role: Role) -> Error {
+fn refuse_step(src: &mut dyn Source, id: &StepId, role: Role) -> Error {
     match id {
-        StepId::Builtin(v) => steps::builtin_refusal(role, v),
+        StepId::Builtin(v) => steps::builtin_refusal(role, *v),
         StepId::Plugin(i) => match src.transforms() {
-            Ok(table) => steps::plugin_refusal(table, i, role),
+            Ok(table) => steps::plugin_refusal(table, *i, role),
             Err(e) => e,
         },
+        StepId::Other(_) => steps::other_refusal(role),
     }
 }
 
@@ -709,12 +713,13 @@ fn restore(
     let content = content_of(src.manifest(), digest)
         .ok_or_else(|| Error::Usage("no such content in the archive".into()))?
         .clone();
-    // This version runs no prep step. Damage in any step is reported
-    // first; otherwise the step undone first (the last) names what it needs.
+    // This version runs no prep step. Damage in any step, or a failure to
+    // read the table, is reported first; otherwise the step undone first
+    // (the last) names what it needs.
     let mut refusal = None;
     for step in content.prep.iter().rev() {
-        let e = refuse_step(src, step.kind, Role::Prep);
-        if matches!(e, Error::Format(_) | Error::DigestMismatch(_)) {
+        let e = refuse_step(src, &step.kind, Role::Prep);
+        if !matches!(e, Error::NeedsPlugin(_) | Error::Unsupported(_)) {
             return Err(e);
         }
         refusal.get_or_insert(e);
@@ -729,7 +734,7 @@ fn restore(
             if info.codec.implementation.is_some() {
                 return format_err("a plugin codec's blob names an implementation");
             }
-            return Err(refuse_step(src, info.codec.codec, Role::Codec));
+            return Err(refuse_step(src, &info.codec.codec, Role::Codec));
         }
         codec::check_decodable(&info.codec, limits)?;
         total = total
@@ -869,7 +874,11 @@ impl<R: Read + Seek> ArchiveReader<R> {
     /// How `list` names a part's codec: a built-in's name, or a plugin
     /// step's id and format version from the chain's table. A value or
     /// index this version can't resolve is named as it stands.
-    pub fn codec_name(&mut self, codec: StepId) -> String {
+    ///
+    /// # Errors
+    /// If the chain's table can't be read, or a plugin step's index or role
+    /// is damaged.
+    pub fn codec_name(&mut self, codec: &StepId) -> Result<String> {
         describe_codec(&mut self.inner, codec)
     }
 
@@ -1308,8 +1317,8 @@ mod tests {
             );
             let mut prepped = plain(Digest::of(HashAlgorithm::Sha2_256, b"hello"), 5);
             prepped.prep = vec![crate::format::PrepStep {
-                kind: StepId::Builtin(1),
-                implementation: Some("preflate-rs 0.7.6".into()),
+                kind: StepId::Builtin(9),
+                implementation: Some("someday 1.0".into()),
                 reversible: true,
                 output_size: 5,
                 params: None,
@@ -1322,7 +1331,7 @@ mod tests {
         assert!(err("short").contains("add up to more than its size"));
         assert!(err("repeated").contains("add up to more than its size"));
         assert!(err("digest").contains("a restored file"));
-        assert!(err("prep").contains("preflate is the lysis-preflate plugin"));
+        assert!(err("prep").contains("needs a newer lysis: the built-in prep value 9"));
         assert!(err("none").contains("no file"));
         assert!(open(&bytes).verify().is_err());
         let mut r = open(&bytes);

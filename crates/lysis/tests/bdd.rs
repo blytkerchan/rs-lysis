@@ -43,6 +43,9 @@ struct LibWorld {
 struct Group {
     table: Option<Vec<TransformUse>>,
     files: Vec<CraftedFile>,
+    /// Same-length byte changes to the group's blob records, made after
+    /// they are written, for what no writer writes.
+    patches: Vec<([u8; 4], [u8; 4])>,
 }
 
 #[derive(Clone, Debug)]
@@ -1095,7 +1098,14 @@ fn craft(world: &mut LibWorld) {
             })
             .expect("file");
         }
-        let bytes = w.finish().expect("finish").into_inner();
+        let mut bytes = w.finish().expect("finish").into_inner();
+        for (from, to) in &g.patches {
+            let at = bytes
+                .windows(4)
+                .rposition(|w| w == from)
+                .expect("the bytes to patch");
+            bytes[at..at + 4].copy_from_slice(to);
+        }
         let r = ContainerReader::open(Cursor::new(bytes.clone())).expect("open");
         let offset = r.manifest_offset();
         let hash = r.header().digest_algorithm;
@@ -1144,7 +1154,7 @@ fn payload(path: &str) -> Vec<u8> {
     format!("the bytes of {path}").into_bytes()
 }
 
-fn list_step(world: &mut LibWorld, id: &str, format: u32, implementation: String) {
+fn list_step(world: &mut LibWorld, id: &str, format: u64, implementation: String) {
     group(world)
         .table
         .get_or_insert_with(Vec::new)
@@ -1185,12 +1195,21 @@ fn crafted_append(world: &mut LibWorld) {
 
 #[given(expr = "its {string} is a blob with the built-in codec value {int}")]
 fn crafted_builtin(world: &mut LibWorld, path: String, value: u32) {
+    // No writer writes a reserved value, so a reserved one is written as
+    // 127 and changed in the blob record afterwards (see `craft`).
     let codec = CodecInfo {
-        codec: StepId::Builtin(value),
+        codec: StepId::Builtin(if value < 5 { 127 } else { value }),
         implementation: Some("someday 1.0".into()),
         params: None,
     };
     add_crafted(world, path.clone(), &payload(&path), codec);
+    if value < 5 {
+        let v = u8::try_from(value).expect("small");
+        group(world)
+            .patches
+            .push(([0x0a, 0x01, 0x7f, 0x0c], [0x0a, 0x01, v, 0x0c]));
+        craft(world);
+    }
 }
 
 #[given(expr = "its {string} is a stored blob holding {string}")]
@@ -1198,14 +1217,32 @@ fn crafted_stored(world: &mut LibWorld, path: String, data: String) {
     add_crafted(world, path, data.as_bytes(), stored());
 }
 
-#[given(expr = "its {string} is a stored blob that names no implementation")]
-fn crafted_no_impl(world: &mut LibWorld, path: String) {
+#[when(expr = "I try to store {string} as a {word} blob that names {word} implementation")]
+fn try_store_impl(world: &mut LibWorld, data: String, kind: String, which: String) {
+    let w = world.writer.as_mut().expect("no archive open");
     let codec = CodecInfo {
-        codec: Codec::Stored.into(),
-        implementation: None,
+        codec: if kind == "plugin" {
+            StepId::Plugin(0)
+        } else {
+            Codec::Stored.into()
+        },
+        implementation: match which.as_str() {
+            "no" => None,
+            "an" => Some("lysis-x 1".into()),
+            _ => Some("e".repeat(129)),
+        },
         params: None,
     };
-    add_crafted(world, path.clone(), &payload(&path), codec);
+    let key = Digest::of(w.hash(), data.as_bytes());
+    world.error = w
+        .write_blob(
+            key,
+            codec,
+            data.len() as u64,
+            &mut Cursor::new(data.into_bytes()),
+        )
+        .err()
+        .map(|e| e.to_string());
 }
 
 #[given(expr = "its {string} is a blob made by plugin step {int}")]
@@ -1222,16 +1259,23 @@ fn crafted_plugin(world: &mut LibWorld, path: String, index: u64) {
     expr = "its {string} is a blob made by plugin step {int} that also names an implementation"
 )]
 fn crafted_plugin_impl(world: &mut LibWorld, path: String, index: u64) {
+    // No writer writes this, so a built-in 127 with an implementation is
+    // written and its id changed to the index afterwards (see `craft`).
     let codec = CodecInfo {
-        codec: StepId::Plugin(index),
+        codec: StepId::Builtin(127),
         implementation: Some("lysis-openzl 0.1.0".into()),
         params: None,
     };
     add_crafted(world, path.clone(), &payload(&path), codec);
+    let i = u8::try_from(index).expect("small");
+    group(world)
+        .patches
+        .push(([0x0a, 0x01, 0x7f, 0x0c], [0x02, 0x01, i, 0x0c]));
+    craft(world);
 }
 
 #[given(expr = "its table lists the plugin step {string} in format {int} by {string}")]
-fn crafted_table(world: &mut LibWorld, id: String, format: u32, implementation: String) {
+fn crafted_table(world: &mut LibWorld, id: String, format: u64, implementation: String) {
     list_step(world, &id, format, implementation);
 }
 
@@ -1254,6 +1298,33 @@ fn crafted_prep_builtin(world: &mut LibWorld, path: String, value: u32) {
         StepId::Builtin(value),
         Some("preflate-rs 0.7.6".into()),
     );
+}
+
+#[given(expr = "its {string} is a stored blob prepped by a step of an unknown kind")]
+fn crafted_prep_other(world: &mut LibWorld, path: String) {
+    let other = lysis::der::asn1::Any::new(
+        lysis::der::Tag::ContextSpecific {
+            constructed: false,
+            number: lysis::der::TagNumber(0),
+        },
+        [0x77],
+    )
+    .expect("any");
+    prep_with(world, path, StepId::Other(other), None);
+}
+
+#[given(expr = "its {string} is a blob made by a codec of an unknown kind")]
+fn crafted_codec_other(world: &mut LibWorld, path: String) {
+    let codec = CodecInfo {
+        codec: StepId::Builtin(127),
+        implementation: Some("someday 1.0".into()),
+        params: None,
+    };
+    add_crafted(world, path.clone(), &payload(&path), codec);
+    group(world)
+        .patches
+        .push(([0x0a, 0x01, 0x7f, 0x0c], [0x80, 0x01, 0x7f, 0x0c]));
+    craft(world);
 }
 
 #[given(expr = "its {string} is a stored blob prepped by plugin step {int}")]
@@ -1304,7 +1375,48 @@ fn list_names(world: &mut LibWorld, path: String, want: String) {
         .expect("listed")
         .clone();
     let parts = r.parts(&entry).expect("parts");
-    assert_eq!(r.codec_name(parts[0].codec.codec), want);
+    assert_eq!(r.codec_name(&parts[0].codec.codec).expect("named"), want);
+}
+
+#[then(expr = "listing {string} fails, saying {string}")]
+fn list_fails(world: &mut LibWorld, path: String, want: String) {
+    let mut r = reader(world);
+    let entry = r
+        .entries()
+        .iter()
+        .find(|e| e.path == path)
+        .expect("listed")
+        .clone();
+    let parts = r.parts(&entry).expect("parts");
+    let err = r.codec_name(&parts[0].codec.codec).expect_err("refused");
+    contains(&err.to_string(), &want);
+}
+
+#[when(expr = "I try to append {string} holding the bytes of the crafted {string}")]
+fn append_crafted_bytes(world: &mut LibWorld, path: String, other: String) {
+    let data = world
+        .crafted
+        .iter()
+        .flat_map(|g| &g.files)
+        .find(|f| f.path == other)
+        .expect("crafted file")
+        .data
+        .clone();
+    let mut w = ArchiveWriter::append(Cursor::new(world.archive.clone()), Options::default())
+        .expect("append");
+    match w.add_reader(&path, &mut &data[..], FileMeta::default()) {
+        Ok(()) => {
+            let (c, _) = w.finish().expect("finish");
+            world.archive = c.into_inner();
+            world.error = None;
+        }
+        Err(e) => world.error = Some(e.to_string()),
+    }
+}
+
+#[then("the append succeeds")]
+fn append_succeeds(world: &mut LibWorld) {
+    assert!(world.error.is_none(), "{:?}", world.error);
 }
 
 #[then("the manifest has no table of plugin steps")]

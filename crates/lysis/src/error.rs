@@ -41,6 +41,24 @@ impl fmt::Display for Error {
     }
 }
 
+impl Error {
+    /// The same error again, for a result that is kept and handed out more
+    /// than once. An I/O error keeps its kind and message.
+    #[must_use]
+    pub fn again(&self) -> Self {
+        match self {
+            Self::Io(e) => Self::Io(std::io::Error::new(e.kind(), e.to_string())),
+            Self::Der(e) => Self::Der(*e),
+            Self::Format(m) => Self::Format(m.clone()),
+            Self::Unsupported(m) => Self::Unsupported(m.clone()),
+            Self::DigestMismatch(m) => Self::DigestMismatch(m.clone()),
+            Self::Usage(m) => Self::Usage(m.clone()),
+            Self::Limit(m) => Self::Limit(m.clone()),
+            Self::NeedsPlugin(m) => Self::NeedsPlugin(m.clone()),
+        }
+    }
+}
+
 impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
@@ -103,5 +121,17 @@ mod tests {
             "needs a plugin: p"
         );
         assert!(format_err::<()>("m").is_err());
+        for e in [
+            io,
+            d,
+            f,
+            Error::Unsupported("y".into()),
+            Error::DigestMismatch("z".into()),
+            Error::Usage("u".into()),
+            Error::Limit("l".into()),
+            Error::NeedsPlugin("p".into()),
+        ] {
+            assert_eq!(e.again().to_string(), e.to_string());
+        }
     }
 }

@@ -12,8 +12,8 @@ use der::asn1::ObjectIdentifier;
 
 use crate::error::{Error, Result, format_err};
 use crate::format::{
-    CODEC_CMIX_RESERVED, CODEC_OPENZL_RESERVED, Content, ID_LYSIS_PLUGIN, PREP_RESERVED, StepId,
-    TransformUse,
+    CODEC_CMIX_RESERVED, CODEC_OPENZL_RESERVED, Content, ID_LYSIS_PLUGIN, ID_VLINDER,
+    PREP_RESERVED, StepId, TransformUse,
 };
 
 /// The most octets an `impl` string may have.
@@ -48,8 +48,14 @@ impl Role {
 /// its plugin's codec and prep arcs.
 pub fn role_of(id: &ObjectIdentifier) -> Result<Option<Role>> {
     let base: Vec<u32> = ID_LYSIS_PLUGIN.arcs().collect();
+    let vlinder: Vec<u32> = ID_VLINDER.arcs().collect();
     let arcs: Vec<u32> = id.arcs().collect();
     if !arcs.starts_with(&base) {
+        if arcs.starts_with(&vlinder) {
+            return format_err(format!(
+                "the plugin step {id} is under Vlinder's arc but not under its plugins"
+            ));
+        }
         return Ok(None);
     }
     match arcs.get(base.len() + 1..) {
@@ -101,15 +107,32 @@ pub fn check_table(table: Option<&[TransformUse]>) -> Result<()> {
     Ok(())
 }
 
-/// Join the tables of a chain, oldest manifest first, into the one table
-/// that indexes count in.
+/// Check a running count of plugin steps against `max-plugin-steps`, so a
+/// walk stops as soon as the chain lists too many.
 ///
 /// # Errors
-/// [`Error::Format`] when an entry appears twice, in one manifest or two.
-pub fn join_tables(tables: Vec<Vec<TransformUse>>) -> Result<Vec<TransformUse>> {
+/// [`Error::Limit`] when `count` is above `max`.
+pub fn check_count(count: u64, max: u64) -> Result<()> {
+    if count > max {
+        return Err(Error::Limit(format!(
+            "the archive lists {count} plugin steps, above max-plugin-steps {max}"
+        )));
+    }
+    Ok(())
+}
+
+/// Join the tables of a chain, oldest manifest first, into the one table
+/// that indexes count in, of at most `max` entries (`max-plugin-steps`).
+///
+/// # Errors
+/// [`Error::Limit`] past `max` entries, [`Error::Format`] when an entry
+/// appears twice, in one manifest or two.
+pub fn join_tables(tables: Vec<Vec<TransformUse>>, max: u64) -> Result<Vec<TransformUse>> {
+    check_count(tables.iter().map(|t| t.len() as u64).sum(), max)?;
+    let mut seen = std::collections::BTreeSet::new();
     let mut all: Vec<TransformUse> = Vec::new();
     for t in tables.into_iter().flatten() {
-        if all.contains(&t) {
+        if !seen.insert((t.id, t.format_version, t.implementation.clone())) {
             return format_err(format!(
                 "the archive lists the same plugin step twice: format {} of {}",
                 t.format_version, t.id
@@ -139,7 +162,7 @@ pub fn check_content_prep(c: &Content) -> std::result::Result<(), String> {
         }
     }
     for step in &c.prep {
-        match (step.kind, &step.implementation) {
+        match (&step.kind, &step.implementation) {
             (StepId::Builtin(_), None) => {
                 return Err("a built-in prep step must name its implementation".into());
             }
@@ -149,7 +172,51 @@ pub fn check_content_prep(c: &Content) -> std::result::Result<(), String> {
             (StepId::Builtin(_), Some(s)) => {
                 check_impl(s, "a prep step's implementation").map_err(|e| e.to_string())?;
             }
-            (StepId::Plugin(_), None) => {}
+            (StepId::Plugin(_), None) | (StepId::Other(_), _) => {}
+        }
+    }
+    Ok(())
+}
+
+/// What a writer refuses in a blob's codec: a reserved built-in value, a
+/// built-in without a valid `impl`, or a plugin step with one; the reader
+/// would refuse each as damage.
+///
+/// # Errors
+/// [`Error::Usage`] naming the rule.
+pub fn check_written_codec(c: &crate::format::CodecInfo) -> Result<()> {
+    let usage = |e: Error| match e {
+        Error::Format(m) => Error::Usage(m),
+        e => e,
+    };
+    match (&c.codec, &c.implementation) {
+        (StepId::Builtin(v @ (CODEC_OPENZL_RESERVED | CODEC_CMIX_RESERVED)), _) => {
+            Err(usage(builtin_refusal(Role::Codec, *v)))
+        }
+        (StepId::Builtin(_), None) => Err(Error::Usage(
+            "a built-in codec must name its implementation".into(),
+        )),
+        (StepId::Builtin(_), Some(s)) => check_impl(s, "a codec's implementation").map_err(usage),
+        (StepId::Plugin(_), Some(_)) => Err(Error::Usage(
+            "a plugin codec's blob must not name an implementation".into(),
+        )),
+        (StepId::Plugin(_), None) | (StepId::Other(_), _) => Ok(()),
+    }
+}
+
+/// What a writer refuses in a content's prep steps beyond
+/// [`check_content_prep`]: a reserved built-in value.
+///
+/// # Errors
+/// [`Error::Usage`] naming the value.
+pub fn check_written_prep(c: &Content) -> Result<()> {
+    for step in &c.prep {
+        if let StepId::Builtin(v) = step.kind
+            && PREP_RESERVED.contains(&v)
+        {
+            return Err(Error::Usage(format!(
+                "the built-in prep value {v} is reserved and never written"
+            )));
         }
     }
     Ok(())
@@ -185,36 +252,54 @@ pub fn builtin_refusal(role: Role, value: u32) -> Error {
     }
 }
 
-/// Look up a plugin step, as `role`, in the chain's table, and say why it
-/// can't run: the index must be inside the table and the entry's role must
-/// be `role`, or the archive is damaged; otherwise it needs a plugin.
-#[must_use]
-pub fn plugin_refusal(table: &[TransformUse], index: u64, role: Role) -> Error {
+/// Look up a plugin step, as `role`, in the chain's table: the index must
+/// be inside the table and, under Vlinder's plugin arc, the entry's role
+/// must be `role`.
+///
+/// # Errors
+/// [`Error::Format`] when either check fails: the archive is damaged.
+pub fn resolve(table: &[TransformUse], index: u64, role: Role) -> Result<&TransformUse> {
     let Some(t) = usize::try_from(index).ok().and_then(|i| table.get(i)) else {
-        return Error::Format(format!(
+        return Err(Error::Format(format!(
             "a {} refers to plugin step {index}, but the archive lists {}",
             match role {
                 Role::Codec => "blob",
                 Role::Prep => "prep step",
             },
             table.len()
-        ));
+        )));
     };
-    match role_of(&t.id) {
-        Err(e) => return e,
-        Ok(Some(r)) if r != role => {
-            return Error::Format(format!(
-                "the plugin step {} is {}, not {}",
-                t.id,
-                r.name(),
-                role.name()
-            ));
-        }
-        Ok(_) => {}
+    match role_of(&t.id)? {
+        Some(r) if r != role => format_err(format!(
+            "the plugin step {} is {}, not {}",
+            t.id,
+            r.name(),
+            role.name()
+        )),
+        _ => Ok(t),
     }
-    Error::NeedsPlugin(format!(
-        "one that reads format {} of {} (written by {})",
-        t.format_version, t.id, t.implementation
+}
+
+/// Say why a plugin step can't run: a damaged index or role (see
+/// [`resolve`]), or else that it needs a plugin, named by its id and format
+/// version, with the `impl` the archive gives for who wrote it.
+#[must_use]
+pub fn plugin_refusal(table: &[TransformUse], index: u64, role: Role) -> Error {
+    match resolve(table, index, role) {
+        Err(e) => e,
+        Ok(t) => Error::NeedsPlugin(format!(
+            "one that reads format {} of {} (the archive says it was written by {})",
+            t.format_version, t.id, t.implementation
+        )),
+    }
+}
+
+/// Refuse a step id of a kind this version doesn't know.
+#[must_use]
+pub fn other_refusal(role: Role) -> Error {
+    Error::Unsupported(format!(
+        "{} of a kind this version doesn't know",
+        role.name()
     ))
 }
 
@@ -229,7 +314,7 @@ mod tests {
         s.parse().expect("oid")
     }
 
-    fn entry(id: &str, v: u32) -> TransformUse {
+    fn entry(id: &str, v: u64) -> TransformUse {
         TransformUse {
             id: oid(id),
             format_version: v,
@@ -248,7 +333,11 @@ mod tests {
             Some(Role::Prep)
         );
         assert_eq!(role_of(&oid("1.3.6.1.4.1.99999.1.1")).expect("ok"), None);
+        assert_eq!(role_of(&oid("1.3.6.1.4.1.4997.1.1")).expect("ok"), None);
         for bad in [
+            "1.3.6.1.4.1.49974",
+            "1.3.6.1.4.1.49974.0.1.1",
+            "1.3.6.1.4.1.49974.1.0.1.0.1",
             "1.3.6.1.4.1.49974.1.0.1.2",
             "1.3.6.1.4.1.49974.1.0.1.2.1",
             "1.3.6.1.4.1.49974.1.0.1.2.1.1",
@@ -282,12 +371,19 @@ mod tests {
         assert!(check_table(Some(&[bad])).is_err());
         let other = entry("1.3.6.1.4.1.49974.1.0.1.2.2.1.1", 2);
         assert_eq!(
-            join_tables(vec![vec![good.clone()], vec![], vec![other.clone()]])
+            join_tables(vec![vec![good.clone()], vec![], vec![other.clone()]], 2)
                 .expect("ok")
                 .len(),
             2
         );
-        assert!(join_tables(vec![vec![good.clone()], vec![good]]).is_err());
+        assert!(matches!(
+            join_tables(vec![vec![good.clone()], vec![other]], 1),
+            Err(Error::Limit(_))
+        ));
+        assert!(matches!(
+            join_tables(vec![vec![good.clone()], vec![good]], 2),
+            Err(Error::Format(_))
+        ));
     }
 
     fn content(prep: Vec<PrepStep>, prepped: Option<u64>) -> Content {
@@ -328,6 +424,64 @@ mod tests {
         assert!(check_content_prep(&content(vec![b], Some(5))).is_err());
         let b = step(StepId::Builtin(1), Some("tab\there"), 5);
         assert!(check_content_prep(&content(vec![b], Some(5))).is_err());
+    }
+
+    #[test]
+    fn writers_refuse_what_readers_would() {
+        use crate::format::CodecInfo;
+        let info = |codec, implementation: Option<&str>| CodecInfo {
+            codec,
+            implementation: implementation.map(Into::into),
+            params: None,
+        };
+        let ok = [
+            info(StepId::Builtin(0), Some("lysis 1")),
+            info(StepId::Builtin(9), Some("someday 1")),
+            info(StepId::Plugin(0), None),
+            info(
+                StepId::Other(der::asn1::Any::new(der::Tag::Null, []).expect("any")),
+                None,
+            ),
+        ];
+        for c in &ok {
+            check_written_codec(c).expect("written");
+        }
+        for c in [
+            info(StepId::Builtin(3), Some("openzl 0.2")),
+            info(StepId::Builtin(4), Some("cmix 1")),
+            info(StepId::Builtin(0), None),
+            info(StepId::Builtin(0), Some("")),
+            info(StepId::Plugin(0), Some("x 1")),
+        ] {
+            assert!(
+                matches!(check_written_codec(&c), Err(Error::Usage(_))),
+                "{c:?}"
+            );
+        }
+        assert!(
+            check_written_prep(&content(
+                vec![step(StepId::Builtin(9), Some("p"), 1)],
+                Some(1)
+            ))
+            .is_ok()
+        );
+        assert!(
+            check_written_prep(&content(vec![step(StepId::Plugin(0), None, 1)], Some(1))).is_ok()
+        );
+        for v in 1..=3 {
+            assert!(
+                check_written_prep(&content(
+                    vec![step(StepId::Builtin(v), Some("p"), 1)],
+                    Some(1)
+                ))
+                .is_err()
+            );
+        }
+        assert!(check_count(3, 3).is_ok());
+        assert!(matches!(check_count(4, 3), Err(Error::Limit(_))));
+        assert!(matches!(other_refusal(Role::Prep), Error::Unsupported(_)));
+        let other = StepId::Other(der::asn1::Any::new(der::Tag::Null, []).expect("any"));
+        assert!(check_content_prep(&content(vec![step(other, Some("p"), 1)], Some(1))).is_ok());
     }
 
     #[test]

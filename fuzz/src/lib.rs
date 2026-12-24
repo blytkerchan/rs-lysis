@@ -177,6 +177,9 @@ fn chain_base() -> &'static Vec<Vec<u8>> {
 pub fn sealed_chain(data: &[u8]) {
     if let Some(archive) = chain_archive(data) {
         open_archive(&archive);
+        // And what extract, verify and list do with it, past every digest:
+        // the refusals of plugin steps over the whole chain's table.
+        extract(&archive);
     }
 }
 
@@ -287,10 +290,11 @@ pub fn extract(data: &[u8]) {
         // What `lysis list` reads: never decodes, so never over a limit.
         if let Ok(parts) = r.parts(e) {
             for p in &parts {
-                assert!(
-                    !r.codec_name(p.codec.codec).is_empty(),
-                    "every codec has a name"
-                );
+                if let Ok(name) = r.codec_name(&p.codec.codec) {
+                    assert!(!name.is_empty(), "every codec has a name");
+                } else {
+                    assert!(!verified, "verify passed but {:?} can't be listed", e.path);
+                }
             }
             let listed: u64 = parts.iter().map(|p| p.decoded_size).sum();
             if verified {

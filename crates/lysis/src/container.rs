@@ -10,7 +10,7 @@ use der::{Decode, Encode, Reader, SliceReader, Tag};
 use crate::error::{Error, Result, format_err};
 use crate::format::{
     ArchiveHeader, BlobLocation, Codec, CodecInfo, Content, Digest, FileEntry, ID_LYSIS_ARCHIVE,
-    Manifest, RecordKind, Trailer, TransformUse, encode_length, encode_record, wrap_record,
+    Manifest, RecordKind, StepId, Trailer, TransformUse, encode_length, encode_record, wrap_record,
 };
 use crate::hash::HashAlgorithm;
 
@@ -490,8 +490,11 @@ struct ReaderState {
     max_records: usize,
     max_blob_prefix: u64,
     /// The plugin steps of the whole chain, oldest manifest's first, read
-    /// the first time a plugin step is looked up.
-    chain_table: Option<Vec<TransformUse>>,
+    /// the first time a plugin step is looked up; a failed read is kept
+    /// too, so it isn't repeated for every step.
+    chain_table: Option<Result<Vec<TransformUse>>>,
+    /// Most entries the chain's table may have.
+    max_plugin_steps: u64,
 }
 
 impl ReaderState {
@@ -566,6 +569,7 @@ impl ReaderState {
             max_records: usize::try_from(limits.max_records).unwrap_or(usize::MAX),
             max_blob_prefix: limits.max_blob_prefix,
             chain_table: None,
+            max_plugin_steps: limits.max_plugin_steps,
         })
     }
 
@@ -575,38 +579,52 @@ impl ReaderState {
     /// trailer's digest and the header, and at most `max-records` of them.
     fn chain_table(&mut self, inner: &mut dyn ReadSeek) -> Result<&[TransformUse]> {
         if self.chain_table.is_none() {
-            let hash = self.header.digest_algorithm;
-            let mut tables = vec![self.manifest.transforms_used.clone().unwrap_or_default()];
-            let mut previous = self.manifest.previous;
-            let mut hi = self.manifest_offset;
-            while let Some(offset) = previous {
-                if tables.len() >= self.max_records {
-                    return format_err(format!("more than {} records", self.max_records));
-                }
-                let (hdr, len, digest) = check_previous(inner, offset, self.header_end, hi)?;
-                if len > self.max_manifest {
-                    return format_err("the manifest is too large");
-                }
-                inner.seek(SeekFrom::Start(offset + hdr))?;
-                let value = read_value(inner, len)?;
-                if record_digest(hash, RecordKind::Manifest, &value) != digest.bytes() {
-                    return Err(Error::DigestMismatch(format!("the manifest at {offset}")));
-                }
-                let m = Manifest::from_der(&value)?;
-                if m.header_digest != self.header_digest {
-                    return Err(Error::DigestMismatch(format!(
-                        "the header digest of the manifest at {offset}"
-                    )));
-                }
-                crate::steps::check_table(m.transforms_used.as_deref())?;
-                tables.push(m.transforms_used.unwrap_or_default());
-                previous = m.previous;
-                hi = offset;
-            }
-            tables.reverse();
-            self.chain_table = Some(crate::steps::join_tables(tables)?);
+            self.chain_table = Some(self.read_chain_table(inner));
         }
-        Ok(self.chain_table.as_deref().unwrap_or_default())
+        match self.chain_table.as_ref() {
+            Some(Ok(t)) => Ok(t),
+            Some(Err(e)) => Err(e.again()),
+            None => unreachable!("just read"),
+        }
+    }
+
+    fn read_chain_table(&self, inner: &mut dyn ReadSeek) -> Result<Vec<TransformUse>> {
+        let hash = self.header.digest_algorithm;
+        let newest = self.manifest.transforms_used.clone().unwrap_or_default();
+        let mut count = newest.len() as u64;
+        let mut tables = vec![newest];
+        let mut previous = self.manifest.previous;
+        let mut hi = self.manifest_offset;
+        while let Some(offset) = previous {
+            if tables.len() >= self.max_records {
+                return format_err(format!("more than {} records", self.max_records));
+            }
+            let (hdr, len, digest) = check_previous(inner, offset, self.header_end, hi)?;
+            digest.check(hash, "a trailer's manifest digest")?;
+            if len > self.max_manifest {
+                return format_err("the manifest is too large");
+            }
+            inner.seek(SeekFrom::Start(offset + hdr))?;
+            let value = read_value(inner, len)?;
+            if record_digest(hash, RecordKind::Manifest, &value) != digest.bytes() {
+                return Err(Error::DigestMismatch(format!("the manifest at {offset}")));
+            }
+            let m = Manifest::from_der(&value)?;
+            if m.header_digest != self.header_digest {
+                return Err(Error::DigestMismatch(format!(
+                    "the header digest of the manifest at {offset}"
+                )));
+            }
+            crate::steps::check_table(m.transforms_used.as_deref())?;
+            let table = m.transforms_used.unwrap_or_default();
+            count += table.len() as u64;
+            crate::steps::check_count(count, self.max_plugin_steps)?;
+            tables.push(table);
+            previous = m.previous;
+            hi = offset;
+        }
+        tables.reverse();
+        crate::steps::join_tables(tables, self.max_plugin_steps)
     }
 
     /// Walk every record and check the whole chain of manifests: the file is
@@ -629,6 +647,7 @@ impl ReaderState {
         let mut blobs: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
         let mut manifests: Vec<u64> = Vec::new();
         let mut tables: Vec<Vec<TransformUse>> = Vec::new();
+        let mut steps = 0u64;
         let mut offset = self.header_end;
         let mut records = 1usize;
         let mut last_was_group = false;
@@ -656,13 +675,11 @@ impl ReaderState {
                             ))
                         })?;
                     records += 1;
-                    tables.push(self.check_group(
-                        inner,
-                        (span, hdr),
-                        trailer,
-                        &blobs,
-                        manifests.last(),
-                    )?);
+                    let table =
+                        self.check_group(inner, (span, hdr), trailer, &blobs, manifests.last())?;
+                    steps += table.len() as u64;
+                    crate::steps::check_count(steps, self.max_plugin_steps)?;
+                    tables.push(table);
                     manifests.push(offset);
                     last_was_group = true;
                     offset = trailer.offset + trailer.len;
@@ -683,7 +700,7 @@ impl ReaderState {
         if manifests.last() != Some(&self.manifest_offset) || !last_was_group {
             return format_err("the archive doesn't end with the newest manifest and its trailer");
         }
-        crate::steps::join_tables(tables)?;
+        crate::steps::join_tables(tables, self.max_plugin_steps)?;
         Ok(manifests)
     }
 
@@ -1000,6 +1017,9 @@ struct WriterState {
     failed: bool,
     /// Largest manifest record this writer produces.
     max_manifest: u64,
+    /// For an append, what the reader knew of the archive (its lists moved
+    /// into the maps above), to resolve the plugin steps of what it reuses.
+    prior: Option<Box<ReaderState>>,
 }
 
 impl WriterState {
@@ -1033,6 +1053,7 @@ impl WriterState {
             files: BTreeMap::new(),
             failed: false,
             max_manifest: MAX_MANIFEST_RECORD,
+            prior: None,
         })
     }
 
@@ -1053,6 +1074,7 @@ impl WriterState {
         payload: &mut dyn ReadSeek,
     ) -> Result<u64> {
         self.usable()?;
+        crate::steps::check_written_codec(&codec)?;
         let key_hash = key.check_plain("the blob key")?;
         if self.has_blob(&key) {
             return Err(Error::Usage(
@@ -1120,6 +1142,7 @@ impl WriterState {
     fn add_content(&mut self, content: Content) -> Result<()> {
         self.usable()?;
         crate::steps::check_content_prep(&content).map_err(Error::Usage)?;
+        crate::steps::check_written_prep(&content)?;
         if content.parts.is_empty() && content.original_size != 0 {
             return Err(Error::Usage("a non-empty content needs parts".into()));
         }
@@ -1185,32 +1208,85 @@ impl WriterState {
         Ok(())
     }
 
-    fn for_append(reader: &ReaderState, pos: u64) -> Self {
-        let m = &reader.manifest;
+    fn for_append(mut reader: ReaderState, pos: u64) -> Self {
+        let m = Manifest {
+            blobs: std::mem::take(&mut reader.manifest.blobs),
+            contents: std::mem::take(&mut reader.manifest.contents),
+            files: std::mem::take(&mut reader.manifest.files),
+            ..reader.manifest.clone()
+        };
         Self {
             pos,
             hash: reader.header.digest_algorithm,
             header_digest: reader.header_digest.clone(),
             previous: Some(reader.manifest_offset),
             chunking: m.chunking.clone(),
-            blobs: m
-                .blobs
-                .iter()
-                .map(|b| (b.key.der_key(), b.clone()))
-                .collect(),
+            blobs: m.blobs.into_iter().map(|b| (b.key.der_key(), b)).collect(),
             contents: m
                 .contents
-                .iter()
-                .map(|c| (c.original_digest.der_key(), c.clone()))
+                .into_iter()
+                .map(|c| (c.original_digest.der_key(), c))
                 .collect(),
-            files: m
-                .files
-                .iter()
-                .map(|f| (f.path.clone(), f.clone()))
-                .collect(),
+            files: m.files.into_iter().map(|f| (f.path.clone(), f)).collect(),
             failed: false,
             max_manifest: MAX_MANIFEST_RECORD,
+            prior: Some(Box::new(reader)),
         }
+    }
+
+    /// Before an append reuses a content or a blob, resolve every plugin
+    /// step it names against the chain's table (an empty one for a new
+    /// archive), so the new file never points at a damaged index or role.
+    /// Built-in steps need no table. Leaves `inner` where it was.
+    fn check_reuse(&mut self, inner: &mut dyn ReadSeek, key: &Digest, content: bool) -> Result<()> {
+        let pos = inner.stream_position()?;
+        let r = self.resolve_reuse(inner, key, content);
+        inner.seek(SeekFrom::Start(pos))?;
+        r
+    }
+
+    fn resolve_reuse(
+        &mut self,
+        inner: &mut dyn ReadSeek,
+        key: &Digest,
+        content: bool,
+    ) -> Result<()> {
+        use crate::steps::{Role, resolve};
+        let (prep, parts) = if content {
+            let c = self
+                .contents
+                .get(&key.der_key())
+                .ok_or_else(|| Error::Usage("no such content in the archive".into()))?;
+            let prep: Vec<u64> = c
+                .prep
+                .iter()
+                .filter_map(|s| match s.kind {
+                    StepId::Plugin(i) => Some(i),
+                    _ => None,
+                })
+                .collect();
+            (prep, c.parts.clone())
+        } else {
+            (Vec::new(), vec![key.clone()])
+        };
+        let Some(prior) = self.prior.as_mut() else {
+            // A new archive has no table, so every index it holds dangles.
+            return match prep.first() {
+                Some(&i) => resolve(&[], i, Role::Prep).map(|_| ()),
+                None => Ok(()),
+            };
+        };
+        for i in prep {
+            resolve(prior.chain_table(inner)?, i, Role::Prep)?;
+        }
+        for part in &parts {
+            if prior.blob_index.contains_key(&part.der_key())
+                && let StepId::Plugin(i) = prior.blob_info(inner, part)?.codec.codec
+            {
+                resolve(prior.chain_table(inner)?, i, Role::Codec)?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1308,8 +1384,18 @@ impl<F: Read + Write + Seek> ContainerWriter<F> {
     pub fn append(mut file: F) -> Result<Self> {
         let reader = ReaderState::open(&mut file, &ReaderLimits::default())?;
         let pos = file.seek(SeekFrom::End(0))?;
-        let state = WriterState::for_append(&reader, pos);
+        let state = WriterState::for_append(reader, pos);
         Ok(Self { out: file, state })
+    }
+
+    /// Check, before reusing the content (`content`) or blob with this key,
+    /// that every plugin step it names resolves in the chain's table.
+    ///
+    /// # Errors
+    /// [`Error::Format`] for an index past the table or a role that doesn't
+    /// match, or if the archive can't be read.
+    pub fn check_reuse(&mut self, key: &Digest, content: bool) -> Result<()> {
+        self.state.check_reuse(&mut self.out, key, content)
     }
 }
 
@@ -1407,7 +1493,7 @@ mod tests {
     use der::asn1::GeneralizedTime;
 
     use super::*;
-    use crate::format::{Codec, VERSION_V1};
+    use crate::format::{Codec, StepId, VERSION_V1};
 
     fn header(hash: HashAlgorithm) -> ArchiveHeader {
         ArchiveHeader {
@@ -1832,6 +1918,88 @@ mod tests {
                 .to_string()
                 .contains("twice")
         );
+        // A failed read of the table is kept: the second call fails the same
+        // way without reading the chain again.
+        let first = chain.transforms().expect_err("twice").to_string();
+        assert_eq!(chain.transforms().expect_err("again").to_string(), first);
+
+        // max-plugin-steps bounds the table, while walking and in verify.
+        let steps_limit = |n| ReaderLimits {
+            max_plugin_steps: n,
+            ..ReaderLimits::default()
+        };
+        assert!(
+            walk(&second, &steps_limit(8))
+                .expect_err("steps")
+                .contains("max-plugin-steps")
+        );
+        assert!(
+            walk(&second, &steps_limit(1))
+                .expect_err("steps")
+                .contains("max-plugin-steps")
+        );
+        assert_eq!(walk(&second, &steps_limit(9)), Ok(9));
+        let mut r = ContainerReader::open_with_limits(Cursor::new(second.clone()), &steps_limit(8))
+            .expect("open");
+        assert!(
+            r.check_chain()
+                .expect_err("steps")
+                .to_string()
+                .contains("max-plugin-steps")
+        );
+
+        // An older trailer must use the header's hash.
+        let mut other_hash = second.clone();
+        let mut cur = Cursor::new(&second[..]);
+        let (hdr, len) = read_record_head_at(&mut cur, older, RecordKind::Manifest).expect("head");
+        let end = usize::try_from(older + hdr + len).expect("small");
+        let rec = &second[usize::try_from(older).expect("small")..end];
+        let trailer = Trailer::record(older, Digest::of(HashAlgorithm::Sha3_256, rec)).expect("t");
+        other_hash[end..end + trailer.len()].copy_from_slice(&trailer);
+        assert!(walk(&other_hash, &ReaderLimits::default()).is_err());
+    }
+
+    #[test]
+    fn a_new_archive_never_reuses_a_dangling_plugin_step() {
+        let mut w =
+            ContainerWriter::create(Cursor::new(Vec::new()), &header(HashAlgorithm::Sha2_256))
+                .expect("create");
+        let key = Digest::of(HashAlgorithm::Sha2_256, b"prepped");
+        w.write_blob(key.clone(), stored(), 7, &mut Cursor::new(b"prepped"))
+            .expect("blob");
+        w.add_content(Content {
+            original_digest: key.clone(),
+            original_size: 7,
+            prep: vec![crate::format::PrepStep {
+                kind: StepId::Plugin(0),
+                implementation: None,
+                reversible: true,
+                output_size: 7,
+                params: None,
+            }],
+            parts: vec![key.clone()],
+            restored_digest: None,
+            prepped_size: Some(7),
+        })
+        .expect("content");
+        assert!(w.check_reuse(&key, false).is_ok(), "a blob of its own");
+        let err = w.check_reuse(&key, true).expect_err("dangling").to_string();
+        assert!(err.contains("archive lists 0"), "{err}");
+        let other = Digest::of(HashAlgorithm::Sha2_256, b"other");
+        assert!(w.check_reuse(&other, true).is_err());
+        let plain = Digest::of(HashAlgorithm::Sha2_256, b"plain");
+        w.write_blob(plain.clone(), stored(), 5, &mut Cursor::new(b"plain"))
+            .expect("blob");
+        w.add_content(Content {
+            original_digest: plain.clone(),
+            original_size: 5,
+            prep: vec![],
+            parts: vec![plain.clone()],
+            restored_digest: None,
+            prepped_size: None,
+        })
+        .expect("content");
+        assert!(w.check_reuse(&plain, true).is_ok());
     }
 
     fn open_err(bytes: Vec<u8>) -> String {

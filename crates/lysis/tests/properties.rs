@@ -48,15 +48,15 @@ fn time(secs: u64) -> GeneralizedTime {
 
 /// An `impl` string for a built-in step; none for a plugin step, whose
 /// `impl` is in the manifest's table.
-fn impl_for(id: StepId, s: &str) -> Option<String> {
+fn impl_for(id: &StepId, s: &str) -> Option<String> {
     matches!(id, StepId::Builtin(_)).then(|| s.to_owned())
 }
 
-fn codec_info(codec: StepId) -> CodecInfo {
+fn codec_info(codec: &StepId) -> CodecInfo {
     CodecInfo {
-        codec,
+        codec: codec.clone(),
         implementation: impl_for(codec, "lysis"),
-        params: (codec != Codec::Stored).then(|| OctetString::new(vec![3, 22]).expect("params")),
+        params: (*codec != Codec::Stored).then(|| OctetString::new(vec![3, 22]).expect("params")),
     }
 }
 
@@ -80,10 +80,10 @@ fn entries(hash: HashAlgorithm, path: &str, spec: &FileSpec) -> (Content, FileEn
         prep: spec
             .prep
             .iter()
-            .map(|&(kind, reversible)| PrepStep {
-                kind,
+            .map(|(kind, reversible)| PrepStep {
+                kind: kind.clone(),
                 implementation: impl_for(kind, "preflate-rs 0.0.0"),
-                reversible,
+                reversible: *reversible,
                 output_size: spec.data.len() as u64,
                 params: None,
             })
@@ -95,9 +95,10 @@ fn entries(hash: HashAlgorithm, path: &str, spec: &FileSpec) -> (Content, FileEn
         },
         restored_digest: spec
             .prep
-            .filter(|&(_, reversible)| !reversible)
+            .as_ref()
+            .filter(|(_, reversible)| !reversible)
             .map(|_| original.clone()),
-        prepped_size: spec.prep.map(|_| spec.data.len() as u64),
+        prepped_size: spec.prep.as_ref().map(|_| spec.data.len() as u64),
     };
     let file = FileEntry {
         path: path.into(),
@@ -130,7 +131,7 @@ fn add_files_with<W: std::io::Write + Seek>(
                 if !w.has_blob(&key) {
                     w.write_blob(
                         key,
-                        codec_info(spec.codec),
+                        codec_info(&spec.codec),
                         part.len() as u64,
                         &mut Cursor::new(part.to_vec()),
                     )
@@ -191,21 +192,23 @@ fn any_hash() -> impl Strategy<Value = HashAlgorithm> {
     ]
 }
 
-/// Any codec id the container must carry, known or not: the container
-/// layer only checks that a stored blob is its key.
+/// Any codec id the container must carry, known or not, but the reserved
+/// values 3 and 4, which no writer writes: the container layer resolves no
+/// step, and only checks that a stored blob is its key.
 fn any_codec() -> impl Strategy<Value = StepId> {
     prop_oneof![
         Just(StepId::from(Codec::Stored)),
         Just(StepId::from(Codec::Zstd)),
         Just(StepId::from(Codec::Xz)),
-        (3u32..16).prop_map(StepId::Builtin),
+        (5u32..16).prop_map(StepId::Builtin),
         (0u64..4).prop_map(StepId::Plugin),
     ]
 }
 
+/// Any prep step id but the reserved built-in values 1 to 3.
 fn any_prep() -> impl Strategy<Value = Option<(StepId, bool)>> {
     let kind = prop_oneof![
-        (1u32..8).prop_map(StepId::Builtin),
+        (4u32..8).prop_map(StepId::Builtin),
         (0u64..4).prop_map(StepId::Plugin),
     ];
     prop::option::of((kind, any::<bool>()))

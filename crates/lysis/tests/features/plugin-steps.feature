@@ -29,10 +29,16 @@ Feature: Plugin steps in the format
       | 4     | value 4 (cmix) is reserved             |
       | 7     | needs a newer lysis: the built-in codec value 7 |
 
-  Scenario: A built-in codec must name its implementation
-    Given a crafted archive
-    And its "a.txt" is a stored blob that names no implementation
-    Then extracting "a.txt" fails, saying "doesn't name its implementation"
+  Scenario Outline: The writer names a built-in's implementation and no plugin step's
+    Given a new archive using "SHA-2-256"
+    When I try to store "x" as a <kind> blob that names <which> implementation
+    Then it fails, saying "<message>"
+
+    Examples:
+      | kind     | which  | message                                        |
+      | built-in | no     | a built-in codec must name its implementation  |
+      | built-in | a-long | 1 to 128 octets                                |
+      | plugin   | an     | must not name an implementation                |
 
   Scenario: A blob made by a plugin codec names the plugin it needs
     Given a crafted archive
@@ -40,7 +46,7 @@ Feature: Plugin steps in the format
     And its "a.txt" is a blob made by plugin step 0
     And its "b.txt" is a stored blob holding "fine"
     Then opening the archive succeeds
-    And extracting "a.txt" fails, saying "needs a plugin: one that reads format 1 of 1.3.6.1.4.1.49974.1.0.1.2.2.1.1 (written by lysis-openzl 0.1.0; openzl 0.3.0)"
+    And extracting "a.txt" fails, saying "needs a plugin: one that reads format 1 of 1.3.6.1.4.1.49974.1.0.1.2.2.1.1 (the archive says it was written by lysis-openzl 0.1.0; openzl 0.3.0)"
     And reading "b.txt" gives "fine"
     And listing "a.txt" names its codec "1.3.6.1.4.1.49974.1.0.1.2.2.1.1 format 1"
 
@@ -55,7 +61,7 @@ Feature: Plugin steps in the format
     And its table lists the plugin step "1.3.6.1.4.1.49974.1.0.1.2.2.1.1" in format 1 by "lysis-openzl 0.1.0"
     And its "a.txt" is a blob made by plugin step 1
     Then extracting "a.txt" fails, saying "plugin step 1, but the archive lists 1"
-    And listing "a.txt" names its codec "plugin step 1"
+    And listing "a.txt" fails, saying "plugin step 1, but the archive lists 1"
 
   Scenario: An index counts across the chain of manifests
     Given a crafted archive
@@ -66,6 +72,34 @@ Feature: Plugin steps in the format
     And its "c.txt" is a blob made by plugin step 1
     Then extracting "a.txt" fails, saying "format 1 of 1.3.6.1.4.1.49974.1.0.1.2.2.1.1"
     And extracting "c.txt" fails, saying "format 2 of 1.3.6.1.4.1.49974.1.0.1.2.2.1.2"
+
+  Scenario: An append reuses a content or blob only when its plugin steps resolve
+    Given a crafted archive
+    And its table lists the plugin step "1.3.6.1.4.1.49974.1.0.1.2.1.2.1" in format 1 by "lysis-preflate 0.1.0"
+    And its "good.bin" is a stored blob prepped by plugin step 0
+    And its "dangling.bin" is a stored blob prepped by plugin step 4
+    And its "codec.bin" is a blob made by plugin step 0
+    When I try to append "copy.bin" holding the bytes of the crafted "good.bin"
+    Then the append succeeds
+    And extracting "copy.bin" fails, saying "needs a plugin: one that reads format 1"
+    When I try to append "again.bin" holding the bytes of the crafted "dangling.bin"
+    Then it fails, saying "a prep step refers to plugin step 4, but the archive lists 1"
+    When I try to append "blob.bin" holding the bytes of the crafted "codec.bin"
+    Then it fails, saying "is a prep step, not a codec"
+
+  Scenario: A step id of a kind this version doesn't know is kept, and refused only where it is used
+    Given a crafted archive
+    And its "a.txt" is a stored blob prepped by a step of an unknown kind
+    And its "c.txt" is a blob made by a codec of an unknown kind
+    And its "b.txt" is a stored blob holding "fine"
+    And it is appended to
+    And its "d.txt" is a stored blob holding "also fine"
+    Then opening the archive succeeds
+    And extracting "a.txt" fails, saying "needs a newer lysis: a prep step of a kind this version doesn't know"
+    And extracting "c.txt" fails, saying "needs a newer lysis: a codec of a kind this version doesn't know"
+    And listing "c.txt" names its codec "an unknown codec"
+    And reading "b.txt" gives "fine"
+    And reading "d.txt" gives "also fine"
 
   Scenario: An entry listed twice in the chain is refused
     Given a crafted archive
@@ -119,7 +153,7 @@ Feature: Plugin steps in the format
     Given a crafted archive
     And its table lists the plugin step "1.3.6.1.4.1.49974.1.0.1.2.1.2.1" in format 1 by "lysis-preflate 0.1.0; preflate-rs 0.7.6"
     And its "a.txt" is a stored blob prepped by plugin step 0
-    Then extracting "a.txt" fails, saying "needs a plugin: one that reads format 1 of 1.3.6.1.4.1.49974.1.0.1.2.1.2.1 (written by lysis-preflate 0.1.0; preflate-rs 0.7.6)"
+    Then extracting "a.txt" fails, saying "needs a plugin: one that reads format 1 of 1.3.6.1.4.1.49974.1.0.1.2.1.2.1 (the archive says it was written by lysis-preflate 0.1.0; preflate-rs 0.7.6)"
 
   Scenario Outline: A content's prep steps must agree with its sizes
     Given a crafted archive

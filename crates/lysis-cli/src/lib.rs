@@ -239,7 +239,11 @@ fn list(s: &Settings, archive: &Path, out: &mut dyn Write) -> Done {
     for entry in r.entries().to_vec() {
         let parts = r.parts(&entry).map_err(failed)?;
         let size: u64 = parts.iter().map(|p| p.decoded_size).sum();
-        let codecs: Vec<_> = parts.iter().map(|p| r.codec_name(p.codec.codec)).collect();
+        let codecs = parts
+            .iter()
+            .map(|p| r.codec_name(&p.codec.codec))
+            .collect::<lysis::Result<Vec<_>>>()
+            .map_err(|e| failed(format!("{}: {e}", entry.path)))?;
         let codecs = if codecs.is_empty() {
             "-".to_owned()
         } else {

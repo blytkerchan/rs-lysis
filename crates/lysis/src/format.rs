@@ -7,7 +7,7 @@
 use der::asn1::{Any, GeneralizedTime, ObjectIdentifier, OctetString};
 use der::{
     Decode, DecodeValue, Encode, EncodeValue, Enumerated, FixedTag, Header, Length, Reader,
-    Sequence, Tag, TagMode, TagNumber, Writer, asn1::ContextSpecificRef,
+    Sequence, Tag, TagMode, TagNumber, Tagged, Writer, asn1::ContextSpecificRef,
 };
 
 use crate::hash::HashAlgorithm;
@@ -268,20 +268,25 @@ pub const CODEC_CMIX_RESERVED: u32 = 4;
 /// a plugin index is an `INTEGER` (tag 2).
 ///
 /// A built-in value this version doesn't know decodes as
-/// [`StepId::Builtin`] with that value, so a reader can say it needs a newer
-/// lysis instead of failing with a DER error.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// [`StepId::Builtin`] with that value, and an alternative it doesn't know
+/// (the CHOICE is extensible) or a built-in value above `u32` as
+/// [`StepId::Other`], so a reader can say it needs a newer lysis instead of
+/// failing with a DER error, and still read the files that don't use it.
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum StepId {
     /// A built-in step, by its `ENUMERATED` value.
     Builtin(u32),
     /// An index into `transformsUsed`.
     Plugin(u64),
+    /// A step id of a kind this version doesn't know, kept as it was read
+    /// so an append writes it back unchanged.
+    Other(Any),
 }
 
 impl StepId {
     /// The built-in codec, if this is one this version knows.
     #[must_use]
-    pub fn codec(self) -> Option<Codec> {
+    pub fn codec(&self) -> Option<Codec> {
         match self {
             Self::Builtin(0) => Some(Codec::Stored),
             Self::Builtin(1) => Some(Codec::Zstd),
@@ -307,17 +312,27 @@ impl<'a> Decode<'a> for StepId {
     type Error = der::Error;
 
     fn decode<R: Reader<'a>>(reader: &mut R) -> der::Result<Self> {
-        let header = Header::decode(reader)?;
-        match header.tag() {
-            Tag::Enumerated => Ok(Self::Builtin(u32::decode_value(reader, header)?)),
-            Tag::Integer => Ok(Self::Plugin(u64::decode_value(reader, header)?)),
-            other => Err(der::Error::new(
-                der::ErrorKind::TagUnexpected {
-                    expected: None,
-                    actual: other,
-                },
-                reader.position(),
-            )),
+        let any = Any::decode(reader)?;
+        match any.tag() {
+            // An INTEGER index must be a valid TransformIndex: a negative one
+            // is damage, not something newer.
+            Tag::Integer => Ok(Self::Plugin(any.decode_as::<u64>()?)),
+            Tag::Enumerated => {
+                // An ENUMERATED is an INTEGER under another tag; read its
+                // value as one, so every DER rule on it still holds.
+                let v: i128 = Any::new(Tag::Integer, any.value())?.decode_as()?;
+                if v < 0 {
+                    return Err(der::Error::new(
+                        der::ErrorKind::Value {
+                            tag: Tag::Enumerated,
+                        },
+                        reader.position(),
+                    ));
+                }
+                // Above u32, so above any value this version knows.
+                Ok(u32::try_from(v).map_or(Self::Other(any), Self::Builtin))
+            }
+            _ => Ok(Self::Other(any)),
         }
     }
 }
@@ -327,6 +342,7 @@ impl Encode for StepId {
         match self {
             Self::Builtin(v) => v.encoded_len(),
             Self::Plugin(i) => i.encoded_len(),
+            Self::Other(a) => a.encoded_len(),
         }
     }
 
@@ -337,6 +353,7 @@ impl Encode for StepId {
                 v.encode_value(writer)
             }
             Self::Plugin(i) => i.encode(writer),
+            Self::Other(a) => a.encode(writer),
         }
     }
 }
@@ -400,7 +417,7 @@ pub struct TransformUse {
     pub id: ObjectIdentifier,
     /// The version of the format the plugin wrote; this, not the plugin's
     /// version, decides which plugin can read it.
-    pub format_version: u32,
+    pub format_version: u64,
     /// The plugin's name and version, then the library's; printable ASCII,
     /// for people only.
     pub implementation: String,
@@ -874,8 +891,31 @@ mod tests {
         );
         assert_eq!(StepId::Builtin(0x63).codec(), None);
         assert_eq!(StepId::Plugin(0).codec(), None);
-        // Anything but an ENUMERATED or an INTEGER is not a step id.
-        assert!(StepId::from_der(&[0x04, 0x00]).is_err());
+        // Another alternative, or a built-in above u32, is kept as it was
+        // read, for a newer lysis; a negative or malformed one is an error.
+        for other in [
+            &[0x04, 0x00][..],
+            &[0x80, 0x01, 0x77],
+            &[0x0a, 0x05, 0x01, 0x00, 0x00, 0x00, 0x00],
+        ] {
+            let id = StepId::from_der(other).expect("kept");
+            assert!(matches!(id, StepId::Other(_)), "{other:?}");
+            assert_eq!(id.to_der().expect("der"), other);
+            assert_eq!(id.codec(), None);
+        }
+        for bad in [
+            &[0x0a, 0x01, 0xff][..],
+            &[0x0a, 0x02, 0x00, 0x01],
+            &[0x0a, 0x00],
+            &[0x02, 0x01, 0xff],
+            &[0x30, 0x01],
+        ] {
+            assert!(StepId::from_der(bad).is_err(), "{bad:?}");
+        }
+        assert_eq!(
+            StepId::from_der(&[0x0a, 0x05, 0x00, 0xff, 0xff, 0xff, 0xff]).expect("max"),
+            StepId::Builtin(u32::MAX)
+        );
         assert_eq!(
             StepId::from_der(&[0x02, 0x01, 0x07]).expect("index"),
             StepId::Plugin(7)
