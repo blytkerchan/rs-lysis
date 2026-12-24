@@ -966,6 +966,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "lysis-plugin"
+version = "0.0.0"
+dependencies = [
+ "cucumber",
+ "der",
+ "lysis-spawn",
+ "rustix",
+ "tokio",
+]
+
+[[package]]
+name = "lysis-spawn"
+version = "0.0.0"
+dependencies = [
+ "rustix",
+ "windows-link 0.101.0",
+ "windows-sys 0.101.0",
+]
+
+[[package]]
 name = "lysis-winacl"
 version = "0.0.0"
 dependencies = [

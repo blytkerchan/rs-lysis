@@ -233,6 +233,25 @@ version = "0.0.0"
 dependencies = [
  "libfuzzer-sys",
  "lysis",
+ "lysis-plugin",
+]
+
+[[package]]
+name = "lysis-plugin"
+version = "0.0.0"
+dependencies = [
+ "der",
+ "lysis-spawn",
+ "rustix",
+]
+
+[[package]]
+name = "lysis-spawn"
+version = "0.0.0"
+dependencies = [
+ "rustix",
+ "windows-link 0.101.0",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]

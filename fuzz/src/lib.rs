@@ -388,9 +388,137 @@ pub fn decode(data: &[u8]) {
     }
 }
 
+/// A transform for `plugin_messages`: forward and inverse give back their
+/// input, so `serve`'s own checks of the output are reached.
+struct Echo;
+
+impl lysis_plugin::serve::Transform for Echo {
+    fn hello(&self) -> (String, Vec<lysis_plugin::proto::Offer>) {
+        let id = lysis::der::asn1::ObjectIdentifier::new_unwrap("1.3.6.1.4.1.49974.1.0.1.2.99.1.1");
+        let offer = lysis_plugin::proto::Offer {
+            id,
+            writes: 1,
+            reads: vec![1, 2],
+            max_expansion: None,
+        };
+        ("echo 1".into(), vec![offer])
+    }
+
+    fn takes(&mut self, _: &lysis::der::asn1::ObjectIdentifier, name: &str, _: &[u8]) -> bool {
+        name.len() % 2 == 0
+    }
+
+    fn memory(
+        &mut self,
+        _: &lysis::der::asn1::ObjectIdentifier,
+        format_version: u64,
+        _: &[u8],
+    ) -> Result<u64, String> {
+        if format_version == 2 {
+            Err("no".into())
+        } else {
+            Ok(0)
+        }
+    }
+
+    fn forward(
+        &mut self,
+        _: &lysis::der::asn1::ObjectIdentifier,
+        input: Vec<u8>,
+        _: u64,
+    ) -> Result<lysis_plugin::proto::Forwarded, String> {
+        Ok(lysis_plugin::proto::Forwarded::Output {
+            params: input.iter().take(2).copied().collect(),
+            data: input,
+        })
+    }
+
+    fn inverse(
+        &mut self,
+        _: &lysis::der::asn1::ObjectIdentifier,
+        _: u64,
+        _: &[u8],
+        input: Vec<u8>,
+        _: u64,
+    ) -> Result<Vec<u8>, String> {
+        Ok(input)
+    }
+}
+
+/// Whatever decodes as `T` encodes back to the same bytes, and its range
+/// check doesn't panic.
+fn canonical<T>(msg: &[u8], check: impl Fn(&T))
+where
+    T: for<'a> Decode<'a> + Encode + std::fmt::Debug,
+{
+    if let Ok(v) = T::from_der(msg) {
+        assert_eq!(v.to_der().expect("re-encode"), msg, "{v:?}");
+        check(&v);
+    }
+}
+
+/// The plugin protocol's messages, read as both sides read them: every
+/// message that decodes is canonical DER; `serve` answers arbitrary host
+/// input without a panic and never writes a message past the ceiling; the
+/// host's reading of output stays within its limit.
+pub fn plugin_messages(data: &[u8]) {
+    use lysis_plugin::frame::{MAX_MESSAGE, read_message};
+    use lysis_plugin::proto::{Answer, Data, HostHello, PluginHello, Request};
+    let mut rest = data;
+    while let Ok(msg) = read_message(&mut rest) {
+        assert!(msg.len() <= MAX_MESSAGE);
+        let host = HostHello::new();
+        canonical::<HostHello>(&msg, |h| drop(h.check()));
+        canonical::<PluginHello>(&msg, |h| drop(h.check(&host)));
+        canonical::<Request>(&msg, |r| drop(r.check()));
+        canonical::<Data>(&msg, |d| drop(d.check()));
+        canonical::<Answer>(&msg, |a| drop(a.check()));
+    }
+    let mut out = Vec::new();
+    let _ = lysis_plugin::serve::serve(&mut &data[..], &mut out, &mut Echo);
+    let mut answers = &out[..];
+    while !answers.is_empty() {
+        let msg = read_message(&mut answers).expect("serve writes whole messages");
+        assert!(msg.len() <= MAX_MESSAGE);
+    }
+    let (limit, exact) = data
+        .first()
+        .map_or((0, false), |b| (u64::from(*b) * 16, b % 2 == 1));
+    if let Ok(got) = lysis_plugin::host::read_output(&mut &data[1.min(data.len())..], limit, exact)
+    {
+        assert!(got.len() as u64 <= limit);
+        assert!(!exact || got.len() as u64 == limit);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The plugin protocol seeds reach past the hellos: the host session is
+    /// answered in full, and the plugin's output is read to its end.
+    #[test]
+    fn the_plugin_seeds_reach_the_requests() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("seeds/plugin");
+        let session = std::fs::read(dir.join("host-session")).expect("seed");
+        let mut out = Vec::new();
+        lysis_plugin::serve::serve(&mut &session[..], &mut out, &mut Echo).expect("serve");
+        // The hello, then takes, memory, a forward's start, chunk and end,
+        // and an inverse's start, chunk and end.
+        let mut rest = &out[..];
+        let mut n = 0;
+        while !rest.is_empty() {
+            lysis_plugin::frame::read_message(&mut rest).expect("message");
+            n += 1;
+        }
+        assert_eq!(n, 9);
+        let exact = std::fs::read(dir.join("output-exact")).expect("seed");
+        let got = lysis_plugin::host::read_output(&mut &exact[1..], 16, true).expect("output");
+        assert_eq!(got, [7u8; 16]);
+        for f in ["host-session", "output-exact", "plugin-answers"] {
+            plugin_messages(&std::fs::read(dir.join(f)).expect("seed"));
+        }
+    }
 
     /// The plugin-step seeds reach the table: each builds a sound chain
     /// whose table counts across its manifests, so the fuzzer starts from

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/lysis", "crates/lysis-cli", "crates/lysis-winacl", "crates/coverage-gate"]
+members = ["crates/lysis", "crates/lysis-plugin", "crates/lysis-cli", "crates/lysis-winacl", "crates/lysis-spawn", "crates/coverage-gate"]
 exclude = ["fuzz"]
 
 [workspace.package]
@@ -15,6 +15,8 @@ publish = false
 [workspace.dependencies]
 lysis = { path = "crates/lysis" }
 lysis-winacl = { path = "crates/lysis-winacl" }
+lysis-plugin = { path = "crates/lysis-plugin" }
+lysis-spawn = { path = "crates/lysis-spawn" }
 clap = { version = "4.6.10", features = ["derive"] }
 serde = { version = "1.0.230", features = ["derive"] }
 # Only the deserializer: the CLI never writes YAML.
