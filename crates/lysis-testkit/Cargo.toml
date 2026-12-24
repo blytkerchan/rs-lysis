@@ -1,0 +1,21 @@
+[package]
+name = "lysis-testkit"
+description = "Test support only: test certificate authorities made at test time from fixed seeds, and signed plugin manifests, for the tests of lysis-trust and lysis-plugin. Never a dependency of anything but tests."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+der.workspace = true
+x509-cert.workspace = true
+spki.workspace = true
+sha2.workspace = true
+ml-dsa.workspace = true
+slh-dsa.workspace = true
+lysis-trust.workspace = true
+
+[lints]
+workspace = true

@@ -3,8 +3,9 @@
 //! `cargo test -p lysis-plugin --test bdd`.
 
 use std::ffi::OsStr;
-use std::path::Path;
-use std::time::{Duration, Instant};
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant, SystemTime};
 
 thread_local! {
     static START: std::cell::Cell<Instant> = std::cell::Cell::new(Instant::now());
@@ -16,9 +17,15 @@ fn mark() {
 
 use cucumber::{World, given, then, when};
 use der::asn1::ObjectIdentifier;
+use der::{Decode, Encode};
 use lysis_plugin::Error;
 use lysis_plugin::host::{Plugin, PluginLimits};
 use lysis_plugin::proto::Forwarded;
+use lysis_plugin::set::{EXE_SUFFIX, InstalledPlugin, NotAvailable, PLATFORM, PluginSet, Trust};
+use lysis_testkit::root_ders;
+use lysis_testkit::signed_der;
+use lysis_trust::Roots;
+use lysis_trust::asn1::{PluginManifest, SignedPluginManifest};
 
 #[derive(Debug, Default, World)]
 struct HostWorld {
@@ -31,6 +38,10 @@ struct HostWorld {
     start_error: Option<String>,
     child: Option<u32>,
     took: Option<Duration>,
+    folder: Option<tempfile::TempDir>,
+    set: Option<PluginSet>,
+    builtin_roots: bool,
+    max_manifest: Option<usize>,
 }
 
 fn oid(s: &str) -> ObjectIdentifier {
@@ -45,12 +56,44 @@ fn limits(w: &HostWorld) -> PluginLimits {
     }
 }
 
-fn start(w: &HostWorld, mode: &str) -> lysis_plugin::Result<Plugin> {
-    Plugin::start(
+/// The test plugin, installed once per run in a plugin folder with a
+/// manifest signed under the test root, and accepted.
+fn installed() -> &'static InstalledPlugin {
+    static INSTALLED: OnceLock<(tempfile::TempDir, InstalledPlugin)> = OnceLock::new();
+    let (_, p) = INSTALLED.get_or_init(|| {
+        let dir = tempfile::tempdir().expect("temp dir");
+        install(dir.path(), TEST_NAME, |m| signed_der(m, 0));
+        let set = PluginSet::scan(dir.path(), &trust(), SystemTime::now()).expect("scan");
+        assert!(set.refusals().is_empty(), "{:?}", set.refusals());
+        let p = set.plugins()[0].clone();
+        (dir, p)
+    });
+    p
+}
+
+const TEST_NAME: &str = "lysis-test-plugin";
+
+fn trust() -> Trust {
+    Trust {
+        roots: Roots::from_der(&root_ders()).expect("test roots"),
+        ..Trust::default()
+    }
+}
+
+/// Install the test plugin as `name` in `dir`, its manifest made by `make`.
+fn install(dir: &Path, name: &str, make: impl FnOnce(&mut PluginManifest) -> Vec<u8>) -> PathBuf {
+    lysis_testkit::install(
+        dir,
+        name,
         Path::new(env!("CARGO_BIN_EXE_lysis-test-plugin")),
-        &[OsStr::new(mode)],
-        limits(w),
+        PLATFORM,
+        EXE_SUFFIX,
+        make,
     )
+}
+
+fn start(w: &HostWorld, mode: &str) -> lysis_plugin::Result<Plugin> {
+    Plugin::start(installed(), &[OsStr::new(mode)], limits(w))
 }
 
 fn plugin(w: &mut HostWorld) -> &mut Plugin {
@@ -325,6 +368,219 @@ fn stderr_cap(w: &mut HostWorld, kib: usize) {
         "{}",
         w.stderr_len
     );
+}
+
+// The plugin set.
+
+fn folder(w: &HostWorld) -> &Path {
+    w.folder.as_ref().expect("a plugin folder").path()
+}
+
+fn set(w: &HostWorld) -> &PluginSet {
+    w.set.as_ref().expect("scanned")
+}
+
+fn plugin_name(p: &InstalledPlugin) -> &str {
+    p.accepted().name()
+}
+
+#[given("an empty plugin folder")]
+fn empty_folder(w: &mut HostWorld) {
+    w.folder = Some(tempfile::tempdir().expect("temp dir"));
+}
+
+#[given(expr = "the test plugin is installed as {string} version {int}")]
+fn installed_as(w: &mut HostWorld, name: String, version: u64) {
+    install(folder(w), &name, |m| {
+        m.version_number = version;
+        signed_der(m, 0)
+    });
+}
+
+#[given(
+    expr = "the test plugin is installed as {string} version {int} reading formats {int}, {int}"
+)]
+fn installed_reading(w: &mut HostWorld, name: String, version: u64, a: u64, b: u64) {
+    install(folder(w), &name, |m| {
+        m.version_number = version;
+        m.transforms[0].reads = vec![a, b];
+        m.transforms[0].writes = a;
+        signed_der(m, 0)
+    });
+}
+
+#[given(expr = "the test plugin is installed as {string} offering {string}")]
+fn installed_offering(w: &mut HostWorld, name: String, id: String) {
+    install(folder(w), &name, |m| {
+        m.transforms[0].id = oid(&id);
+        signed_der(m, 0)
+    });
+}
+
+#[given(expr = "a plugin {string} with id {string} offering {string}")]
+fn nested_plugin(w: &mut HostWorld, name: String, plugin_id: String, id: String) {
+    install(folder(w), &name, |m| {
+        m.plugin_id = oid(&plugin_id);
+        m.transforms.truncate(1);
+        m.transforms[0].id = oid(&id);
+        signed_der(m, 0)
+    });
+}
+
+#[given(expr = "the test plugin is installed as {string} named {string} in its manifest")]
+fn installed_named(w: &mut HostWorld, name: String, other: String) {
+    install(folder(w), &name, |m| {
+        m.name = other;
+        signed_der(m, 0)
+    });
+}
+
+#[given(expr = "the test plugin is installed as {string} with no binary for this platform")]
+fn installed_no_binary(w: &mut HostWorld, name: String) {
+    install(folder(w), &name, |m| {
+        m.binaries[0].platform = "nowhere-unknown-none".into();
+        signed_der(m, 0)
+    });
+}
+
+#[given(expr = "the program of {string} is changed after it was signed")]
+fn program_changed(w: &mut HostWorld, name: String) {
+    let program = folder(w).join(&name).join(format!("{name}{EXE_SUFFIX}"));
+    let mut bytes = std::fs::read(&program).expect("read");
+    bytes.push(0);
+    std::fs::write(&program, bytes).expect("write");
+}
+
+#[given(expr = "the manifest of {string} is changed after it was signed")]
+fn manifest_changed(w: &mut HostWorld, name: String) {
+    let path = folder(w).join(&name).join(format!("{name}.lysplugin"));
+    let mut s = SignedPluginManifest::from_der(&std::fs::read(&path).expect("read")).expect("der");
+    s.plugin_manifest.version = "tampered".into();
+    std::fs::write(&path, s.to_der().expect("der")).expect("write");
+}
+
+#[given(expr = "a folder {string} with no manifest")]
+fn folder_no_manifest(w: &mut HostWorld, name: String) {
+    std::fs::create_dir(folder(w).join(name)).expect("mkdir");
+}
+
+#[given(expr = "a file {string} in the plugin folder")]
+fn a_file(w: &mut HostWorld, name: String) {
+    std::fs::write(folder(w).join(name), b"x").expect("write");
+}
+
+#[given(expr = "a folder {string}")]
+fn a_folder(w: &mut HostWorld, name: String) {
+    std::fs::create_dir(folder(w).join(name)).expect("mkdir");
+}
+
+#[given(expr = "the largest plugin manifest is {int} octets")]
+fn largest_manifest(w: &mut HostWorld, n: usize) {
+    w.max_manifest = Some(n);
+}
+
+#[given("only the built-in roots are trusted")]
+fn only_builtin(w: &mut HostWorld) {
+    w.builtin_roots = true;
+}
+
+#[when("the plugin folder is scanned")]
+fn scanned(w: &mut HostWorld) {
+    let mut t = trust();
+    if w.builtin_roots {
+        t.roots = Roots::builtin();
+    }
+    if let Some(n) = w.max_manifest {
+        t.limits.max_plugin_manifest = n;
+    }
+    w.set = Some(PluginSet::scan(folder(w), &t, SystemTime::now()).expect("scan"));
+}
+
+#[then(expr = "{string} is accepted")]
+fn is_accepted(w: &mut HostWorld, name: String) {
+    assert!(
+        set(w).plugins().iter().any(|p| plugin_name(p) == name),
+        "{:?}",
+        set(w).refusals()
+    );
+}
+
+#[then(expr = "the folder {string} is refused because {string}")]
+fn folder_refused(w: &mut HostWorld, name: String, why: String) {
+    let r = set(w)
+        .refusals()
+        .iter()
+        .find(|(f, _)| f.file_name().is_some_and(|n| n == name.as_str()))
+        .unwrap_or_else(|| panic!("{name} wasn't refused: {:?}", set(w).refusals()));
+    assert!(r.1.contains(&why), "{} doesn't say {why:?}", r.1);
+}
+
+#[then(expr = "format {int} of {string} is read by {string}")]
+fn read_by(w: &mut HostWorld, format: u64, id: String, name: String) {
+    let p = set(w).for_reading(&oid(&id), format).expect("a plugin");
+    assert_eq!(plugin_name(p), name);
+}
+
+#[then(expr = "{string} is written by {string}")]
+fn written_by(w: &mut HostWorld, id: String, name: String) {
+    let p = set(w).for_writing(&oid(&id)).expect("a plugin");
+    assert_eq!(plugin_name(p), name);
+}
+
+#[then(expr = "reading format {int} of {string} is missing because {string}")]
+fn read_missing(w: &mut HostWorld, format: u64, id: String, why: String) {
+    match set(w).for_reading(&oid(&id), format) {
+        Err(NotAvailable::Missing(m)) => assert!(m.contains(&why), "{m}"),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[then(expr = "reading format {int} of {string} is refused because {string}")]
+fn read_refused(w: &mut HostWorld, format: u64, id: String, why: String) {
+    match set(w).for_reading(&oid(&id), format) {
+        Err(NotAvailable::Refused(m)) => assert!(m.contains(&why), "{m}"),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[then(expr = "writing {string} is missing because {string}")]
+fn write_missing(w: &mut HostWorld, id: String, why: String) {
+    match set(w).for_writing(&oid(&id)) {
+        Err(NotAvailable::Missing(m)) => assert!(m.contains(&why), "{m}"),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[then(expr = "writing {string} is refused because {string}")]
+fn write_refused(w: &mut HostWorld, id: String, why: String) {
+    match set(w).for_writing(&oid(&id)) {
+        Err(NotAvailable::Refused(m)) => assert!(m.contains(&why), "{m}"),
+        other => panic!("{other:?}"),
+    }
+}
+
+fn the_installed<'a>(w: &'a HostWorld, name: &str) -> &'a InstalledPlugin {
+    set(w)
+        .plugins()
+        .iter()
+        .find(|p| plugin_name(p) == name)
+        .unwrap_or_else(|| panic!("{name} isn't installed: {:?}", set(w).refusals()))
+}
+
+#[then(expr = "the installed {string} starts and speaks interface version {int}")]
+fn installed_starts(w: &mut HostWorld, name: String, version: u64) {
+    let mut p =
+        Plugin::start(the_installed(w, &name), &[OsStr::new("good")], limits(w)).expect("start");
+    assert_eq!(p.hello().version, version);
+    assert!(p.running());
+    p.finish().expect("bye");
+}
+
+#[then(expr = "the installed {string} fails to start because {string}")]
+fn installed_fails(w: &mut HostWorld, name: String, why: String) {
+    let e = Plugin::start(the_installed(w, &name), &[OsStr::new("good")], limits(w))
+        .expect_err("refused");
+    assert!(e.to_string().contains(&why), "{e}");
 }
 
 #[tokio::main]
