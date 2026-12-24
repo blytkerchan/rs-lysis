@@ -7,7 +7,7 @@ Status: design checked against current crate documentation on 2026-12-19. Scaffo
 ## Bottom line
 
 - The design holds up. Every piece exists as a Rust crate, and every licence is compatible with Apache-2.0, except cmix (GPL-3.0), which stays shelved and can only ever be called as a separate program.
-- **OpenZL is the weak point for long-term archives.** It is pre-1.0 (v0.2.0 is the latest release), its own README says the API and compressed format are still subject to change, and the only promise is that release-tagged payloads stay decodable "for at least the next several years". The Rust bindings are third-party. Lysis treats it as experimental: it only wins when it beats the best stable codec by at least 10% (configurable), it can be excluded entirely, and every OpenZL blob must record the exact OpenZL version it was written with in its `CodecInfo` `impl` string, as `openzl <version>; <binding crate> <version>` (for example `openzl 0.3.0; openzl-sys 0.3.0`). The writer takes the OpenZL version from the linked library at run time, not from its own metadata, and refuses to use a build that reports none. A reader doesn't reject a blob over its OpenZL version (Ronald, 2026-12-20): the payload digest already checks the compressed bytes and the blob key checks the decoded ones. So a reader decodes with the OpenZL it was built with, and names the recorded version only when it can't reconstitute the original data, that is when decoding fails or the decoded bytes don't match the blob key. A reader built without OpenZL says "needs lysis built with OpenZL <version>". The recorded version is there so a restore years later knows exactly which decoder to find. After appends written by different builds, one archive can need several OpenZL versions, and `lysis list` and `lysis verify` report each one. The `impl` string is never used to find, download or run a decoder. Lysis can't require the decoder itself to travel with the archive unless the archive were self-extracting (Ronald, 2026-12-20); keeping a release next to an archive stays advice (see "Building for long-term restore").
+- **OpenZL is the weak point for long-term archives, so it is a plugin** (Ronald, 2026-12-24: "it's experimental, so it would make sense to move out to a plugin"). It is pre-1.0 (v0.2.0 is the latest release), its own README says the API and compressed format are still subject to change, and the only promise is that release-tagged payloads stay decodable "for at least the next several years". The Rust bindings are third-party. So OpenZL is not built into Lysis: it is `lysis-openzl`, a Vlinder plugin signed like any other (`{ id-lysis-plugin 2 }`, its codec `{ id-lysis-plugin 2 1 1 }`), which also keeps its C++ build out of the main release. It is experimental: it only wins when it beats the best stable codec by at least 10% (configurable), and it can be excluded or left uninstalled. Every OpenZL blob's `transformsUsed` entry records the exact OpenZL version in its `impl`, as `lysis-openzl <version>; openzl <version>; <binding crate> <version>` (for example `lysis-openzl 0.1.0; openzl 0.3.0; openzl-sys 0.3.0`). The plugin takes the OpenZL version from the linked library at run time, not from its own metadata, and refuses to encode with a build that reports none; a change in OpenZL's format that the plugin can see is a new format version. A reader doesn't reject a blob over its OpenZL version (Ronald, 2026-12-20): the payload digest already checks the compressed bytes and the blob key checks the decoded ones. So a reader decodes with the installed plugin that reads that format version, and names the recorded version only when it can't reconstitute the original data, that is when decoding fails or the decoded bytes don't match the blob key. A reader without the plugin says it needs `lysis-openzl` and the recorded version. The recorded version is there so a restore years later knows exactly which decoder to find. After appends written by different builds, one archive can need several OpenZL versions, and `lysis list` and `lysis verify` report each one. The `impl` string is never used to find, download or run a decoder. Lysis can't require the decoder itself to travel with the archive unless the archive were self-extracting (Ronald, 2026-12-20); keeping a release next to an archive stays advice (see "Building for long-term restore").
 - **Already-compressed media gains almost nothing.** Video, audio and JPEG shrink by a few percent at most; the gains are in text, structured data, PDFs and Office files. Deduplication in the format, of whole files and of blocks within files, helps wherever the same content appears more than once.
 - preflate-rs's lower-level API hands back its uncompressed output and corrections, so Lysis can try its own compressors on them, with its own stream scanner (checked 2026-12-24). It depends on the LGPL-3.0 `cabac` crate, so it comes in as a plugin (see "Plugins").
 - Optional encryption (new, for review): a random content key per epoch, wrapped by recipient slots that use Ronald's PQ/T hybrid protocol KEM with a Lysis label, a 256-bit salt and a 32-octet output, and by Argon2id password slots. Every algorithm is chosen by OID. A few points in the KEM paper need settling first; see "Encryption".
@@ -30,7 +30,7 @@ Planned library API (shape, not final names):
   - `codec_settings`: zstd level (19), the `--ultra` level (22), the largest zstd window the writer uses (2^27 by default; 2^30 at most, a writer policy), the xz preset (9, extreme), and how many candidates run at once (the number of cores).
   - `segment_size`: plaintext octets per sealed segment, 1 MiB by default, 4 KiB to 16 MiB as the format allows.
 - `Report` holds sizes, the winning codec per file, dedup hits, prep steps and timings.
-- Codecs and prep steps sit behind traits (`Codec`, `Prep`). Each codec declares whether it is stable or experimental. Each also sits behind a Cargo feature, so an embedder can build without OpenZL or add a codec without forking.
+- Codecs and prep steps sit behind traits (`Codec`, `Prep`). Each codec declares whether it is stable or experimental. Each also sits behind a Cargo feature, so an embedder can leave out a codec or add one without forking. OpenZL is a plugin, not a built-in (see "Plugins").
 
 Planned CLI (thin, one flag per option):
 
@@ -146,7 +146,7 @@ For each input file:
 6. **Candidates, in parallel.** Each candidate writes to its own temp file, so memory stays bounded for large files. Excluded codecs are skipped.
    - `zstd` level 19, and `--ultra` 22 with long-distance matching and a large window for big files (window capped to keep restore memory sane, e.g. 2^27 to 2^30).
    - `xz` (LZMA2) preset 9 extreme. Often a few percent better than zstd on text, slower.
-   - `openzl` (experimental), only for inputs with a matching format profile (CSV, Parquet, numeric arrays). On anything else OpenZL falls back to zstd internally, so running it there is wasted time.
+   - `openzl` (experimental, from the `lysis-openzl` plugin when it is installed), only for inputs with a matching format profile (CSV, Parquet, numeric arrays). On anything else OpenZL falls back to zstd internally, so running it there is wasted time.
    - `stored`, always, as the floor. It can't be excluded.
 7. **Pick the winner** (below).
 8. **Chunk and write.** If the file is at least the chunk threshold, cut its prepped stream into content-defined chunks; otherwise it is one chunk. Look up each chunk's digest in the index, compress only the chunks not already stored with the winning codec, write them as blobs, and record the content for the manifest.
@@ -276,7 +276,7 @@ The interface is versioned and public: `lysis-plugin` (a small crate with the pr
 ### What changes in the plan
 
 - Step 4 becomes the plugin interface, the host and preflate as the first plugin (a separate crate, `lysis-preflate`, built and released on its own). With the plugin in place, a Lysis build without it has no LGPL code, which is what the Cargo feature was meant to give.
-- Built-in codecs stay built in: zstd, xz and stored are what every reader needs, so an archive made with only built-ins never needs a plugin. OpenZL could move to a plugin too, which would take its C++ build off the main release.
+- Built-in codecs stay built in: zstd, xz and stored are what every reader needs, so an archive made with only built-ins never needs a plugin. OpenZL moves to a plugin, `lysis-openzl` (Ronald, 2026-12-24), which takes its C++ build off the main release.
 - "Building for long-term restore" gains: keep each plugin's release and signed manifest next to an archive that uses it.
 
 ## Deduplication
@@ -982,7 +982,7 @@ PluginBinary ::= SEQUENCE {
 CodecInfo ::= SEQUENCE {
     codec   CodecId,
     impl    UTF8String (SIZE (1..128)) OPTIONAL,  -- library and exact version, printable
-                                         -- ASCII; for OpenZL "openzl <ver>; <crate> <ver>";
+                                         -- ASCII;
                                          -- required for a built-in, absent for a plugin
                                          -- (its impl is in transformsUsed)
     params  OCTET STRING OPTIONAL        -- the DER of the codec's parameters below;
@@ -1006,8 +1006,10 @@ Codec ::= ENUMERATED {
     stored (0),
     zstd   (1),
     xz     (2),
-    openzl (3),
-    cmix   (4),                          -- reserved; shelved
+    openzl (3),                          -- reserved, never written or accepted, never
+                                         -- reused: OpenZL is the lysis-openzl plugin
+                                         -- (2026-12-24); no archive ever used this value
+    cmix   (4),                          -- reserved; never written (a plugin, if ever)
     ...
 }
 
@@ -1071,11 +1073,11 @@ The name `lysis` is free on crates.io today.
 
 - Static musl binaries for x86_64 and aarch64, built in CI from a tagged commit with `Cargo.lock` committed and dependencies vendored (`cargo vendor`).
 - Each binary release, its source tarball (with vendored crates, including the OpenZL and zstd C sources) and this format spec should be stored next to any archive meant to last, so a restore in 10 years doesn't depend on crates.io or GitHub.
-- zstd, liblzma and preflate-rs build for musl without trouble. OpenZL's C++17 part on musl is unproven: the prototype needs to try it (zig or a musl C++ toolchain). If it fails, OpenZL is off until it works.
+- zstd, liblzma and preflate-rs build for musl without trouble. OpenZL's C++17 part on musl is unproven, but as a plugin it no longer holds up the main release: the `lysis-openzl` build tries it (zig or a musl C++ toolchain), and ships for musl only once it works.
 
 ## Risks
 
-1. **OpenZL format churn.** Pre-1.0, third-party bindings, "several years" promise. Mitigation: 10% experimental margin, the option to exclude it, the exact OpenZL version recorded in every OpenZL blob (required), release binaries kept next to archives as advice, and a one-off re-pack to zstd or xz later if needed.
+1. **OpenZL format churn.** Pre-1.0, third-party bindings, "several years" promise. Mitigation: 10% experimental margin, the option to exclude it, OpenZL as a separately installed plugin, the exact OpenZL version recorded for every OpenZL blob (required), release binaries kept next to archives as advice, and a one-off re-pack to zstd or xz later if needed.
 2. **preflate-rs corrections format** may change between versions. Mitigation: exact version in the archive and the matching binary kept.
 3. **Plugins as a way in.** A plugin runs code on every file it sees, and an archive chooses which installed plugin runs on what. Mitigation: signed manifests whose X.509 chains, always to Vlinder's built-in CA, bind each signer to its arcs, checked and run as checked; plugin folders with the config file's permission rules; plugins off unless enabled, and named for writing; a host-installed sandbox for every plugin by default (turned off only for named plugins, in the config file; none on macOS yet) and limits that always apply; and third-party codecs experimental by default.
 4. **Little gain on already-compressed media.** Mitigation: short-circuit to `stored` so it costs little time.
@@ -1125,7 +1127,7 @@ This follows the vln-devsecops `guidance` repository (compliance scaffold, relea
 5. Block-level dedup with FastCDC, its options and CLI flags, and append that reuses the recorded parameters.
 6. The `pqt-kem` crate (KeyGen, Encapsulate, Decapsulate) with vectors from the Python proof of concept, then encryption: key epochs, recipient and password slots, sealed blobs and manifest, keyed digests and keyed chunking.
 7. Signing appends: `AppendSignature`, signing key files and the reader policy, once Ronald settles the choices in "Signing appends". The header digest in the manifest, the `previous` rule and per-digest hashes are already in the code (reader catch-up, 2026-12-23).
-8. OpenZL behind a feature flag, and the musl C++ build test.
+8. OpenZL as the `lysis-openzl` plugin, and its musl C++ build test. No archive has used OpenZL, so there is nothing to stay compatible with: step 4 drops `Codec::OpenZl` from the code (the value stays reserved, and a reader refuses it like any unknown codec).
 9. A `lysis stats` report on a sample folder, to replace the rough table above with measured numbers.
 
 ## Sources
