@@ -28,20 +28,27 @@ Feature: Accepting a plugin by its signed manifest
     When the plugin is checked
     Then it is accepted as "lysis-test-plugin" version 3
 
-  Scenario: Distrusting the main root refuses plugins signed under it
+  Scenario: Distrusting the main root leaves plugins signed under it untrusted
     Given the trust policy distrusts the main root's certificate
     When the plugin is checked
-    Then it is refused because "a root the trust policy distrusts"
+    Then it is untrusted because "reaches a trusted built-in root"
 
-  Scenario: Distrusting the main root's key refuses plugins signed under it
+  Scenario: Distrusting the main root's key leaves plugins signed under it untrusted
     Given the trust policy distrusts the main root's key
     When the plugin is checked
-    Then it is refused because "a root the trust policy distrusts"
+    Then it is untrusted because "reaches a trusted built-in root"
+
+  Scenario: With the main root distrusted, a plugin signed under both roots is accepted under the spare
+    Given the trust policy distrusts the main root's key
+    And a second signature under the spare root
+    When the plugin is checked
+    Then it is accepted as "lysis-test-plugin" version 3
+    And one signature was ignored because "a root the trust policy distrusts"
 
   Scenario: A trust policy that allows no root algorithm accepts nothing
     Given the trust policy allows no root algorithm
     When the plugin is checked
-    Then it is refused because "which the trust policy doesn't allow"
+    Then it is untrusted because "reaches a trusted built-in root"
 
   Scenario: A release with no built-in root yet accepts no plugin
     Given only the built-in roots
@@ -63,7 +70,7 @@ Feature: Accepting a plugin by its signed manifest
   Scenario: A signature whose path reaches no root is ignored, and alone it is not enough
     Given the signer's certificate is issued by a CA the manifest doesn't carry
     When the plugin is checked
-    Then it is untrusted because "no signature on lysis-test-plugin reaches a built-in root"
+    Then it is untrusted because "no signature on lysis-test-plugin reaches a trusted built-in root"
 
   Scenario: A good signature beside one that reaches no root is accepted, and the other is reported
     Given a second signature whose path reaches no root
@@ -79,7 +86,7 @@ Feature: Accepting a plugin by its signed manifest
   Scenario: A signature that names no carried certificate is ignored
     Given the signature names a certificate the manifest doesn't carry
     When the plugin is checked
-    Then it is untrusted because "reaches a built-in root"
+    Then it is untrusted because "reaches a trusted built-in root"
 
   Scenario: A signature's algorithm must be its signer's key's
     Given the signature claims to be SLH-DSA-SHA2-256s
@@ -95,6 +102,11 @@ Feature: Accepting a plugin by its signed manifest
     Given the manifest carries nine signatures
     When the plugin is checked
     Then it is refused because "must carry 1 to 8 signatures"
+
+  Scenario: Two signatures by one signer are refused
+    Given the manifest carries the same signature twice
+    When the plugin is checked
+    Then it is refused because "signs twice"
 
   Scenario: A signerId made with another digest algorithm is refused
     Given the signature's signerId is made with SHA-512
@@ -218,7 +230,7 @@ Feature: Accepting a plugin by its signed manifest
   Scenario: Certificates that name each other in a loop reach no root
     Given the signer's certificate is issued by one of two CAs that issued each other
     When the plugin is checked
-    Then it is untrusted because "reaches a built-in root"
+    Then it is untrusted because "reaches a trusted built-in root"
 
   Scenario: An intermediate must be allowed to sign certificates
     Given a sub-CA under the issuing CA allowed "1.3.6.1.4.1.49974.1.0.1.2.99"
@@ -231,6 +243,11 @@ Feature: Accepting a plugin by its signed manifest
     And the longest path below the root is 2 certificates
     When the plugin is checked
     Then it is refused at a limit because "longer than 2 certificates"
+
+  Scenario: A path limit of 0 allows no path
+    Given the longest path below the root is 0 certificates
+    When the plugin is checked
+    Then it is refused at a limit because "longer than 0 certificates"
 
   Scenario: A certificate that fails its issuer's signature is refused
     Given the signer's certificate signature is damaged
@@ -280,6 +297,23 @@ Feature: Accepting a plugin by its signed manifest
     Given the manifest offers "1.3.6.1.4.1.49974.1.0.1.2.99.3.1"
     When the plugin is checked
     Then it is refused because "isn't in its codec arc"
+
+  Scenario: A plugin id under Vlinder's plugin arc must sit right below it
+    Given the manifest's plugin id is "1.3.6.1.4.1.49974.1.0.1.2.99.1" offering "1.3.6.1.4.1.49974.1.0.1.2.99.1.2.1"
+    When the plugin is checked
+    Then it is refused because "must be one arc under id-lysis-plugin"
+
+  Scenario: A plugin's name must be a file name, so no terminal escapes reach a message
+    Given the manifest's name has a terminal escape in it
+    When the plugin is checked
+    Then it is refused because "name must be 1 to 64"
+    And the refusal holds no control character
+
+  Scenario: A plugin's version must be printable ASCII
+    Given the manifest's version has a terminal escape in it
+    When the plugin is checked
+    Then it is refused because "version must be 1 to 64 printable ASCII"
+    And the refusal holds no control character
 
   Scenario: An offer must read the format it writes
     Given the manifest's codec writes format 3

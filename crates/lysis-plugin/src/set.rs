@@ -10,13 +10,19 @@
 //! Refused, and named in the message:
 //!
 //! - a folder whose manifest fails its check, and with it every build of
-//!   the plugin it claims to be, so damaging the newest file never brings
-//!   back an older build;
+//!   an installed plugin whose id it claims, so damaging the newest file
+//!   doesn't bring back an older build while the file still names the
+//!   plugin (a file destroyed beyond that, or deleted, can't be told from
+//!   no file: the trust policy's minimum `versionNumber` is what keeps an
+//!   older build out then);
 //! - two builds of one plugin with the same `versionNumber`;
-//! - two plugins that offer one id.
+//! - two plugins whose ids nest, one at or under the other, so no id has
+//!   two owners and each id's role is plain.
 //!
-//! The digest is checked when the folder is scanned. Running exactly the
-//! copy whose digest was checked comes with the sandbox (step 4d).
+//! Only regular files are read, never through a link, and a named pipe or
+//! a device is refused without blocking. The digest is checked when the
+//! folder is scanned. Running exactly the copy whose digest was checked
+//! comes with the sandbox (step 4d).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -46,6 +52,12 @@ pub struct Trust {
     pub policy: TrustPolicy,
     /// The limits on what is read.
     pub limits: TrustLimits,
+    /// The most plugin folders read (`max-plugins`, default 256); the rest
+    /// are refused.
+    pub max_plugins: usize,
+    /// The largest plugin program, in octets (`max-plugin-program`, default
+    /// 256 MiB).
+    pub max_program: u64,
 }
 
 impl Default for Trust {
@@ -54,6 +66,8 @@ impl Default for Trust {
             roots: Roots::builtin(),
             policy: TrustPolicy::default(),
             limits: TrustLimits::default(),
+            max_plugins: 256,
+            max_program: 256 << 20,
         }
     }
 }
@@ -122,18 +136,27 @@ impl PluginSet {
         entries.sort();
         let mut set = Self::default();
         let mut accepted = Vec::new();
-        for folder in entries {
+        let mut claims = Vec::new();
+        for (i, folder) in entries.into_iter().enumerate() {
+            if i >= trust.max_plugins {
+                let why = format!(
+                    "is past the first {} plugin folders (max-plugins)",
+                    trust.max_plugins
+                );
+                set.refusals.push((folder, why));
+                continue;
+            }
             match install(&folder, trust, now) {
                 Ok(p) => accepted.push(p),
                 Err((why, claimed)) => {
                     if let Some(id) = claimed {
-                        set.refuse_plugin(id, format!("{}: {why}", folder.display()));
+                        claims.push((id, format!("{}: {why}", folder.display())));
                     }
                     set.refusals.push((folder, why));
                 }
             }
         }
-        set.settle(accepted);
+        set.settle(accepted, claims);
         Ok(set)
     }
 
@@ -141,20 +164,25 @@ impl PluginSet {
         self.refused_plugins.entry(id).or_insert(why);
     }
 
-    /// Drop builds of refused plugins, then refuse repeated versions and ids
-    /// offered by two plugins.
-    fn settle(&mut self, accepted: Vec<InstalledPlugin>) {
+    /// Refuse every build of a plugin that a failed folder claims to be,
+    /// repeated versions, and plugins whose ids nest. A failed folder's
+    /// claim counts only for an id an accepted build has exactly, so an
+    /// unsigned file can't refuse a whole arc.
+    fn settle(&mut self, accepted: Vec<InstalledPlugin>, claims: Vec<(ObjectIdentifier, String)>) {
+        let ids: BTreeSet<ObjectIdentifier> =
+            accepted.iter().map(|p| *p.accepted.plugin_id()).collect();
+        for (id, why) in claims {
+            if ids.contains(&id) {
+                self.refuse_plugin(id, why);
+            }
+        }
         let mut versions: BTreeMap<(ObjectIdentifier, u64), Vec<PathBuf>> = BTreeMap::new();
-        let mut offers: BTreeMap<ObjectIdentifier, BTreeSet<ObjectIdentifier>> = BTreeMap::new();
         for p in &accepted {
             let a = &p.accepted;
             versions
                 .entry((*a.plugin_id(), a.version_number()))
                 .or_default()
                 .push(p.program.clone());
-            for t in a.transforms() {
-                offers.entry(t.id).or_default().insert(*a.plugin_id());
-            }
         }
         for ((id, version), programs) in &versions {
             if programs.len() > 1 {
@@ -167,15 +195,14 @@ impl PluginSet {
                 );
             }
         }
-        for (transform, plugins) in &offers {
-            if plugins.len() > 1 {
-                let why = format!(
-                    "{transform} is offered by two plugins: {}",
-                    list(plugins.iter().map(ToString::to_string))
-                );
-                for id in plugins {
-                    self.refuse_plugin(*id, why.clone());
-                }
+        for inner in &ids {
+            for outer in ids
+                .iter()
+                .filter(|o| *o != inner && lysis_trust::oids::is_under_or_at(inner, o))
+            {
+                let why = format!("plugin {inner} nests inside plugin {outer}");
+                self.refuse_plugin(*inner, why.clone());
+                self.refuse_plugin(*outer, why);
             }
         }
         self.plugins = accepted
@@ -256,19 +283,7 @@ fn list(items: impl Iterator<Item = String>) -> String {
     items.collect::<Vec<_>>().join(" and ")
 }
 
-/// Whether `name` can be a folder and program name on every platform: 1 to
-/// 64 of `a-z`, `0-9`, `-`, `_` and `.`, starting with a letter or digit.
-#[must_use]
-pub fn good_name(name: &str) -> bool {
-    (1..=64).contains(&name.len())
-        && name
-            .bytes()
-            .next()
-            .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"-_.".contains(&b))
-}
+pub use lysis_trust::good_name;
 
 /// Check one folder. On refusal, why and the plugin id it claims, if any.
 fn install(
@@ -290,55 +305,101 @@ fn install(
         return Err(("isn't a folder".to_owned(), None));
     }
     let manifest_path = folder.join(format!("{name}.{MANIFEST_EXTENSION}"));
-    let bytes = read_limited(&manifest_path, trust.limits.max_plugin_manifest)
-        .map_err(|e| (format!("can't read {name}.{MANIFEST_EXTENSION}: {e}"), None))?;
-    let claimed = lysis_trust::claimed_plugin(&bytes, &trust.limits).map(|(id, _)| id);
-    let fail = |why: String| (why, claimed);
-    let accepted = lysis_trust::accept(&bytes, &trust.roots, &trust.policy, &trust.limits, now)
-        .map_err(|e| fail(e.to_string()))?;
-    if accepted.name() != name {
+    let bytes = read_limited(
+        &manifest_path,
+        trust.limits.max_plugin_manifest,
+        "max-plugin-manifest",
+    )
+    .map_err(|e| (format!("can't read {name}.{MANIFEST_EXTENSION}: {e}"), None))?;
+    let claim = lysis_trust::claimed_plugin(&bytes, &trust.limits);
+    let fail = |why: String| (why, claim.as_ref().map(|c| c.plugin_id));
+    // The cheap check first: a manifest for another plugin costs no
+    // signature checks.
+    if let Some(c) = claim.as_ref().filter(|c| c.name != name) {
         return Err(fail(format!(
             "its manifest names the plugin {}, not {name}",
-            accepted.name()
+            if lysis_trust::good_name(&c.name) {
+                c.name.as_str()
+            } else {
+                "(not a plugin name)"
+            }
         )));
     }
+    let accepted = lysis_trust::accept(&bytes, &trust.roots, &trust.policy, &trust.limits, now)
+        .map_err(|e| fail(e.to_string()))?;
     let Some(binary) = accepted.binary(PLATFORM) else {
         return Err(fail(format!("its manifest has no binary for {PLATFORM}")));
     };
     let program = folder.join(format!("{name}{EXE_SUFFIX}"));
-    let digest = digest_file(&program, accepted.digest_algorithm())
+    let digest = digest_file(&program, accepted.digest_algorithm(), trust.max_program)
         .map_err(|e| fail(format!("can't read its program: {e}")))?;
     if digest != binary.digest.digest.as_bytes() {
         return Err(fail(format!(
             "its program's digest doesn't match its signed manifest for {PLATFORM}"
         )));
     }
+    // Absolute, but not resolved: on Windows `canonicalize` gives a verbatim
+    // path, and the plugin's own folder stays its working folder.
     let program =
-        fs::canonicalize(&program).map_err(|e| fail(format!("can't find its program: {e}")))?;
+        std::path::absolute(&program).map_err(|e| fail(format!("can't find its program: {e}")))?;
     Ok(InstalledPlugin { accepted, program })
 }
 
-/// Read a file of at most `max` octets.
-fn read_limited(path: &Path, max: usize) -> std::io::Result<Vec<u8>> {
+/// Open `path` for reading only if it is a regular file: never through a
+/// link, and without blocking on a named pipe or opening a device.
+fn open_regular(path: &Path) -> std::io::Result<fs::File> {
+    let not_regular = || std::io::Error::other("it isn't a regular file");
+    if !fs::symlink_metadata(path)?.is_file() {
+        return Err(not_regular());
+    }
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let flags = rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK;
+        options.custom_flags(i32::try_from(flags.bits()).unwrap_or(0));
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(not_regular());
+    }
+    Ok(file)
+}
+
+/// Read a regular file of at most `max` octets; `setting` names the limit.
+fn read_limited(path: &Path, max: usize, setting: &str) -> std::io::Result<Vec<u8>> {
     let mut out = Vec::new();
     let limit = u64::try_from(max).unwrap_or(u64::MAX).saturating_add(1);
-    fs::File::open(path)?.take(limit).read_to_end(&mut out)?;
+    open_regular(path)?.take(limit).read_to_end(&mut out)?;
     if out.len() > max {
         return Err(std::io::Error::other(format!(
-            "it is larger than {max} octets (max-plugin-manifest)"
+            "it is larger than {max} octets ({setting})"
         )));
     }
     Ok(out)
 }
 
-fn digest_file(path: &Path, alg: lysis_trust::algs::DigestAlgorithm) -> std::io::Result<Vec<u8>> {
+/// The digest of a regular file of at most `max` octets.
+fn digest_file(
+    path: &Path,
+    alg: lysis_trust::algs::DigestAlgorithm,
+    max: u64,
+) -> std::io::Result<Vec<u8>> {
     let mut h = alg.hasher();
-    let mut f = fs::File::open(path)?;
+    let mut f = open_regular(path)?.take(max.saturating_add(1));
     let mut buf = vec![0; 64 * 1024];
+    let mut total: u64 = 0;
     loop {
         let n = f.read(&mut buf)?;
         if n == 0 {
             return Ok(h.finalize());
+        }
+        total = total.saturating_add(n as u64);
+        if total > max {
+            return Err(std::io::Error::other(format!(
+                "it is larger than {max} octets (max-plugin-program)"
+            )));
         }
         h.update(&buf[..n]);
     }
@@ -350,15 +411,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn names() {
-        assert!(good_name("lysis-preflate"));
-        assert!(good_name("a.b_c-1"));
-        assert!(!good_name(""));
-        assert!(!good_name(".hidden"));
-        assert!(!good_name("-x"));
-        assert!(!good_name("Upper"));
-        assert!(!good_name("a/b"));
-        assert!(!good_name(&"a".repeat(65)));
+    fn platform_is_known() {
         assert!(!PLATFORM.is_empty());
     }
 

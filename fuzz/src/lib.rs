@@ -511,7 +511,16 @@ pub fn plugin_manifest(data: &[u8]) {
         &limits,
         now,
     ) {
-        assert_eq!(claimed, Some((*a.plugin_id(), a.version_number())));
+        let c = claimed.expect("an accepted manifest decodes");
+        assert_eq!(
+            (c.plugin_id, c.version_number),
+            (*a.plugin_id(), a.version_number())
+        );
+        assert_eq!(c.name, a.name());
+        // What was accepted is DER as it stands: decoding and re-encoding
+        // gives the same octets.
+        let again = lysis_trust::asn1::SignedPluginManifest::from_der(data).expect("decodes");
+        assert_eq!(again.to_der().expect("encode"), data);
         assert_eq!(a.manifest_der(), a.manifest().to_der().expect("encode"));
         assert!(!a.signer_certificates().is_empty());
         for b in &a.manifest().binaries {

@@ -23,6 +23,11 @@ pub const ID_LYSIS_PE_PLUGIN_ARCS: ObjectIdentifier =
 pub const ID_LYSIS_KP_PLUGIN_LOADING: ObjectIdentifier =
     ObjectIdentifier::new_unwrap("1.3.6.1.4.1.49974.1.0.1.1.5");
 
+/// `id-lysis-plugin`, 1.3.6.1.4.1.49974.1.0.1.2: Vlinder's plugins, each one
+/// arc below it.
+pub const ID_LYSIS_PLUGIN: ObjectIdentifier =
+    ObjectIdentifier::new_unwrap("1.3.6.1.4.1.49974.1.0.1.2");
+
 /// `ML-DSA-87`, FIPS 204, RFC 9881.
 pub const ID_ML_DSA_87: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.3.19");
 /// `SLH-DSA-SHA2-256s`, FIPS 205, RFC 9909.

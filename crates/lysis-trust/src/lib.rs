@@ -42,7 +42,8 @@ pub mod oids;
 pub mod policy;
 
 pub use accept::{
-    AcceptedPlugin, PLUGIN_SIGNATURE_CONTEXT, accept, accept_manifest, claimed_plugin,
+    AcceptedPlugin, Claim, PLUGIN_SIGNATURE_CONTEXT, accept, accept_manifest, claimed_plugin,
 };
 pub use error::{Error, ErrorKind, Result};
+pub use manifest::good_name;
 pub use policy::{Roots, TrustLimits, TrustPolicy};

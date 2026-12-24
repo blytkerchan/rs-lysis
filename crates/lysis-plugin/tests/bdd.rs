@@ -42,6 +42,9 @@ struct HostWorld {
     set: Option<PluginSet>,
     builtin_roots: bool,
     max_manifest: Option<usize>,
+    max_program: Option<u64>,
+    max_plugins: Option<usize>,
+    min_version: Option<u64>,
 }
 
 fn oid(s: &str) -> ObjectIdentifier {
@@ -423,8 +426,65 @@ fn nested_plugin(w: &mut HostWorld, name: String, plugin_id: String, id: String)
         m.plugin_id = oid(&plugin_id);
         m.transforms.truncate(1);
         m.transforms[0].id = oid(&id);
-        signed_der(m, 0)
+        lysis_testkit::signed_der_wide(m, "1.3.6.1.4.1.99999")
     });
+}
+
+#[given(expr = "an unsigned folder {string} claiming the plugin id {string}")]
+fn unsigned_claim(w: &mut HostWorld, name: String, plugin_id: String) {
+    install(folder(w), &name, |m| {
+        m.plugin_id = oid(&plugin_id);
+        let mut s = SignedPluginManifest::from_der(&signed_der(m, 0)).expect("der");
+        s.signatures.clear();
+        s.to_der().expect("der")
+    });
+}
+
+#[given(expr = "the manifest of {string} is cut short")]
+fn manifest_cut(w: &mut HostWorld, name: String) {
+    let path = folder(w).join(&name).join(format!("{name}.lysplugin"));
+    let bytes = std::fs::read(&path).expect("read");
+    std::fs::write(&path, &bytes[..bytes.len() / 2]).expect("write");
+}
+
+#[given(expr = "the trust policy asks for version {int} of the test plugin")]
+fn min_version(w: &mut HostWorld, n: u64) {
+    w.min_version = Some(n);
+}
+
+#[cfg(unix)]
+#[given(expr = "a folder {string} whose manifest is a named pipe")]
+fn piped(w: &mut HostWorld, name: String) {
+    let dir = folder(w).join(&name);
+    std::fs::create_dir(&dir).expect("mkdir");
+    rustix::fs::mknodat(
+        rustix::fs::CWD,
+        dir.join(format!("{name}.lysplugin")),
+        rustix::fs::FileType::Fifo,
+        rustix::fs::Mode::from_raw_mode(0o600),
+        0,
+    )
+    .expect("mkfifo");
+}
+
+#[cfg(unix)]
+#[given(expr = "the program of {string} is a link to its real file")]
+fn program_link(w: &mut HostWorld, name: String) {
+    let dir = folder(w).join(&name);
+    let program = dir.join(&name);
+    let real = dir.join("real");
+    std::fs::rename(&program, &real).expect("rename");
+    std::os::unix::fs::symlink(&real, &program).expect("symlink");
+}
+
+#[given(expr = "the largest plugin program is {int} octets")]
+fn max_program(w: &mut HostWorld, n: u64) {
+    w.max_program = Some(n);
+}
+
+#[given(expr = "at most {int} plugin folder is read")]
+fn max_plugins(w: &mut HostWorld, n: usize) {
+    w.max_plugins = Some(n);
 }
 
 #[given(expr = "the test plugin is installed as {string} named {string} in its manifest")]
@@ -492,6 +552,15 @@ fn scanned(w: &mut HostWorld) {
     }
     if let Some(n) = w.max_manifest {
         t.limits.max_plugin_manifest = n;
+    }
+    if let Some(n) = w.max_program {
+        t.max_program = n;
+    }
+    if let Some(n) = w.max_plugins {
+        t.max_plugins = n;
+    }
+    if let Some(n) = w.min_version {
+        t.policy.require_version(oid(lysis_testkit::TEST_PLUGIN), n);
     }
     w.set = Some(PluginSet::scan(folder(w), &t, SystemTime::now()).expect("scan"));
 }

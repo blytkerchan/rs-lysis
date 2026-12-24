@@ -37,7 +37,7 @@ Feature: Choosing which installed plugin serves an id
     And the program of "lysis-test-plugin" is changed after it was signed
     When the plugin folder is scanned
     Then the folder "lysis-test-plugin" is refused because "digest doesn't match its signed manifest"
-    And writing "1.3.6.1.4.1.49974.1.0.1.2.99.1.1" is refused because "digest doesn't match"
+    And writing "1.3.6.1.4.1.49974.1.0.1.2.99.1.1" is missing because "needs a plugin that offers"
 
   Scenario: A newest build that fails its check isn't replaced by an older one
     Given the test plugin is installed as "test-old" version 1 reading formats 1, 2
@@ -53,11 +53,68 @@ Feature: Choosing which installed plugin serves an id
     When the plugin folder is scanned
     Then writing "1.3.6.1.4.1.49974.1.0.1.2.99.1.1" is refused because "installed twice with versionNumber 1"
 
-  Scenario: Two plugins that offer one id are both refused
-    Given the test plugin is installed as "lysis-test-plugin" offering "1.3.6.1.4.1.49974.1.0.1.2.99.1.1.1"
-    And a plugin "nested" with id "1.3.6.1.4.1.49974.1.0.1.2.99.1" offering "1.3.6.1.4.1.49974.1.0.1.2.99.1.1.1"
+  Scenario: Two plugins whose ids nest are both refused, so no id has two owners or two roles
+    Given a plugin "outer" with id "1.3.6.1.4.1.99999.1" offering "1.3.6.1.4.1.99999.1.1.1"
+    And a plugin "inner" with id "1.3.6.1.4.1.99999.1.1" offering "1.3.6.1.4.1.99999.1.1.1.1"
     When the plugin folder is scanned
-    Then writing "1.3.6.1.4.1.49974.1.0.1.2.99.1.1.1" is refused because "is offered by two plugins"
+    Then writing "1.3.6.1.4.1.99999.1.1.1" is refused because "nests inside"
+    And writing "1.3.6.1.4.1.99999.1.1.1.1" is refused because "nests inside"
+
+  Scenario: An unsigned folder can't refuse plugins under the id it claims
+    Given the test plugin is installed as "lysis-test-plugin" version 1
+    And an unsigned folder "junk" claiming the plugin id "1.3.6.1.4.1.49974"
+    When the plugin folder is scanned
+    Then "1.3.6.1.4.1.49974.1.0.1.2.99.1.1" is written by "lysis-test-plugin"
+    And the folder "junk" is refused because "must carry 1 to 8 signatures"
+
+  Scenario: An unsigned folder claiming an installed plugin's id refuses that plugin
+    Given the test plugin is installed as "lysis-test-plugin" version 1
+    And an unsigned folder "junk" claiming the plugin id "1.3.6.1.4.1.49974.1.0.1.2.99"
+    When the plugin folder is scanned
+    Then writing "1.3.6.1.4.1.49974.1.0.1.2.99.1.1" is refused because "must carry 1 to 8 signatures"
+
+  Scenario: A newest build whose manifest no longer parses lets the older one serve
+    Given the test plugin is installed as "test-old" version 1 reading formats 1, 2
+    And the test plugin is installed as "test-new" version 2 reading formats 1, 2
+    And the manifest of "test-new" is cut short
+    When the plugin folder is scanned
+    Then format 1 of "1.3.6.1.4.1.49974.1.0.1.2.99.1.1" is read by "test-old"
+
+  Scenario: The trust policy's minimum version keeps the older build out
+    Given the test plugin is installed as "test-old" version 1 reading formats 1, 2
+    And the test plugin is installed as "test-new" version 2 reading formats 1, 2
+    And the manifest of "test-new" is cut short
+    And the trust policy asks for version 2 of the test plugin
+    When the plugin folder is scanned
+    Then the folder "test-old" is refused because "older than the 2 the trust policy asks for"
+    And reading format 1 of "1.3.6.1.4.1.49974.1.0.1.2.99.1.1" is missing because "needs a plugin that reads format 1"
+
+  @unix
+  Scenario: A manifest that isn't a regular file is refused without blocking
+    Given a folder "piped" whose manifest is a named pipe
+    When the plugin folder is scanned
+    Then the folder "piped" is refused because "isn't a regular file"
+
+  @unix
+  Scenario: A program that is a link is refused
+    Given the test plugin is installed as "lysis-test-plugin" version 1
+    And the program of "lysis-test-plugin" is a link to its real file
+    When the plugin folder is scanned
+    Then the folder "lysis-test-plugin" is refused because "isn't a regular file"
+
+  Scenario: A program over the size limit is refused
+    Given the test plugin is installed as "lysis-test-plugin" version 1
+    And the largest plugin program is 10 octets
+    When the plugin folder is scanned
+    Then the folder "lysis-test-plugin" is refused because "max-plugin-program"
+
+  Scenario: Only so many plugin folders are read
+    Given the test plugin is installed as "test-a" version 1
+    And the test plugin is installed as "test-b" version 2
+    And at most 1 plugin folder is read
+    When the plugin folder is scanned
+    Then the folder "test-b" is refused because "max-plugins"
+    And "test-a" is accepted
 
   Scenario: A manifest must name its folder
     Given the test plugin is installed as "lysis-test-plugin" named "something-else" in its manifest

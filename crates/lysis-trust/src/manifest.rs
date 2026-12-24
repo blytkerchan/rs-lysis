@@ -8,6 +8,31 @@ use crate::error::{Result, limit, refused, unsupported};
 use crate::oids;
 use crate::policy::{TrustLimits, TrustPolicy};
 
+/// Whether `name` can be a plugin's name, and so its folder's and program's
+/// name on every platform: 1 to 64 of `a-z`, `0-9`, `-`, `_` and `.`,
+/// starting with a letter or digit, not ending with `.`, and not a name
+/// Windows keeps for a device (`con`, `nul`, `com1` and the like, with or
+/// without an extension).
+#[must_use]
+pub fn good_name(name: &str) -> bool {
+    const DEVICES: [&str; 4] = ["con", "prn", "aux", "nul"];
+    let stem = name.split('.').next().unwrap_or(name);
+    let device = DEVICES.contains(&stem)
+        || (stem.len() == 4
+            && (stem.starts_with("com") || stem.starts_with("lpt"))
+            && stem.as_bytes()[3].is_ascii_digit());
+    (1..=64).contains(&name.len())
+        && name
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"-_.".contains(&b))
+        && !name.ends_with('.')
+        && !device
+}
+
 /// The plugin interface versions this build speaks.
 pub(crate) const INTERFACE_VERSIONS: [u64; 1] = [1];
 
@@ -17,11 +42,21 @@ pub(crate) fn check(
     policy: &TrustPolicy,
     limits: &TrustLimits,
 ) -> Result<DigestAlgorithm> {
-    if m.name.is_empty() || m.name.len() > 64 {
-        return refused("a plugin's name must be 1 to 64 octets");
+    if !good_name(&m.name) {
+        return refused(
+            "a plugin's name must be 1 to 64 of a-z, 0-9, '-', '_' and '.', starting with a letter or digit, and usable as a file name",
+        );
     }
-    if m.version.is_empty() || m.version.len() > 64 {
-        return refused("a plugin's version must be 1 to 64 octets");
+    if m.version.is_empty() || m.version.len() > 64 || !printable_ascii(&m.version) {
+        return refused("a plugin's version must be 1 to 64 printable ASCII characters");
+    }
+    if oids::is_strictly_under(&m.plugin_id, &oids::ID_LYSIS_PLUGIN)
+        && m.plugin_id.arcs().count() != oids::ID_LYSIS_PLUGIN.arcs().count() + 1
+    {
+        return refused(format!(
+            "{}'s plugin id {} must be one arc under id-lysis-plugin, so the role of each id is plain",
+            m.name, m.plugin_id
+        ));
     }
     if m.version_number == 0 {
         return refused("a plugin's versionNumber must be at least 1");
@@ -211,6 +246,7 @@ mod tests {
         refused_by(|m| m.name = "n".repeat(65), "name must be 1 to 64");
         refused_by(|m| m.version = String::new(), "version must be 1 to 64");
         refused_by(|m| m.version = "v".repeat(65), "version must be 1 to 64");
+        refused_by(|m| m.version = "tab\t".into(), "version must be 1 to 64");
         refused_by(|m| m.version_number = 0, "versionNumber must be at least 1");
         refused_by(
             |m| m.digest_algorithm = crate::algs::SignatureAlgorithm::MlDsa87.identifier(),
@@ -220,6 +256,28 @@ mod tests {
         m.interface_version = 9;
         let e = check(&m, &TrustPolicy::default(), &TrustLimits::default()).unwrap_err();
         assert_eq!(e.kind(), ErrorKind::Unsupported);
+    }
+
+    #[test]
+    fn file_names() {
+        for good in [
+            "lysis-preflate",
+            "a.b_c-1",
+            "9",
+            "console",
+            "com",
+            "com10",
+            "lpt",
+        ] {
+            assert!(good_name(good), "{good}");
+        }
+        let long = "a".repeat(65);
+        for bad in [
+            "", ".hidden", "-x", "Upper", "a/b", "a\\b", &long, "foo.", "con", "nul.txt", "com1",
+            "lpt9.x", "aux", "prn",
+        ] {
+            assert!(!good_name(bad), "{bad}");
+        }
     }
 
     #[test]
@@ -255,7 +313,7 @@ mod tests {
             "isn't in its codec arc",
         );
         // An id at der's length limit has no room for its arcs.
-        let mut full = o(ID);
+        let mut full = o("1.3.6.1.4.1.99999");
         while let Ok(longer) = full.push_arc(1) {
             full = longer;
         }

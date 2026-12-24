@@ -25,6 +25,9 @@ pub(crate) fn find<'a>(
     roots: &'a Roots,
     limits: &TrustLimits,
 ) -> Result<Option<Path<'a>>> {
+    if limits.max_path == 0 {
+        return limit("a certificate path below the root is longer than 0 certificates");
+    }
     let mut certs = vec![signer];
     loop {
         let top = certs[certs.len() - 1];
@@ -47,7 +50,7 @@ pub(crate) fn find<'a>(
         if certs.iter().any(|c| std::ptr::eq(*c, next)) {
             return Ok(None);
         }
-        if certs.len() == limits.max_path {
+        if certs.len() >= limits.max_path {
             return limit(format!(
                 "a certificate path below the root is longer than {} certificates",
                 limits.max_path
@@ -58,27 +61,36 @@ pub(crate) fn find<'a>(
 }
 
 impl Path<'_> {
+    /// Why the trust policy doesn't let this path's root anchor anything, if
+    /// it doesn't: distrusted, or of an algorithm it no longer allows. Such a
+    /// path counts as reaching no root, so the spare root can take over.
+    pub(crate) fn untrusted_root(&self, policy: &TrustPolicy) -> Option<String> {
+        let root = self.root;
+        if policy.is_distrusted(&root.digest) || policy.is_distrusted(&root.key_digest) {
+            return Some("a signature's path ends at a root the trust policy distrusts".to_owned());
+        }
+        (!policy.root_allows(root.key_alg)).then(|| {
+            format!(
+                "a signature's path ends at a {} root, which the trust policy doesn't allow",
+                root.key_alg.name()
+            )
+        })
+    }
+
     /// Check every certificate where it sits, at `now` (seconds since the
     /// epoch), under `policy`.
     pub(crate) fn check(&self, policy: &TrustPolicy, now: u64) -> Result<()> {
         let root = self.root;
-        if policy.is_distrusted(&root.digest) || policy.is_distrusted(&root.key_digest) {
-            return refused("the path ends at a root the trust policy distrusts");
-        }
-        if !policy.root_allows(root.key_alg) {
-            return refused(format!(
-                "the path ends at a {} root, which the trust policy doesn't allow",
-                root.key_alg.name()
-            ));
-        }
         if let Some((_, _, Some(n))) = root.basic
             && self.certs.len() - 1 > usize::from(n)
         {
             return refused("the path is longer than the root's path length allows");
         }
         for (i, c) in self.certs.iter().enumerate() {
-            let issuer = self.certs.get(i + 1).copied().unwrap_or(root);
-            if !c.signed_by(issuer) {
+            // The top certificate's signature was verified when its root was
+            // chosen.
+            let issuer = self.certs.get(i + 1).copied();
+            if issuer.is_some_and(|issuer| !c.signed_by(issuer)) {
                 return refused("a certificate's signature doesn't verify with its issuer's key");
             }
             if !policy.certificate_allows(c.key_alg) {

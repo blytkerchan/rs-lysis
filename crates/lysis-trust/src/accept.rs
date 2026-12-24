@@ -130,6 +130,8 @@ pub fn accept(
     let signed = SignedPluginManifest::from_der(bytes)
         .or_else(|e| damaged(format!("a plugin manifest isn't DER of its type: {e}")))?;
     let m = &signed.plugin_manifest;
+    // First, so no message names a plugin by a name that isn't checked.
+    let digest = manifest::check(m, policy, limits)?;
     if signed.signatures.is_empty() || signed.signatures.len() > MAX_SIGNATURES {
         return refused(format!(
             "{} must carry 1 to {MAX_SIGNATURES} signatures",
@@ -142,7 +144,6 @@ pub fn accept(
             m.name, limits.max_certificates
         ));
     }
-    let digest = manifest::check(m, policy, limits)?;
     let min = policy.min_version(&m.plugin_id);
     if m.version_number < min {
         return refused(format!(
@@ -152,6 +153,14 @@ pub fn accept(
     }
     let bundle = bundle(&signed, roots, limits)?;
     let now = now.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let mut signer_ids = BTreeSet::new();
+    if !signed
+        .signatures
+        .iter()
+        .all(|s| signer_ids.insert(s.signer_info.signer_id.digest.as_bytes()))
+    {
+        return refused(format!("one signer signs twice on {}", m.name));
+    }
     let mut signers = Vec::new();
     let mut ignored = Vec::new();
     for s in &signed.signatures {
@@ -164,7 +173,7 @@ pub fn accept(
         let why = if roots.is_empty() {
             "this lysis has no built-in root yet, so it accepts no plugin".to_owned()
         } else {
-            format!("no signature on {} reaches a built-in root", m.name)
+            format!("no signature on {} reaches a trusted built-in root", m.name)
         };
         return Err(Error::new(ErrorKind::Untrusted, why));
     }
@@ -179,20 +188,30 @@ pub fn accept(
     })
 }
 
-/// The plugin id and `versionNumber` a manifest claims, without checking
-/// anything else: so that a plugin whose newest build fails its check is
-/// refused rather than replaced by an older build. `None` when it isn't DER
-/// of its type or is over the size limit.
+/// What a manifest claims before anything is checked. Never trust it: it
+/// only lets a caller skip work, or refuse a plugin whose newest build
+/// fails its check rather than fall back to an older build.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Claim {
+    /// The plugin id it claims.
+    pub plugin_id: ObjectIdentifier,
+    /// The `versionNumber` it claims.
+    pub version_number: u64,
+    /// The name it claims.
+    pub name: String,
+}
+
+/// What a manifest claims, without checking anything else. `None` when it
+/// isn't DER of its type or is over the size limit.
 #[must_use]
-pub fn claimed_plugin(bytes: &[u8], limits: &TrustLimits) -> Option<(ObjectIdentifier, u64)> {
+pub fn claimed_plugin(bytes: &[u8], limits: &TrustLimits) -> Option<Claim> {
     if bytes.len() > limits.max_plugin_manifest {
         return None;
     }
-    SignedPluginManifest::from_der(bytes).ok().map(|s| {
-        (
-            s.plugin_manifest.plugin_id,
-            s.plugin_manifest.version_number,
-        )
+    SignedPluginManifest::from_der(bytes).ok().map(|s| Claim {
+        plugin_id: s.plugin_manifest.plugin_id,
+        version_number: s.plugin_manifest.version_number,
+        name: s.plugin_manifest.name,
     })
 }
 
@@ -250,6 +269,9 @@ fn signature(
     let Some(path) = chain::find(signer, bundle, roots, limits)? else {
         return Ok(Err("a signature's path reaches no built-in root".to_owned()));
     };
+    if let Some(why) = path.untrusted_root(policy) {
+        return Ok(Err(why));
+    }
     path.check(policy, now)?;
     let alg = SignatureAlgorithm::from_identifier(&info.algorithm);
     if alg != Some(signer.key_alg) {
@@ -309,9 +331,10 @@ mod tests {
     fn the_claimed_plugin_is_read_without_checks() {
         let m = lysis_testkit::manifest("p", 7, b"x", "x");
         let der = lysis_testkit::signed_der(&m, 0);
-        let (id, v) = claimed_plugin(&der, &TrustLimits::default()).unwrap();
-        assert_eq!(id.to_string(), lysis_testkit::TEST_PLUGIN);
-        assert_eq!(v, 7);
+        let c = claimed_plugin(&der, &TrustLimits::default()).unwrap();
+        assert_eq!(c.plugin_id.to_string(), lysis_testkit::TEST_PLUGIN);
+        assert_eq!(c.version_number, 7);
+        assert_eq!(c.name, "p");
         let small = TrustLimits {
             max_plugin_manifest: 10,
             ..TrustLimits::default()

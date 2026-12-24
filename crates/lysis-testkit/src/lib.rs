@@ -124,7 +124,7 @@ struct Tbs {
     signature: AlgorithmIdentifier,
     issuer: Name,
     validity: Validity,
-    subject: Name,
+    subject: Any,
     spki: Any,
     #[asn1(context_specific = "1", tag_mode = "IMPLICIT", optional = "true")]
     issuer_unique_id: Option<BitString>,
@@ -181,6 +181,8 @@ pub struct CertSpec {
     pub key_octets: Option<Vec<u8>>,
     /// Flip a bit of the signature.
     pub bad_signature: bool,
+    /// Use this DER as the subject name instead of `CN=<subject>`.
+    pub subject_der: Option<Vec<u8>>,
 }
 
 impl CertSpec {
@@ -204,6 +206,7 @@ impl CertSpec {
             key_alg: None,
             key_octets: None,
             bad_signature: false,
+            subject_der: None,
         }
     }
 
@@ -272,7 +275,13 @@ impl CertSpec {
                 not_before: time(self.not_before),
                 not_after: time(self.not_after),
             },
-            subject: name(&self.subject),
+            subject: Any::from_der(
+                &self
+                    .subject_der
+                    .clone()
+                    .unwrap_or_else(|| name(&self.subject).to_der().unwrap()),
+            )
+            .unwrap(),
             spki: Any::from_der(&spki.to_der().unwrap()).unwrap(),
             issuer_unique_id: self
                 .issuer_unique_id
@@ -528,4 +537,45 @@ pub fn install(
     let der = make(&mut m);
     std::fs::write(folder.join(format!("{name}.lysplugin")), der).unwrap();
     folder
+}
+
+/// A second issuing CA under the main root, allowed every private
+/// enterprise arc (`1.3.6.1.4.1`), for plugins outside Vlinder's arc.
+pub fn issuing_wide() -> &'static Issuing {
+    static WIDE: OnceLock<Issuing> = OnceLock::new();
+    WIDE.get_or_init(|| {
+        let cn = "Test Wide CA".to_owned();
+        let key = Key::ml_dsa(12);
+        let der = CertSpec::ca(
+            &cn,
+            ROOT_CN[0],
+            vec![PluginArc::Subtree(oid("1.3.6.1.4.1"))],
+        )
+        .issue(&key, &roots()[0].key);
+        Issuing { key, der, cn }
+    })
+}
+
+/// A whole signed manifest for `m` under [`issuing_wide`], its signer
+/// allowed `arc`, as DER.
+#[must_use]
+pub fn signed_der_wide(m: &PluginManifest, arc: &str) -> Vec<u8> {
+    let key = Key::ml_dsa(22);
+    let wide = issuing_wide();
+    let cert = CertSpec::signer(
+        "Test Wide Signer",
+        &wide.cn,
+        vec![PluginArc::Subtree(oid(arc))],
+    )
+    .issue(&key, &wide.key);
+    sign(
+        m,
+        &[Signer {
+            cert: &cert,
+            key: &key,
+        }],
+        &[&cert, &wide.der],
+    )
+    .to_der()
+    .unwrap()
 }

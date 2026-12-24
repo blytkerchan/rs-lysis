@@ -76,6 +76,9 @@ impl Cert {
             Outer::from_der(der).or_else(|e| damaged(format!("a certificate isn't DER: {e}")))?;
         let cert = Certificate::from_der(der)
             .or_else(|e| damaged(format!("a certificate isn't X.509: {e}")))?;
+        if cert.to_der().ok().as_deref() != Some(der) {
+            return damaged("a certificate isn't DER: it doesn't re-encode to the same octets");
+        }
         let tbs = cert.tbs_certificate();
         if tbs.version() != Version::V3 {
             return refused("a certificate isn't X.509 version 3");
@@ -371,6 +374,24 @@ mod tests {
         let mut other_key = issuer;
         other_key.public_key = Key::ml_dsa(3).public_key();
         assert!(!child.signed_by(&other_key));
+    }
+
+    #[test]
+    fn a_certificate_must_be_der_as_it_stands() {
+        // A multi-valued RDN with its two values out of DER order: der
+        // sorts a SET OF when it decodes, so the names would be compared in
+        // a form the issuer never signed.
+        let atv = |v: u8| [0x30, 0x08, 0x06, 0x03, 0x55, 0x04, 0x03, 0x0c, 0x01, v];
+        let mut name = vec![0x30, 0x16, 0x31, 0x14];
+        name.extend(atv(b'b'));
+        name.extend(atv(b'a'));
+        let mut s = spec();
+        s.subject_der = Some(name);
+        let e = parse_spec(&s).unwrap_err();
+        assert!(
+            e.message().contains("doesn't re-encode to the same octets"),
+            "{e}"
+        );
     }
 
     #[test]

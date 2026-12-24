@@ -20,6 +20,8 @@ use x509_cert::ext::pkix::KeyUsages;
 enum Second {
     Unanchored,
     OtherManifest,
+    Spare,
+    Same,
 }
 
 /// `CertSpec` has no `Debug`; the world needs one.
@@ -177,11 +179,38 @@ impl TrustWorld {
                 key: &other_key,
             });
         }
+        let second_key = Key::ml_dsa(23);
+        let second =
+            CertSpec::signer("Second Signer", &issuer_cn, arcs()).issue(&second_key, issuer_key);
+        if matches!(self.second, Some(Second::OtherManifest)) {
+            certs.push(&second);
+        }
+        let spare_key = Key::ml_dsa(21);
+        let spare = CertSpec::signer("Spare Signer", &issuing(1).cn, arcs())
+            .issue(&spare_key, &issuing(1).key);
+        if matches!(self.second, Some(Second::Spare)) {
+            certs.push(&spare);
+            certs.push(&issuing(1).der);
+            signers.push(Signer {
+                cert: &spare,
+                key: &spare_key,
+            });
+        }
         let mut signed = sign(&self.manifest, &signers, &certs);
+        if matches!(self.second, Some(Second::Same)) {
+            signed.signatures.push(signed.signatures[0].clone());
+        }
         if matches!(self.second, Some(Second::OtherManifest)) {
             let mut m = self.manifest.clone();
             m.version_number = 9;
-            let s = sign(&m, &signers, &certs);
+            let s = sign(
+                &m,
+                &[Signer {
+                    cert: &second,
+                    key: &second_key,
+                }],
+                &certs,
+            );
             signed.signatures.push(s.signatures[0].clone());
         }
         if let Some(n) = self.signature_count {
@@ -511,6 +540,44 @@ fn same_subject(w: &mut TrustWorld) {
 #[given(expr = "a manifest may carry at most {int} certificate")]
 fn max_certs(w: &mut TrustWorld, n: usize) {
     w.limits.max_certificates = n;
+}
+
+#[given("a second signature under the spare root")]
+fn second_spare(w: &mut TrustWorld) {
+    w.second = Some(Second::Spare);
+}
+
+#[given("the manifest carries the same signature twice")]
+fn same_twice(w: &mut TrustWorld) {
+    w.second = Some(Second::Same);
+}
+
+#[given(expr = "the manifest's plugin id is {string} offering {string}")]
+fn plugin_id(w: &mut TrustWorld, id: String, offer: String) {
+    w.manifest.plugin_id = oid(&id);
+    w.manifest.transforms.truncate(1);
+    w.manifest.transforms[0].id = oid(&offer);
+}
+
+#[given("the manifest's name has a terminal escape in it")]
+fn name_escape(w: &mut TrustWorld) {
+    w.manifest.name = "x\u{1b}[2J\u{7}".into();
+}
+
+#[given("the manifest's version has a terminal escape in it")]
+fn version_escape(w: &mut TrustWorld) {
+    w.manifest.version = "1\u{1b}]0;pwned\u{7}".into();
+}
+
+#[then("the refusal holds no control character")]
+fn no_control(w: &mut TrustWorld) {
+    let e = w
+        .result
+        .as_ref()
+        .expect("checked")
+        .as_ref()
+        .expect_err("refused");
+    assert!(!e.message().chars().any(char::is_control), "{e:?}");
 }
 
 #[when("the plugin is checked")]
