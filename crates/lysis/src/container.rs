@@ -337,6 +337,7 @@ fn check_manifest(m: &Manifest, hash: HashAlgorithm, header_digest: &Digest) -> 
     if m.header_digest != *header_digest {
         return Err(Error::DigestMismatch("the manifest's header digest".into()));
     }
+    check_previous_pair(m, hash)?;
     let blob_keys: Vec<Vec<u8>> = m.blobs.iter().map(|b| b.key.der_key()).collect();
     if !sorted_unique(&blob_keys) {
         return format_err("manifest blobs are not sorted and unique");
@@ -431,6 +432,29 @@ fn check_previous(
         return format_err("the trailer after the previous manifest doesn't point at it");
     }
     Ok((hdr, len, t.manifest_digest))
+}
+
+/// A manifest's `previous` and `previousDigest` come together: both or
+/// neither, the digest with the header's hash.
+fn check_previous_pair(m: &Manifest, hash: HashAlgorithm) -> Result<()> {
+    match (m.previous, &m.previous_digest) {
+        (None, None) => Ok(()),
+        (Some(_), Some(d)) => d.check(hash, "the manifest's previous digest"),
+        (Some(_), None) => format_err("a manifest names a previous manifest but not its digest"),
+        (None, Some(_)) => format_err("a manifest has a previous digest but no previous manifest"),
+    }
+}
+
+/// Check a manifest's `previousDigest` against the digest of the manifest
+/// record its `previous` points at, as that record's trailer gives it or as
+/// computed from the record.
+fn check_previous_digest(want: Option<&Digest>, previous: &[u8]) -> Result<()> {
+    if want.map(Digest::bytes) != Some(previous) {
+        return Err(Error::DigestMismatch(
+            "the previous manifest's digest doesn't match the record it names".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// The record at `offset`, which must end by `end`, and the length of
@@ -550,7 +574,8 @@ impl ReaderState {
             return format_err("a blob offset points outside the records before the manifest");
         }
         if let Some(prev) = manifest.previous {
-            check_previous(inner, prev, header_end, manifest_offset)?;
+            let (_, _, digest) = check_previous(inner, prev, header_end, manifest_offset)?;
+            check_previous_digest(manifest.previous_digest.as_ref(), digest.bytes())?;
         }
         let blob_index = manifest
             .blobs
@@ -594,6 +619,7 @@ impl ReaderState {
         let mut count = newest.len() as u64;
         let mut tables = vec![newest];
         let mut previous = self.manifest.previous;
+        let mut want = self.manifest.previous_digest.clone();
         let mut hi = self.manifest_offset;
         while let Some(offset) = previous {
             if tables.len() >= self.max_records {
@@ -606,21 +632,25 @@ impl ReaderState {
             }
             inner.seek(SeekFrom::Start(offset + hdr))?;
             let value = read_value(inner, len)?;
-            if record_digest(hash, RecordKind::Manifest, &value) != digest.bytes() {
+            let actual = record_digest(hash, RecordKind::Manifest, &value);
+            if actual != digest.bytes() {
                 return Err(Error::DigestMismatch(format!("the manifest at {offset}")));
             }
+            check_previous_digest(want.as_ref(), &actual)?;
             let m = Manifest::from_der(&value)?;
             if m.header_digest != self.header_digest {
                 return Err(Error::DigestMismatch(format!(
                     "the header digest of the manifest at {offset}"
                 )));
             }
+            check_previous_pair(&m, hash)?;
             crate::steps::check_table(m.transforms_used.as_deref())?;
             let table = m.transforms_used.unwrap_or_default();
             count += table.len() as u64;
             crate::steps::check_count(count, self.max_plugin_steps)?;
             tables.push(table);
             previous = m.previous;
+            want = m.previous_digest;
             hi = offset;
         }
         tables.reverse();
@@ -648,6 +678,8 @@ impl ReaderState {
         let mut manifests: Vec<u64> = Vec::new();
         let mut tables: Vec<Vec<TransformUse>> = Vec::new();
         let mut steps = 0u64;
+        // The newest manifest checked so far, and its digest.
+        let mut last: Option<(u64, Digest)> = None;
         let mut offset = self.header_end;
         let mut records = 1usize;
         let mut last_was_group = false;
@@ -675,8 +707,9 @@ impl ReaderState {
                             ))
                         })?;
                     records += 1;
-                    let table =
-                        self.check_group(inner, (span, hdr), trailer, &blobs, manifests.last())?;
+                    let (table, digest) =
+                        self.check_group(inner, (span, hdr), trailer, &blobs, last.as_ref())?;
+                    last = Some((offset, digest));
                     steps += table.len() as u64;
                     crate::steps::check_count(steps, self.max_plugin_steps)?;
                     tables.push(table);
@@ -713,8 +746,8 @@ impl ReaderState {
         (manifest, hdr): (RecordSpan, u64),
         trailer: RecordSpan,
         blobs: &BTreeMap<u64, Vec<u8>>,
-        before: Option<&u64>,
-    ) -> Result<Vec<TransformUse>> {
+        before: Option<&(u64, Digest)>,
+    ) -> Result<(Vec<TransformUse>, Digest)> {
         let hash = self.header.digest_algorithm;
         let offset = manifest.offset;
         if trailer.len > MAX_TRAILER_RECORD {
@@ -768,18 +801,22 @@ impl ReaderState {
             }
         }
         let table = m.transforms_used.clone().unwrap_or_default();
+        let digest = t.manifest_digest;
         match (before, m.previous) {
-            (None, None) => Ok(table),
+            (None, None) => Ok((table, digest)),
             (Some(_), None) => format_err(format!(
                 "the manifest at {offset} has no previous manifest, but isn't the first"
             )),
             (None, Some(_)) => format_err(format!(
                 "the first manifest, at {offset}, names a previous manifest"
             )),
-            (Some(want), Some(got)) if *want != got => format_err(format!(
+            (Some((want, _)), Some(got)) if *want != got => format_err(format!(
                 "the manifest at {offset} doesn't point at the manifest before it"
             )),
-            (Some(_), Some(_)) => Ok(table),
+            (Some((_, d)), Some(_)) => {
+                check_previous_digest(m.previous_digest.as_ref(), d.bytes())?;
+                Ok((table, digest))
+            }
         }
     }
 
@@ -1008,6 +1045,8 @@ struct WriterState {
     hash: HashAlgorithm,
     header_digest: Digest,
     previous: Option<u64>,
+    /// The digest of the manifest record at `previous`.
+    previous_digest: Option<Digest>,
     chunking: Option<crate::format::ChunkingParams>,
     /// Maps keyed by the DER of the digest.
     blobs: BTreeMap<Vec<u8>, BlobLocation>,
@@ -1047,6 +1086,7 @@ impl WriterState {
             hash: header.digest_algorithm,
             header_digest: Digest::of(header.digest_algorithm, &value),
             previous: None,
+            previous_digest: None,
             chunking: None,
             blobs: BTreeMap::new(),
             contents: BTreeMap::new(),
@@ -1195,6 +1235,7 @@ impl WriterState {
             files: self.files.into_values().collect(),
             // This version writes no plugin steps, so an append adds none.
             transforms_used: None,
+            previous_digest: self.previous_digest,
         };
         let rec = encode_record(RecordKind::Manifest, &manifest)?;
         if rec.len() as u64 > self.max_manifest {
@@ -1220,6 +1261,7 @@ impl WriterState {
             hash: reader.header.digest_algorithm,
             header_digest: reader.header_digest.clone(),
             previous: Some(reader.manifest_offset),
+            previous_digest: Some(reader.manifest_digest.clone()),
             chunking: m.chunking.clone(),
             blobs: m.blobs.into_iter().map(|b| (b.key.der_key(), b)).collect(),
             contents: m
@@ -1783,6 +1825,10 @@ mod tests {
         let hash = r.header().digest_algorithm;
         let mut m = r.manifest().clone();
         f(&mut m);
+        if m.previous.is_some() && m.previous_digest.is_none() {
+            // A digest of the right form, so the checks behind it are reached.
+            m.previous_digest = Some(Digest::of(hash, b"not the previous manifest"));
+        }
         let rec = encode_record(RecordKind::Manifest, &m).expect("manifest");
         let mut out = bytes[..usize::try_from(offset).expect("small")].to_vec();
         out.extend(&rec);
@@ -1806,6 +1852,31 @@ mod tests {
         let mut out = bytes.to_vec();
         out[start..end].copy_from_slice(&rec);
         out[end..end + trailer.len()].copy_from_slice(&trailer);
+        out
+    }
+
+    /// Give the newest manifest the digest of whatever record its
+    /// `previous` names now, and reseal it, without opening the archive: what
+    /// someone who rewrites the archive can do.
+    fn relink(bytes: &[u8]) -> Vec<u8> {
+        let t = read_trailer(&mut Cursor::new(bytes)).expect("trailer");
+        let at = usize::try_from(t.manifest_offset).expect("small");
+        let end = usize::try_from(t.trailer_offset).expect("small");
+        let mut cur = Cursor::new(bytes);
+        let (hdr, _) =
+            read_record_head_at(&mut cur, t.manifest_offset, RecordKind::Manifest).expect("head");
+        let mut m = Manifest::from_der(&bytes[at + hdr as usize..end]).expect("manifest");
+        let hash = m.header_digest.check_plain("h").expect("plain");
+        let prev = m.previous.expect("previous");
+        let (phdr, plen) =
+            read_record_head_at(&mut cur, prev, RecordKind::Manifest).expect("previous head");
+        let p = usize::try_from(prev).expect("small");
+        let pend = p + usize::try_from(phdr + plen).expect("small");
+        m.previous_digest = Some(Digest::of(hash, &bytes[p..pend]));
+        let rec = encode_record(RecordKind::Manifest, &m).expect("manifest");
+        let mut out = bytes[..at].to_vec();
+        out.extend(&rec);
+        out.extend(Trailer::record(t.manifest_offset, Digest::of(hash, &rec)).expect("trailer"));
         out
     }
 
@@ -1883,28 +1954,32 @@ mod tests {
                 .expect_err("damaged")
                 .contains("digest mismatch")
         );
-        let other_header = patch_older(&second, older, |m| {
+        let unlinked = patch_older(&second, older, |m| {
+            m.transforms_used.as_mut().expect("table")[0].format_version = 2;
+        });
+        assert!(open_err(unlinked).contains("previous manifest's digest"));
+        let other_header = relink(&patch_older(&second, older, |m| {
             let mut d = m.header_digest.digest.as_bytes().to_vec();
             d[0] ^= 1;
             m.header_digest.digest = OctetString::new(d).expect("octets");
-        });
+        }));
         assert!(
             walk(&other_header, &ReaderLimits::default())
                 .expect_err("header")
                 .contains("header digest")
         );
-        let format_0 = patch_older(&second, older, |m| {
+        let format_0 = relink(&patch_older(&second, older, |m| {
             m.transforms_used.as_mut().expect("table")[0].format_version = 0;
-        });
+        }));
         assert!(
             walk(&format_0, &ReaderLimits::default())
                 .expect_err("format 0")
                 .contains("format version 0")
         );
-        let twice = patch_older(&second, older, |m| {
+        let twice = relink(&patch_older(&second, older, |m| {
             let t = m.transforms_used.as_mut().expect("table");
             t[1] = t[0].clone();
-        });
+        }));
         assert!(
             walk(&twice, &ReaderLimits::default())
                 .expect_err("twice")
@@ -1954,9 +2029,19 @@ mod tests {
         let (hdr, len) = read_record_head_at(&mut cur, older, RecordKind::Manifest).expect("head");
         let end = usize::try_from(older + hdr + len).expect("small");
         let rec = &second[usize::try_from(older).expect("small")..end];
-        let trailer = Trailer::record(older, Digest::of(HashAlgorithm::Sha3_256, rec)).expect("t");
+        // The right octets under another hash's name: they pass the newest
+        // manifest's previous digest, which compares octets, but not the walk.
+        let named_wrong = Digest::from_bytes(
+            HashAlgorithm::Sha3_256,
+            Digest::of(HashAlgorithm::Sha2_256, rec).bytes().to_vec(),
+        );
+        let trailer = Trailer::record(older, named_wrong).expect("t");
         other_hash[end..end + trailer.len()].copy_from_slice(&trailer);
-        assert!(walk(&other_hash, &ReaderLimits::default()).is_err());
+        assert!(
+            walk(&other_hash, &ReaderLimits::default())
+                .expect_err("hash")
+                .contains("trailer's manifest digest")
+        );
     }
 
     #[test]
@@ -2700,6 +2785,7 @@ mod tests {
             let r = ContainerReader::open(Cursor::new(base.clone())).expect("open");
             let mut m = r.manifest().clone();
             m.previous = Some(mo);
+            m.previous_digest = Some(Digest::of(HashAlgorithm::Sha2_256, b"x"));
             let new_mo = mo + rec.len() as u64;
             let mrec = encode_record(RecordKind::Manifest, &m).expect("manifest");
             bytes.extend(&mrec);
@@ -2883,7 +2969,8 @@ mod tests {
             rec.len() as u64,
             &rec,
         );
-        let mut r = ContainerReader::open(Cursor::new(edited)).expect("open");
+        assert!(open_err(edited.clone()).contains("previous manifest's digest"));
+        let mut r = ContainerReader::open(Cursor::new(relink(&edited))).expect("open");
         let err = r.check_chain().expect_err("hash").to_string();
         assert!(err.contains("header's hash"), "{err}");
     }
@@ -2901,6 +2988,7 @@ mod tests {
             let r = ContainerReader::open(Cursor::new(base.clone())).expect("open");
             let mut m = r.manifest().clone();
             m.previous = Some(mo);
+            m.previous_digest = Some(Digest::of(HashAlgorithm::Sha2_256, b"x"));
             let new_mo = mo + recs.len() as u64;
             let mrec = encode_record(RecordKind::Manifest, &m).expect("manifest");
             bytes.extend(&mrec);

@@ -522,6 +522,12 @@ pub struct Manifest {
     /// index. Each append keeps the previous table and adds at the end.
     #[asn1(context_specific = "4", optional = "true")]
     pub transforms_used: Option<Vec<TransformUse>>,
+    /// The digest of the previous manifest record (its tag, length and
+    /// value, with the header's hash), the one `previous` points at; there
+    /// exactly when `previous` is. It binds the whole chain to the newest
+    /// manifest, and so to the trailer.
+    #[asn1(context_specific = "7", optional = "true")]
+    pub previous_digest: Option<Digest>,
 }
 
 /// The last record: where the newest manifest is. A reader finds it from the
@@ -865,6 +871,7 @@ mod tests {
                 format_version: 1,
                 implementation: "lysis-preflate 0.1.0; preflate-rs 0.7.6".into(),
             }]),
+            previous_digest: Some(Digest::of(hash, b"previous manifest")),
         };
         let der = m.to_der().expect("encodes");
         assert_eq!(Manifest::from_der(&der).expect("decodes"), m);

@@ -502,17 +502,98 @@ fn archive_with_size(world: &mut LibWorld, path: String, size: usize) {
 
 /// Replace the newest manifest with `f` applied to it, with a new trailer
 /// that matches, as a writer that meant it would.
+/// Rewrite the newest manifest and reseal its trailer, without opening the
+/// archive, so a damaged chain can still be changed.
 fn rewrite_newest(world: &mut LibWorld, f: impl FnOnce(&mut Manifest)) {
-    let r = ContainerReader::open(Cursor::new(world.archive.clone())).expect("open");
-    let offset = r.manifest_offset();
-    let mut m = r.manifest().clone();
+    let t = read_trailer(&mut Cursor::new(world.archive.clone())).expect("trailer");
+    let offset = t.manifest_offset;
+    let rec = &world.archive[usize::try_from(offset).expect("small")
+        ..usize::try_from(t.trailer_offset).expect("small")];
+    let mut m = Manifest::from_der(record_value(rec)).expect("manifest");
+    let hash = m.header_digest.check_plain("header digest").expect("plain");
     f(&mut m);
-    let hash = r.header().digest_algorithm;
     let rec = encode_record(RecordKind::Manifest, &m).expect("manifest");
     let mut bytes = world.archive[..usize::try_from(offset).expect("small")].to_vec();
     bytes.extend(&rec);
     bytes.extend(Trailer::record(offset, Digest::of(hash, &rec)).expect("trailer"));
     world.archive = bytes;
+}
+
+/// A record's value: what follows its tag and length.
+fn record_value(rec: &[u8]) -> &[u8] {
+    let at = if rec[1] < 0x80 {
+        2
+    } else {
+        2 + usize::from(rec[1] & 0x7f)
+    };
+    &rec[at..]
+}
+
+/// The digest of the first manifest record, with the header's hash.
+fn first_manifest_digest(world: &LibWorld) -> Digest {
+    let s = first_span(world, RecordKind::Manifest);
+    let rec = &world.archive[usize::try_from(s.offset).expect("small")
+        ..usize::try_from(s.offset + s.len).expect("small")];
+    let m = Manifest::from_der(record_value(rec)).expect("manifest");
+    Digest::of(m.header_digest.check_plain("h").expect("plain"), rec)
+}
+
+#[when("the newest manifest's previous digest is rewritten to match")]
+fn previous_digest_to_match(world: &mut LibWorld) {
+    let d = first_manifest_digest(world);
+    rewrite_newest(world, |m| m.previous_digest = Some(d));
+}
+
+#[when("the newest manifest's previous digest is removed")]
+fn remove_previous_digest(world: &mut LibWorld) {
+    rewrite_newest(world, |m| m.previous_digest = None);
+}
+
+#[when("the newest manifest is given a previous digest")]
+fn give_previous_digest(world: &mut LibWorld) {
+    rewrite_newest(world, |m| {
+        m.previous_digest = Some(m.header_digest.clone());
+    });
+}
+
+#[when("one byte of the newest manifest's previous digest is changed")]
+fn change_previous_digest(world: &mut LibWorld) {
+    rewrite_newest(world, |m| {
+        let d = m.previous_digest.as_mut().expect("previous digest");
+        let hash = d.check_plain("d").expect("plain");
+        let mut b = d.bytes().to_vec();
+        b[0] ^= 1;
+        *d = Digest::from_bytes(hash, b);
+    });
+}
+
+#[when(expr = "the newest manifest's previous digest is taken with {string}")]
+fn previous_digest_with(world: &mut LibWorld, hash: String) {
+    let s = first_span(world, RecordKind::Manifest);
+    let rec = world.archive[usize::try_from(s.offset).expect("small")
+        ..usize::try_from(s.offset + s.len).expect("small")]
+        .to_vec();
+    rewrite_newest(world, |m| {
+        m.previous_digest = Some(Digest::of(hash_named(&hash), &rec))
+    });
+}
+
+#[then("the newest manifest's previous digest is the digest of the first manifest's record")]
+fn previous_digest_is_first(world: &mut LibWorld) {
+    let r = ContainerReader::open(Cursor::new(world.archive.clone())).expect("open");
+    assert_eq!(
+        r.manifest().previous_digest,
+        Some(first_manifest_digest(world))
+    );
+}
+
+#[then("the first manifest has no previous digest")]
+fn first_has_none(world: &mut LibWorld) {
+    let s = first_span(world, RecordKind::Manifest);
+    let rec = &world.archive[usize::try_from(s.offset).expect("small")
+        ..usize::try_from(s.offset + s.len).expect("small")];
+    let m = Manifest::from_der(record_value(rec)).expect("manifest");
+    assert!(m.previous.is_none() && m.previous_digest.is_none());
 }
 
 fn first_span(world: &LibWorld, kind: RecordKind) -> lysis::container::RecordSpan {
@@ -574,13 +655,22 @@ fn chain_fails(world: &mut LibWorld, want: String) {
 
 #[when("the newest manifest's previous manifest is removed")]
 fn remove_previous(world: &mut LibWorld) {
-    rewrite_newest(world, |m| m.previous = None);
+    rewrite_newest(world, |m| {
+        m.previous = None;
+        m.previous_digest = None;
+    });
 }
 
 #[when("the newest manifest's previous manifest is set to the first manifest")]
 fn previous_to_first(world: &mut LibWorld) {
+    // Someone who rewrites the newest manifest can also give it the first
+    // manifest's digest; the chain check still finds the skipped append.
     let first = first_span(world, RecordKind::Manifest).offset;
-    rewrite_newest(world, |m| m.previous = Some(first));
+    let d = first_manifest_digest(world);
+    rewrite_newest(world, |m| {
+        m.previous = Some(first);
+        m.previous_digest = Some(d);
+    });
 }
 
 #[when("the newest manifest's previous manifest is set to the first blob")]

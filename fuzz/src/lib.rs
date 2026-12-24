@@ -172,8 +172,9 @@ fn chain_base() -> &'static Vec<Vec<u8>> {
 
 /// Use the input as the three manifests of a valid archive (the first two
 /// each behind a two-octet big-endian length, the third the rest), with
-/// every trailer's offset, digest and CRC recomputed, so the older manifests
-/// and the links between them get fuzzed by the chain check.
+/// every trailer's offset, digest and CRC recomputed, and every previous
+/// digest that a manifest names set to the record before it, so the older
+/// manifests and the links between them get fuzzed by the chain check.
 pub fn sealed_chain(data: &[u8]) {
     if let Some(archive) = chain_archive(data) {
         open_archive(&archive);
@@ -199,14 +200,24 @@ fn chain_archive(data: &[u8]) -> Option<Vec<u8>> {
         rest = &tail[len..];
     }
     values.push(rest);
+    let hash = lysis::HashAlgorithm::Sha2_256;
     let mut archive = groups[0].clone();
+    let mut previous: Option<Digest> = None;
     for (blobs, value) in groups[1..].iter().zip(values) {
         archive.extend(blobs);
         let offset = archive.len() as u64;
-        let record = wrap_record(RecordKind::Manifest, value);
-        let digest = Digest::of(lysis::HashAlgorithm::Sha2_256, &record);
+        // A manifest that names a previous digest gets the right one, so the
+        // checks behind it are reached; leaving it out is still fuzzed.
+        let fixed = Manifest::from_der(value).ok().and_then(|mut m| {
+            m.previous_digest.as_ref()?;
+            m.previous_digest.clone_from(&previous);
+            m.to_der().ok()
+        });
+        let record = wrap_record(RecordKind::Manifest, fixed.as_deref().unwrap_or(value));
+        let digest = Digest::of(hash, &record);
         archive.extend(&record);
-        archive.extend(Trailer::record(offset, digest).expect("trailer"));
+        archive.extend(Trailer::record(offset, digest.clone()).expect("trailer"));
+        previous = Some(digest);
     }
     Some(archive)
 }
@@ -391,6 +402,16 @@ mod tests {
         r.check_chain().expect("chain");
         assert_eq!(r.transforms().expect("table").len(), 3);
         sealed_chain(include_bytes!("../seeds/chains/plugins"));
+        let mixed = chain_archive(include_bytes!("../seeds/chains/mixed")).expect("long enough");
+        let mut r = ContainerReader::open(Cursor::new(&mixed[..])).expect("open");
+        assert_eq!(r.check_chain().expect("chain").len(), 3);
+        for seed in ["appended", "mixed", "plugins"] {
+            let path = format!("{}/seeds/archives/{seed}.lys", env!("CARGO_MANIFEST_DIR"));
+            let bytes = std::fs::read(path).expect("seed");
+            let mut r = ContainerReader::open(Cursor::new(&bytes[..])).expect("open");
+            r.check_chain()
+                .expect("each append names the manifest before it");
+        }
 
         let rich = include_bytes!("../seeds/archives/rich.lys");
         let mut r = ContainerReader::open(Cursor::new(&rich[..])).expect("open");
