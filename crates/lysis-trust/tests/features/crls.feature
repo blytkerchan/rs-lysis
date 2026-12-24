@@ -79,6 +79,13 @@ Feature: Revocation of plugin signers against the signing time
     When the plugin is checked
     Then it is refused because "is revoked"
 
+  Scenario: A key compromise listed after the signer expired still counts
+    Given the signer's certificate expired 2 days before now
+    And the issuing CA's CRL number 2, issued 8 days after the signing time, revokes nothing
+    And the issuing CA's CRL number 3, issued after the signer expired, revokes its key as compromised
+    When the plugin is checked
+    Then it is refused because "revoked before the signature was made"
+
   Scenario: Two different CRLs with the same number are refused
     Given the issuing CA's CRL number 1 revokes the signer's certificate from 1 day before the signing time
     When the plugin is checked

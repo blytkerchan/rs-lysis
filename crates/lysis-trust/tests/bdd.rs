@@ -1308,3 +1308,25 @@ fn stale_revocation(w: &mut TrustWorld) {
     crl.revoked = vec![Revoked::of(&w.signer.0, SIGNED_AT - DAY)];
     w.only_issuing_crl(&crl);
 }
+
+#[given("the issuing CA's CRL number 2, issued 8 days after the signing time, revokes nothing")]
+fn covering_empty(w: &mut TrustWorld) {
+    let i = w.root;
+    let mut crl = CrlSpec::new(&issuing(i).cn);
+    crl.number = Some(vec![2]);
+    crl.this_update = SIGNED_AT + 8 * DAY;
+    w.extra_crls.push(crl.issue(&issuing(i).key));
+}
+
+#[given(
+    "the issuing CA's CRL number 3, issued after the signer expired, revokes its key as compromised"
+)]
+fn compromised_after_expiry(w: &mut TrustWorld) {
+    let i = w.root;
+    let mut crl = CrlSpec::new(&issuing(i).cn);
+    crl.number = Some(vec![3]);
+    let mut r = Revoked::of(&w.signer.0, NOW - DAY);
+    r.reason = Some(1);
+    crl.revoked = vec![r];
+    w.extra_crls.push(crl.issue(&issuing(i).key));
+}

@@ -232,7 +232,8 @@ pub(crate) fn check(path: &Path<'_>, crls: &[Crl], when: When, policy: &TrustPol
             .filter(|crl| allowed && crl.issued_by(issuer))
             .collect();
         // A CRL issued after the certificate expired, that doesn't keep
-        // expired certificates, may have dropped it: it says nothing of it.
+        // expired certificates, may have dropped it, so it can't vouch for
+        // it.
         let covering = issued.iter().copied().filter(|crl| crl.covers(c));
         let Some(crl) = covering.clone().max_by(|a, b| number_order(a, b)) else {
             if !policy.crl_required() {
@@ -269,7 +270,14 @@ pub(crate) fn check(path: &Path<'_>, crls: &[Crl], when: When, policy: &TrustPol
                 When::Now(_) => "the newest CRL from a certificate's issuer isn't current",
             });
         }
-        if let Some(e) = crl.entries.iter().find(|e| e.serial == c.serial) {
+        // The deciding CRL, and any newer one from the issuer, even one that
+        // can't vouch for an expired certificate: a revocation it lists
+        // still counts, as for a key found compromised after expiry.
+        let entry = issued
+            .iter()
+            .filter(|o| number_order(o, crl).is_ge())
+            .find_map(|o| o.entries.iter().find(|e| e.serial == c.serial));
+        if let Some(e) = entry {
             let from = match (e.invalidity, e.compromise) {
                 (Some(t), _) => t,
                 (None, true) => c.not_before,

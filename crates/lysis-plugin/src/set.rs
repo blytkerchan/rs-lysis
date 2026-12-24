@@ -371,11 +371,8 @@ fn crls_beside(folder: &Path, name: &str, limits: &TrustLimits) -> Result<Vec<Ve
         let is_crl = path
             .extension()
             .is_some_and(|x| x.eq_ignore_ascii_case(CRL_EXTENSION));
-        if is_crl
-            && file
-                .as_deref()
-                .is_some_and(|f| f != program && f != manifest)
-        {
+        let own = |f: &str| f.eq_ignore_ascii_case(&program) || f.eq_ignore_ascii_case(&manifest);
+        if is_crl && file.as_deref().is_some_and(|f| !own(f)) {
             paths.push(path);
             if paths.len() > limits.max_crls {
                 return Err(format!(
