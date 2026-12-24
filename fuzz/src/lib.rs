@@ -244,7 +244,7 @@ fn fuzz_limits() -> lysis::limits::ReaderLimits {
     lysis::limits::ReaderLimits {
         max_manifest: 1 << 20,
         max_zstd_window_log: 20,
-        max_xz_memory: 1 << 20,
+        max_xz_memory: lysis::limits::MAX_XZ_MEMORY.floor,
         ..lysis::limits::ReaderLimits::default()
     }
 }
@@ -253,7 +253,9 @@ fn fuzz_limits() -> lysis::limits::ReaderLimits {
 /// file. Whatever `extract` returns `Ok` for must hash to the file's
 /// content digest, and `verify` succeeding means every file extracts.
 pub fn extract(data: &[u8]) {
-    let Ok(mut r) = lysis::archive::ArchiveReader::open(Cursor::new(data), fuzz_limits()) else {
+    let limits = fuzz_limits();
+    limits.check().expect("the fuzz limits are valid limits");
+    let Ok(mut r) = lysis::archive::ArchiveReader::open(Cursor::new(data), limits) else {
         return;
     };
     // A content's size bounds what restoring it does, so keep claims small
