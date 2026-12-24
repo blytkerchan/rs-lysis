@@ -11,4 +11,4 @@ Feature: Command line basics
   Scenario: Running without a command
     When I run lysis with no arguments
     Then it fails with exit code 2
-    And the error output mentions "usage"
+    And the error output mentions "Usage"

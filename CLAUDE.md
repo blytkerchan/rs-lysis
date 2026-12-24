@@ -6,6 +6,13 @@ ASN.1 module of the on-disk format. Read the parts a change touches before
 writing code. `CONTRIBUTING.md` has the general rules; this file adds what a
 Claude Code session must do.
 
+## Unsafe code
+
+The workspace forbids `unsafe`. The one exception is `crates/lysis-winacl`,
+the Windows half of the config file's permission check, which needs the
+Win32 security API. Keep it there, small, with a `// SAFETY:` comment on
+every block, and don't add `unsafe` anywhere else.
+
 ## Every change
 
 1. **Scenarios first.** Write the Gherkin scenario (`tests/features/*.feature`)

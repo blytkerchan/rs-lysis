@@ -122,6 +122,20 @@ impl ReaderLimits {
         ]
     }
 
+    /// Limits from values in the order of [`ALL`], the inverse of
+    /// [`Self::values`].
+    #[must_use]
+    pub const fn from_values(v: [u64; 6]) -> Self {
+        Self {
+            max_header: v[0],
+            max_blob_prefix: v[1],
+            max_manifest: v[2],
+            max_records: v[3],
+            max_zstd_window_log: v[4],
+            max_xz_memory: v[5],
+        }
+    }
+
     /// Check that every limit is between its floor and its ceiling.
     ///
     /// # Errors
@@ -149,6 +163,16 @@ impl ReaderLimits {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn values_round_trip() {
+        let l = ReaderLimits::from_values([1, 2, 3, 4, 5, 6]);
+        let v: Vec<u64> = l.values().iter().map(|x| x.1).collect();
+        assert_eq!(v, [1, 2, 3, 4, 5, 6]);
+        for (i, (spec, _)) in l.values().iter().enumerate() {
+            assert_eq!(*spec, ALL[i]);
+        }
+    }
 
     #[test]
     fn the_defaults_are_within_their_ceilings() {
