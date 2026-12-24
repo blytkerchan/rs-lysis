@@ -491,6 +491,38 @@ pub fn plugin_messages(data: &[u8]) {
     }
 }
 
+/// A signed plugin manifest, checked against the test roots: no input
+/// panics; an accepted manifest's DER re-encodes to what was signed, names a
+/// binary only with the manifest's digest algorithm, and claims the plugin id
+/// and version it was accepted as.
+pub fn plugin_manifest(data: &[u8]) {
+    use std::sync::OnceLock;
+    use std::time::{Duration, UNIX_EPOCH};
+    static ROOTS: OnceLock<lysis_trust::Roots> = OnceLock::new();
+    let roots = ROOTS
+        .get_or_init(|| lysis_trust::Roots::from_der(&lysis_testkit::root_ders()).expect("roots"));
+    let limits = lysis_trust::TrustLimits::default();
+    let now = UNIX_EPOCH + Duration::from_secs(lysis_testkit::NOW);
+    let claimed = lysis_trust::claimed_plugin(data, &limits);
+    if let Ok(a) = lysis_trust::accept(
+        data,
+        roots,
+        &lysis_trust::TrustPolicy::default(),
+        &limits,
+        now,
+    ) {
+        assert_eq!(claimed, Some((*a.plugin_id(), a.version_number())));
+        assert_eq!(a.manifest_der(), a.manifest().to_der().expect("encode"));
+        assert!(!a.signer_certificates().is_empty());
+        for b in &a.manifest().binaries {
+            assert_eq!(
+                b.digest.digest.as_bytes().len(),
+                a.digest_algorithm().output_len()
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
