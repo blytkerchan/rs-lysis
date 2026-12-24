@@ -667,11 +667,28 @@ fn is_damaged(w: &mut TrustWorld) {
     refusal(w, ErrorKind::Damaged, "");
 }
 
-#[tokio::main]
-async fn main() {
-    TrustWorld::cucumber()
-        .max_concurrent_scenarios(4)
-        .fail_on_skipped()
-        .run_and_exit("tests/features")
-        .await;
+/// The scenarios build several post-quantum keys in one step, and an
+/// unoptimised ML-DSA signing key is large on the stack: more than the
+/// 1 MiB a Windows main thread has. So they run on a thread of their own.
+const STACK: usize = 32 << 20;
+
+fn main() {
+    std::thread::Builder::new()
+        .name("scenarios".into())
+        .stack_size(STACK)
+        .spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime")
+                .block_on(
+                    TrustWorld::cucumber()
+                        .max_concurrent_scenarios(4)
+                        .fail_on_skipped()
+                        .run_and_exit("tests/features"),
+                );
+        })
+        .expect("thread")
+        .join()
+        .expect("scenarios");
 }
