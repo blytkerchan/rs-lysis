@@ -15,10 +15,12 @@ use crate::codec::{self, CandidateSize, CodecSettings, Plan};
 use crate::container::{BlobInfo, ContainerReader, ContainerWriter, PayloadReader};
 use crate::error::{Error, Result, format_err};
 use crate::format::{
-    ArchiveHeader, Codec, CodecInfo, Content, Digest, FileEntry, Manifest, VERSION_V1,
+    ArchiveHeader, Codec, CodecInfo, Content, Digest, FileEntry, Manifest, StepId, TransformUse,
+    VERSION_V1,
 };
 use crate::hash::{HashAlgorithm, Hasher};
 use crate::limits::ReaderLimits;
+use crate::steps::{self, Role};
 
 /// What a writer does (see "Library first, thin CLI" in `docs/design.md`).
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -189,14 +191,18 @@ pub struct ArchiveWriter<F: Read + Write + Seek> {
 trait Sink {
     fn has_content(&self, d: &Digest) -> bool;
     fn has_blob(&self, d: &Digest) -> bool;
+    fn check_reuse(&mut self, d: &Digest, content: bool) -> Result<()>;
     fn write_blob(&mut self, key: Digest, info: CodecInfo, size: u64, p: &mut File) -> Result<u64>;
     fn add_content(&mut self, c: Content) -> Result<()>;
     fn add_file(&mut self, f: FileEntry) -> Result<()>;
 }
 
-impl<W: Write + Seek> Sink for ContainerWriter<W> {
+impl<W: Read + Write + Seek> Sink for ContainerWriter<W> {
     fn has_content(&self, d: &Digest) -> bool {
         Self::has_content(self, d)
+    }
+    fn check_reuse(&mut self, d: &Digest, content: bool) -> Result<()> {
+        Self::check_reuse(self, d, content)
     }
     fn has_blob(&self, d: &Digest) -> bool {
         Self::has_blob(self, d)
@@ -267,6 +273,7 @@ fn encode_plan(
 ) -> Result<Encoded> {
     if plan == Plan::Stored {
         return Ok(Encoded {
+            codec: plan.codec(),
             info: codec::encode(plan, settings, size, &mut io::empty(), &mut io::sink())?,
             file: None,
             size,
@@ -277,6 +284,7 @@ fn encode_plan(
     let info = codec::encode(plan, settings, size, &mut src, &mut out)?;
     let len = out.stream_position()?;
     Ok(Encoded {
+        codec: plan.codec(),
         info,
         file: Some(out),
         size: len,
@@ -286,6 +294,7 @@ fn encode_plan(
 /// One candidate's output, in a temp file (stored has none: it is the
 /// source).
 struct Encoded {
+    codec: Codec,
     info: CodecInfo,
     file: Option<File>,
     size: u64,
@@ -424,14 +433,17 @@ impl WriterCore {
         let hash = self.opts.hash;
         let (digest, size) = hash_reader(hash, &mut open()?)?;
         let outcome = if sink.has_content(&digest) {
+            sink.check_reuse(&digest, true)?;
             Outcome::Found
         } else if size > 0 && sink.has_blob(&digest) {
+            sink.check_reuse(&digest, false)?;
             sink.add_content(Content {
                 original_digest: digest.clone(),
                 original_size: size,
                 prep: vec![],
                 parts: vec![digest.clone()],
                 restored_digest: None,
+                prepped_size: None,
             })?;
             self.written.push(digest.clone());
             Outcome::BlobFound
@@ -492,8 +504,9 @@ impl WriterCore {
         let sizes: Vec<CandidateSize> = encoded
             .iter()
             .map(|e| CandidateSize {
-                codec: e.info.codec,
+                codec: e.codec,
                 size: e.size,
+                experimental: false,
             })
             .collect();
         let (i, failed) = choose(
@@ -505,7 +518,7 @@ impl WriterCore {
         )?;
         fallbacks.extend(failed);
         let winner = encoded.swap_remove(i);
-        if winner.info.codec == Codec::Stored && !fallbacks.is_empty() {
+        if winner.codec == Codec::Stored && !fallbacks.is_empty() {
             // Every compressed candidate failed: more likely the file
             // changed while it was read than every codec at once.
             let (now, _) = hash_reader(digest.check_plain("the content digest")?, &mut open()?)?;
@@ -532,10 +545,11 @@ impl WriterCore {
             prep: vec![],
             parts,
             restored_digest: None,
+            prepped_size: None,
         })?;
         self.written.push(digest.clone());
         Ok(Outcome::Written {
-            codec: winner.info.codec,
+            codec: winner.codec,
             payload_size: winner.size,
             candidates: sizes,
             fallbacks,
@@ -585,7 +599,7 @@ fn round_trip(e: &mut Encoded, digest: &Digest, size: u64) -> Result<()> {
     if w.hasher.finalize() != digest.bytes() {
         return Err(Error::DigestMismatch(format!(
             "the {} candidate doesn't restore the file",
-            codec::name(e.info.codec)
+            codec::name(e.codec)
         )));
     }
     Ok(())
@@ -617,6 +631,7 @@ trait Source {
     fn blob_info(&mut self, key: &Digest) -> Result<BlobInfo>;
     fn open_payload(&mut self, key: &Digest) -> Result<(BlobInfo, PayloadReader<'_>)>;
     fn check_chain(&mut self) -> Result<Vec<u64>>;
+    fn transforms(&mut self) -> Result<&[TransformUse]>;
 }
 
 impl<R: Read + Seek> Source for ContainerReader<R> {
@@ -631,6 +646,36 @@ impl<R: Read + Seek> Source for ContainerReader<R> {
     }
     fn check_chain(&mut self) -> Result<Vec<u64>> {
         Self::check_chain(self)
+    }
+    fn transforms(&mut self) -> Result<&[TransformUse]> {
+        Self::transforms(self)
+    }
+}
+
+fn describe_codec(src: &mut dyn Source, codec: &StepId) -> Result<String> {
+    Ok(match codec {
+        StepId::Builtin(v) => codec
+            .codec()
+            .map_or_else(|| format!("codec {v}"), |c| codec::name(c).to_owned()),
+        StepId::Plugin(i) => {
+            let t = steps::resolve(src.transforms()?, *i, Role::Codec)?;
+            format!("{} format {}", t.id, t.format_version)
+        }
+        StepId::Other(_) => "an unknown codec".to_owned(),
+    })
+}
+
+/// Refuse a step this version can't run, by its id: a plugin step is looked
+/// up in the chain's table first, so a bad index or role is reported as
+/// damage and a good one names the plugin it needs.
+fn refuse_step(src: &mut dyn Source, id: &StepId, role: Role) -> Error {
+    match id {
+        StepId::Builtin(v) => steps::builtin_refusal(role, *v),
+        StepId::Plugin(i) => match src.transforms() {
+            Ok(table) => steps::plugin_refusal(table, *i, role),
+            Err(e) => e,
+        },
+        StepId::Other(_) => steps::other_refusal(role),
     }
 }
 
@@ -668,12 +713,29 @@ fn restore(
     let content = content_of(src.manifest(), digest)
         .ok_or_else(|| Error::Usage("no such content in the archive".into()))?
         .clone();
-    if !content.prep.is_empty() {
-        return Err(Error::Unsupported("prep steps".into()));
+    // This version runs no prep step. Damage in any step, or a failure to
+    // read the table, is reported first; otherwise the step undone first
+    // (the last) names what it needs.
+    let mut refusal = None;
+    for step in content.prep.iter().rev() {
+        let e = refuse_step(src, &step.kind, Role::Prep);
+        if !matches!(e, Error::NeedsPlugin(_) | Error::Unsupported(_)) {
+            return Err(e);
+        }
+        refusal.get_or_insert(e);
+    }
+    if let Some(e) = refusal {
+        return Err(e);
     }
     let mut total = 0u64;
     for part in &content.parts {
         let info = src.blob_info(part)?;
+        if let StepId::Plugin(_) = info.codec.codec {
+            if info.codec.implementation.is_some() {
+                return format_err("a plugin codec's blob names an implementation");
+            }
+            return Err(refuse_step(src, &info.codec.codec, Role::Codec));
+        }
         codec::check_decodable(&info.codec, limits)?;
         total = total
             .checked_add(info.decoded_size)
@@ -807,6 +869,17 @@ impl<R: Read + Seek> ArchiveReader<R> {
     /// container's errors for a blob it can't read.
     pub fn parts(&mut self, entry: &FileEntry) -> Result<Vec<BlobInfo>> {
         parts_of(&mut self.inner, &entry.content)
+    }
+
+    /// How `list` names a part's codec: a built-in's name, or a plugin
+    /// step's id and format version from the chain's table. A value or
+    /// index this version can't resolve is named as it stands.
+    ///
+    /// # Errors
+    /// If the chain's table can't be read, or a plugin step's index or role
+    /// is damaged.
+    pub fn codec_name(&mut self, codec: &StepId) -> Result<String> {
+        describe_codec(&mut self.inner, codec)
     }
 
     /// The underlying container reader, for record-level access.
@@ -1091,8 +1164,8 @@ mod tests {
         let mut junk = tempfile::tempfile().expect("tmp");
         junk.write_all(b"not zstd").expect("w");
         let zstd_info = CodecInfo {
-            codec: Codec::Zstd,
-            implementation: codec::zstd_impl(),
+            codec: Codec::Zstd.into(),
+            implementation: Some(codec::zstd_impl()),
             params: Some(
                 crate::container::octets(
                     der::Encode::to_der(&codec::ZstdParams {
@@ -1106,17 +1179,19 @@ mod tests {
             ),
         };
         let stored_info = CodecInfo {
-            codec: Codec::Stored,
-            implementation: codec::stored_impl(),
+            codec: Codec::Stored.into(),
+            implementation: Some(codec::stored_impl()),
             params: None,
         };
         let mut encoded = vec![
             Encoded {
+                codec: Codec::Stored,
                 info: stored_info,
                 file: None,
                 size: data.len() as u64,
             },
             Encoded {
+                codec: Codec::Zstd,
                 info: zstd_info.clone(),
                 file: Some(junk),
                 size: 8,
@@ -1125,8 +1200,9 @@ mod tests {
         let sizes: Vec<CandidateSize> = encoded
             .iter()
             .map(|e| CandidateSize {
-                codec: e.info.codec,
+                codec: e.codec,
                 size: e.size,
+                experimental: false,
             })
             .collect();
         let (i, fallbacks) =
@@ -1149,6 +1225,7 @@ mod tests {
         .expect("encode");
         let len = other.stream_position().expect("pos");
         let mut only = vec![Encoded {
+            codec: Codec::Zstd,
             info,
             file: Some(other),
             size: len,
@@ -1158,6 +1235,7 @@ mod tests {
             &[CandidateSize {
                 codec: Codec::Zstd,
                 size: len,
+                experimental: false,
             }],
             10,
             &digest,
@@ -1185,8 +1263,8 @@ mod tests {
     fn stored_blob(cw: &mut ContainerWriter<Mem>, data: &[u8]) -> Digest {
         let key = Digest::of(HashAlgorithm::Sha2_256, data);
         let info = CodecInfo {
-            codec: Codec::Stored,
-            implementation: codec::stored_impl(),
+            codec: Codec::Stored.into(),
+            implementation: Some(codec::stored_impl()),
             params: None,
         };
         cw.write_blob(key.clone(), info, data.len() as u64, &mut Cursor::new(data))
@@ -1216,6 +1294,7 @@ mod tests {
                 prep: vec![],
                 parts: vec![k.clone()],
                 restored_digest: None,
+                prepped_size: None,
             };
             file(
                 cw,
@@ -1238,11 +1317,13 @@ mod tests {
             );
             let mut prepped = plain(Digest::of(HashAlgorithm::Sha2_256, b"hello"), 5);
             prepped.prep = vec![crate::format::PrepStep {
-                kind: crate::format::PrepKind::PreflateContainer,
-                implementation: "preflate-rs 0.7.6".into(),
+                kind: StepId::Builtin(9),
+                implementation: Some("someday 1.0".into()),
                 reversible: true,
+                output_size: 5,
                 params: None,
             }];
+            prepped.prepped_size = Some(5);
             file(cw, "prep", prepped);
         });
         let err = |p: &str| extract(&bytes, p).expect_err(p).to_string();
@@ -1250,7 +1331,7 @@ mod tests {
         assert!(err("short").contains("add up to more than its size"));
         assert!(err("repeated").contains("add up to more than its size"));
         assert!(err("digest").contains("a restored file"));
-        assert!(err("prep").contains("prep steps"));
+        assert!(err("prep").contains("needs a newer lysis: the built-in prep value 9"));
         assert!(err("none").contains("no file"));
         assert!(open(&bytes).verify().is_err());
         let mut r = open(&bytes);
@@ -1287,6 +1368,7 @@ mod tests {
                     prep: vec![],
                     parts: vec![key],
                     restored_digest: None,
+                    prepped_size: None,
                 },
             );
         });
@@ -1299,8 +1381,8 @@ mod tests {
         let bytes = crafted(|cw| {
             let key = Digest::of(HashAlgorithm::Sha2_256, b"zz");
             let info = CodecInfo {
-                codec: Codec::OpenZl,
-                implementation: "openzl 0.2.0; openzl-sys 0.3.0".into(),
+                codec: StepId::Builtin(5),
+                implementation: Some("someday 1.0".into()),
                 params: None,
             };
             cw.write_blob(key.clone(), info, 2, &mut Cursor::new(b"??"))
@@ -1314,6 +1396,7 @@ mod tests {
                     prep: vec![],
                     parts: vec![key],
                     restored_digest: None,
+                    prepped_size: None,
                 },
             );
         });

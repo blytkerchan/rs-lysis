@@ -87,7 +87,7 @@ proptest! {
             let mut c = lysis::container::ContainerReader::open(Cursor::new(&bytes[..]))
                 .expect("open");
             let info = c.blob_info(&b.key).expect("blob");
-            prop_assert!(!exclude.contains(&info.codec.codec));
+            prop_assert!(exclude.iter().all(|c| info.codec.codec != *c));
             prop_assert!(info.payload_len <= info.decoded_size, "never larger than stored");
         }
     }

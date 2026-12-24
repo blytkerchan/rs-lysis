@@ -22,6 +22,8 @@ pub enum Error {
     Usage(String),
     /// Reading the archive would go past a limit the reader was given.
     Limit(String),
+    /// The content needs a plugin step that no installed plugin offers.
+    NeedsPlugin(String),
 }
 
 impl fmt::Display for Error {
@@ -34,6 +36,25 @@ impl fmt::Display for Error {
             Self::DigestMismatch(m) => write!(f, "digest mismatch: {m}"),
             Self::Usage(m) => write!(f, "{m}"),
             Self::Limit(m) => write!(f, "over a reader limit: {m}"),
+            Self::NeedsPlugin(m) => write!(f, "needs a plugin: {m}"),
+        }
+    }
+}
+
+impl Error {
+    /// The same error again, for a result that is kept and handed out more
+    /// than once. An I/O error keeps its kind and message.
+    #[must_use]
+    pub fn again(&self) -> Self {
+        match self {
+            Self::Io(e) => Self::Io(std::io::Error::new(e.kind(), e.to_string())),
+            Self::Der(e) => Self::Der(*e),
+            Self::Format(m) => Self::Format(m.clone()),
+            Self::Unsupported(m) => Self::Unsupported(m.clone()),
+            Self::DigestMismatch(m) => Self::DigestMismatch(m.clone()),
+            Self::Usage(m) => Self::Usage(m.clone()),
+            Self::Limit(m) => Self::Limit(m.clone()),
+            Self::NeedsPlugin(m) => Self::NeedsPlugin(m.clone()),
         }
     }
 }
@@ -95,6 +116,22 @@ mod tests {
             Error::Limit("l".into()).to_string(),
             "over a reader limit: l"
         );
+        assert_eq!(
+            Error::NeedsPlugin("p".into()).to_string(),
+            "needs a plugin: p"
+        );
         assert!(format_err::<()>("m").is_err());
+        for e in [
+            io,
+            d,
+            f,
+            Error::Unsupported("y".into()),
+            Error::DigestMismatch("z".into()),
+            Error::Usage("u".into()),
+            Error::Limit("l".into()),
+            Error::NeedsPlugin("p".into()),
+        ] {
+            assert_eq!(e.again().to_string(), e.to_string());
+        }
     }
 }

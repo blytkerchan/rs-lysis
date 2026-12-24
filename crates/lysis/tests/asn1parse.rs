@@ -34,8 +34,8 @@ fn sample(hash: HashAlgorithm) -> Vec<u8> {
     ] {
         let key = Digest::of(hash, data);
         let codec = CodecInfo {
-            codec: Codec::Stored,
-            implementation: lysis::version_line(),
+            codec: Codec::Stored.into(),
+            implementation: Some(lysis::version_line()),
             params: None,
         };
         w.write_blob(
@@ -51,6 +51,7 @@ fn sample(hash: HashAlgorithm) -> Vec<u8> {
             prep: vec![],
             parts: vec![key.clone()],
             restored_digest: None,
+            prepped_size: None,
         })
         .expect("content");
         w.add_file(FileEntry {

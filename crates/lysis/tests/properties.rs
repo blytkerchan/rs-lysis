@@ -14,7 +14,7 @@ use lysis::HashAlgorithm;
 use lysis::container::{ContainerReader, ContainerWriter, read_trailer, walk_records};
 use lysis::format::{
     ArchiveHeader, ChunkingAlgorithm, ChunkingParams, Codec, CodecInfo, Content, Digest, FileEntry,
-    PrepKind, PrepStep, VERSION_V1,
+    PrepStep, StepId, VERSION_V1,
 };
 use proptest::prelude::*;
 
@@ -24,8 +24,8 @@ struct FileSpec {
     data: Vec<u8>,
     /// Where the data is cut into parts, each its own blob.
     cuts: Vec<usize>,
-    codec: Codec,
-    prep: Option<(PrepKind, bool)>,
+    codec: StepId,
+    prep: Option<(StepId, bool)>,
     modified: Option<u64>,
     mode: Option<u32>,
 }
@@ -46,11 +46,17 @@ fn time(secs: u64) -> GeneralizedTime {
     GeneralizedTime::from_unix_duration(std::time::Duration::from_secs(secs)).expect("valid time")
 }
 
-fn codec_info(codec: Codec) -> CodecInfo {
+/// An `impl` string for a built-in step; none for a plugin step, whose
+/// `impl` is in the manifest's table.
+fn impl_for(id: &StepId, s: &str) -> Option<String> {
+    matches!(id, StepId::Builtin(_)).then(|| s.to_owned())
+}
+
+fn codec_info(codec: &StepId) -> CodecInfo {
     CodecInfo {
-        codec,
-        implementation: "lysis".into(),
-        params: (codec != Codec::Stored).then(|| OctetString::new(vec![3, 22]).expect("params")),
+        codec: codec.clone(),
+        implementation: impl_for(codec, "lysis"),
+        params: (*codec != Codec::Stored).then(|| OctetString::new(vec![3, 22]).expect("params")),
     }
 }
 
@@ -74,10 +80,11 @@ fn entries(hash: HashAlgorithm, path: &str, spec: &FileSpec) -> (Content, FileEn
         prep: spec
             .prep
             .iter()
-            .map(|&(kind, reversible)| PrepStep {
-                kind,
-                implementation: "preflate-rs 0.0.0".into(),
-                reversible,
+            .map(|(kind, reversible)| PrepStep {
+                kind: kind.clone(),
+                implementation: impl_for(kind, "preflate-rs 0.0.0"),
+                reversible: *reversible,
+                output_size: spec.data.len() as u64,
                 params: None,
             })
             .collect(),
@@ -88,8 +95,10 @@ fn entries(hash: HashAlgorithm, path: &str, spec: &FileSpec) -> (Content, FileEn
         },
         restored_digest: spec
             .prep
-            .filter(|&(_, reversible)| !reversible)
+            .as_ref()
+            .filter(|(_, reversible)| !reversible)
             .map(|_| original.clone()),
+        prepped_size: spec.prep.as_ref().map(|_| spec.data.len() as u64),
     };
     let file = FileEntry {
         path: path.into(),
@@ -122,7 +131,7 @@ fn add_files_with<W: std::io::Write + Seek>(
                 if !w.has_blob(&key) {
                     w.write_blob(
                         key,
-                        codec_info(spec.codec),
+                        codec_info(&spec.codec),
                         part.len() as u64,
                         &mut Cursor::new(part.to_vec()),
                     )
@@ -183,21 +192,24 @@ fn any_hash() -> impl Strategy<Value = HashAlgorithm> {
     ]
 }
 
-fn any_codec() -> impl Strategy<Value = Codec> {
+/// Any codec id the container must carry, known or not, but the reserved
+/// values 3 and 4, which no writer writes: the container layer resolves no
+/// step, and only checks that a stored blob is its key.
+fn any_codec() -> impl Strategy<Value = StepId> {
     prop_oneof![
-        Just(Codec::Stored),
-        Just(Codec::Zstd),
-        Just(Codec::Xz),
-        Just(Codec::OpenZl),
-        Just(Codec::Cmix),
+        Just(StepId::from(Codec::Stored)),
+        Just(StepId::from(Codec::Zstd)),
+        Just(StepId::from(Codec::Xz)),
+        (5u32..16).prop_map(StepId::Builtin),
+        (0u64..4).prop_map(StepId::Plugin),
     ]
 }
 
-fn any_prep() -> impl Strategy<Value = Option<(PrepKind, bool)>> {
+/// Any prep step id but the reserved built-in values 1 to 3.
+fn any_prep() -> impl Strategy<Value = Option<(StepId, bool)>> {
     let kind = prop_oneof![
-        Just(PrepKind::PreflateContainer),
-        Just(PrepKind::PreflatePdf),
-        Just(PrepKind::InflateOnly),
+        (4u32..8).prop_map(StepId::Builtin),
+        (0u64..4).prop_map(StepId::Plugin),
     ];
     prop::option::of((kind, any::<bool>()))
 }
