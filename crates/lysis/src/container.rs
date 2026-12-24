@@ -14,14 +14,17 @@ use crate::format::{
 };
 use crate::hash::HashAlgorithm;
 
-/// Largest header record a reader accepts.
-const MAX_HEADER_RECORD: u64 = 64 * 1024;
-/// Largest part of a blob record before its payload that a reader accepts.
-const MAX_BLOB_PREFIX: u64 = 64 * 1024;
-/// Largest manifest record a reader accepts (1 GiB).
-const MAX_MANIFEST_RECORD: u64 = 1 << 30;
-/// Most records `walk_records` lists before it gives up.
-pub const MAX_WALK_RECORDS: usize = 1 << 24;
+use crate::limits::{self, ReaderLimits};
+
+/// Largest part of a blob record before its payload that the writer
+/// produces: the default reader limit, so a default reader can read it.
+const MAX_BLOB_PREFIX: u64 = limits::MAX_BLOB_PREFIX.default;
+/// Largest manifest record the writer produces, for the same reason.
+const MAX_MANIFEST_RECORD: u64 = limits::MAX_MANIFEST.default;
+/// Most records `walk_records` lists before it gives up: the default
+/// `max-records`.
+#[allow(clippy::cast_possible_truncation)]
+pub const MAX_WALK_RECORDS: usize = limits::MAX_RECORDS.default as usize;
 /// Copy buffer size.
 const BUF: usize = 64 * 1024;
 
@@ -133,6 +136,54 @@ fn parse_trailer_record(rec: &[u8]) -> Result<Trailer> {
         return Err(Error::DigestMismatch("trailer checksum".into()));
     }
     Ok(t)
+}
+
+/// A blob's payload, read straight from the archive and hashed as it is
+/// read. The bytes are unverified until [`PayloadReader::finish`] returns
+/// `Ok`.
+pub struct PayloadReader<'a> {
+    inner: &'a mut dyn ReadSeek,
+    left: u64,
+    hasher: crate::hash::Hasher,
+    want: Vec<u8>,
+}
+
+impl std::fmt::Debug for PayloadReader<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PayloadReader")
+            .field("left", &self.left)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Read for PayloadReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = usize::try_from(self.left).map_or(buf.len(), |l| l.min(buf.len()));
+        let n = self.inner.read(&mut buf[..n])?;
+        if n == 0 && self.left > 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "the payload ends early",
+            ));
+        }
+        self.hasher.update(&buf[..n]);
+        self.left -= n as u64;
+        Ok(n)
+    }
+}
+
+impl PayloadReader<'_> {
+    /// Read whatever the caller left unread, then check the payload digest.
+    ///
+    /// # Errors
+    /// [`Error::DigestMismatch`] when the payload doesn't match its digest.
+    pub fn finish(mut self) -> Result<()> {
+        io::copy(&mut self, &mut io::sink())?;
+        if self.hasher.finalize() != self.want {
+            return Err(Error::DigestMismatch("blob payload".into()));
+        }
+        Ok(())
+    }
 }
 
 /// What a blob record says about its payload.
@@ -429,13 +480,16 @@ struct ReaderState {
     max_manifest: u64,
     /// Most records [`ReaderState::check_chain`] walks before it gives up.
     max_records: usize,
+    max_blob_prefix: u64,
 }
 
 impl ReaderState {
-    fn open(inner: &mut dyn ReadSeek, max_manifest: u64) -> Result<Self> {
+    fn open(inner: &mut dyn ReadSeek, limits: &ReaderLimits) -> Result<Self> {
+        limits.check()?;
+        let max_manifest = limits.max_manifest;
         let end = inner.seek(SeekFrom::End(0))?;
         let (hhdr, hlen) = read_record_head_at(inner, 0, RecordKind::ArchiveHeader)?;
-        if hlen > MAX_HEADER_RECORD || hhdr + hlen > end {
+        if hlen > limits.max_header || hhdr + hlen > end {
             return format_err("the header record is too large or runs past the end");
         }
         let value = read_value(inner, hlen)?;
@@ -498,7 +552,8 @@ impl ReaderState {
             manifest_digest: trailer.manifest_digest,
             blob_index,
             max_manifest,
-            max_records: MAX_WALK_RECORDS,
+            max_records: usize::try_from(limits.max_records).unwrap_or(usize::MAX),
+            max_blob_prefix: limits.max_blob_prefix,
         })
     }
 
@@ -533,7 +588,7 @@ impl ReaderState {
             last_was_group = false;
             match span.kind {
                 RecordKind::Blob => {
-                    let buf = read_value(inner, (span.len - hdr).min(MAX_BLOB_PREFIX))?;
+                    let buf = read_value(inner, (span.len - hdr).min(self.max_blob_prefix))?;
                     let info = parse_blob_prefix(&buf, span.len - hdr)?;
                     blobs.insert(offset, info.key.der_key());
                 }
@@ -662,7 +717,7 @@ impl ReaderState {
         if offset.saturating_add(rhdr).saturating_add(rlen) > self.manifest_offset {
             return format_err(format!("the blob at {offset} runs into the manifest"));
         }
-        let take = rlen.min(MAX_BLOB_PREFIX);
+        let take = rlen.min(self.max_blob_prefix);
         let buf = read_value(inner, take)?;
         let mut info = parse_blob_prefix(&buf, rlen)?;
         if info.key != *key {
@@ -682,6 +737,27 @@ impl ReaderState {
     ///
     /// # Errors
     /// If reading fails or the payload digest doesn't match.
+    /// A reader over a blob's payload that hashes it as it goes.
+    fn open_payload<'a>(
+        &self,
+        inner: &'a mut dyn ReadSeek,
+        key: &Digest,
+    ) -> Result<(BlobInfo, PayloadReader<'a>)> {
+        let info = self.blob_info(inner, key)?;
+        inner.seek(SeekFrom::Start(info.payload_offset))?;
+        let hasher = info
+            .payload_digest
+            .check_plain("a payload digest")?
+            .hasher();
+        let reader = PayloadReader {
+            inner,
+            left: info.payload_len,
+            hasher,
+            want: info.payload_digest.bytes().to_vec(),
+        };
+        Ok((info, reader))
+    }
+
     fn read_payload(
         &self,
         inner: &mut dyn ReadSeek,
@@ -723,12 +799,28 @@ impl<R: Read + Seek> ContainerReader<R> {
     /// # Errors
     /// If the file isn't a valid Lysis archive this version can read.
     pub fn open(inner: R) -> Result<Self> {
-        Self::open_limited(inner, MAX_MANIFEST_RECORD)
+        Self::open_with_limits(inner, &ReaderLimits::default())
     }
 
-    fn open_limited(mut inner: R, max_manifest: u64) -> Result<Self> {
-        let state = ReaderState::open(&mut inner, max_manifest)?;
+    /// Open an archive as [`Self::open`] does, with the given limits.
+    ///
+    /// # Errors
+    /// As [`Self::open`], and [`Error::Usage`] when a limit is above its
+    /// ceiling.
+    pub fn open_with_limits(mut inner: R, limits: &ReaderLimits) -> Result<Self> {
+        let state = ReaderState::open(&mut inner, limits)?;
         Ok(Self { inner, state })
+    }
+
+    #[cfg(test)]
+    fn open_limited(inner: R, max_manifest: u64) -> Result<Self> {
+        Self::open_with_limits(
+            inner,
+            &ReaderLimits {
+                max_manifest,
+                ..ReaderLimits::default()
+            },
+        )
     }
 
     /// The archive header.
@@ -795,6 +887,17 @@ impl<R: Read + Seek> ContainerReader<R> {
     /// If reading fails or the payload digest doesn't match.
     pub fn read_payload(&mut self, key: &Digest, out: &mut impl Write) -> Result<BlobInfo> {
         self.state.read_payload(&mut self.inner, key, out)
+    }
+
+    /// A reader over a blob's payload, straight from the archive, and the
+    /// blob's fields. The bytes are unverified until the reader's `finish`
+    /// returns `Ok`; a decoder may read them first, as long as nothing it
+    /// produces is trusted before then.
+    ///
+    /// # Errors
+    /// If the key isn't in the manifest or the record is malformed.
+    pub fn open_payload(&mut self, key: &Digest) -> Result<(BlobInfo, PayloadReader<'_>)> {
+        self.state.open_payload(&mut self.inner, key)
     }
 }
 
@@ -1127,7 +1230,7 @@ impl<F: Read + Write + Seek> ContainerWriter<F> {
     /// # Errors
     /// If the archive can't be read.
     pub fn append(mut file: F) -> Result<Self> {
-        let reader = ReaderState::open(&mut file, MAX_MANIFEST_RECORD)?;
+        let reader = ReaderState::open(&mut file, &ReaderLimits::default())?;
         let pos = file.seek(SeekFrom::End(0))?;
         let state = WriterState::for_append(&reader, pos);
         Ok(Self { out: file, state })
@@ -1149,7 +1252,7 @@ fn tlv_header(buf: &[u8], pos: usize) -> Result<(u8, u64, u64)> {
 }
 
 /// Parse a blob record's value up to its payload. `buf` holds the first
-/// octets of the value (at most [`MAX_BLOB_PREFIX`]); `rlen` is the whole
+/// octets of the value (at most the `max-blob-prefix` limit); `rlen` is the whole
 /// value's length. The returned `payload_offset` is relative to the value.
 fn parse_blob_prefix(buf: &[u8], rlen: u64) -> Result<BlobInfo> {
     let (tag, seq_hdr, seq_len) = tlv_header(buf, 0)?;
@@ -1875,8 +1978,14 @@ mod tests {
 
     #[test]
     fn a_manifest_over_the_limit_is_refused_by_reader_and_writer() {
-        let bytes = sample(HashAlgorithm::Sha2_256);
-        let err = ContainerReader::open_limited(Cursor::new(bytes), 10)
+        let mut w =
+            ContainerWriter::create(Cursor::new(Vec::new()), &header(HashAlgorithm::Sha2_256))
+                .expect("create");
+        for i in 0..30 {
+            add_stored(&mut w, &format!("file-{i}"), format!("data {i}").as_bytes());
+        }
+        let bytes = w.finish().expect("finish").into_inner();
+        let err = ContainerReader::open_limited(Cursor::new(bytes), 1024)
             .expect_err("limit")
             .to_string();
         assert!(err.contains("too large"), "{err}");
@@ -2488,5 +2597,23 @@ mod tests {
             .expect_err("mixed")
             .to_string();
         assert!(err.contains("its key's hash"), "{err}");
+    }
+
+    #[test]
+    fn a_payload_read_straight_from_the_archive_is_checked() {
+        let base = sample(HashAlgorithm::Sha2_256);
+        let mut r = ContainerReader::open(Cursor::new(base.clone())).expect("open");
+        let key = r.manifest().blobs[0].key.clone();
+        let (info, mut p) = r.open_payload(&key).expect("payload");
+        assert!(format!("{p:?}").contains("left"));
+        let mut first = [0u8; 2];
+        p.read_exact(&mut first).expect("read");
+        p.finish().expect("the rest is read and checked");
+        let at = usize::try_from(info.payload_offset).expect("small");
+        let mut bad = base;
+        bad[at] ^= 1;
+        let mut r = ContainerReader::open(Cursor::new(bad)).expect("open");
+        let (_, p) = r.open_payload(&key).expect("payload");
+        assert!(matches!(p.finish(), Err(Error::DigestMismatch(_))));
     }
 }

@@ -238,3 +238,101 @@ pub fn paths(data: &[u8]) {
         );
     }
 }
+
+/// Limits small enough that a fuzz run can't exhaust memory by decoding.
+fn fuzz_limits() -> lysis::limits::ReaderLimits {
+    lysis::limits::ReaderLimits {
+        max_manifest: 1 << 20,
+        max_zstd_window_log: 20,
+        max_xz_memory: lysis::limits::MAX_XZ_MEMORY.floor,
+        ..lysis::limits::ReaderLimits::default()
+    }
+}
+
+/// Open the input with the archive reader, verify it and extract every
+/// file. Whatever `extract` returns `Ok` for must hash to the file's
+/// content digest, and `verify` succeeding means every file extracts.
+pub fn extract(data: &[u8]) {
+    let limits = fuzz_limits();
+    limits.check().expect("the fuzz limits are valid limits");
+    let Ok(mut r) = lysis::archive::ArchiveReader::open(Cursor::new(data), limits) else {
+        return;
+    };
+    // A content's size bounds what restoring it does, so keep claims small
+    // enough for a fuzz run's memory.
+    if r.container()
+        .manifest()
+        .contents
+        .iter()
+        .any(|c| c.original_size > 16 << 20)
+    {
+        return;
+    }
+    let verified = r.verify().is_ok();
+    let entries = r.entries().to_vec();
+    for e in &entries {
+        let mut out = Vec::new();
+        let ok = r.extract(&e.path, &mut out);
+        if let Ok(n) = ok {
+            let hash = e
+                .content
+                .check_plain("content")
+                .expect("the reader checked it");
+            assert_eq!(Digest::of(hash, &out), e.content, "extracted bytes match");
+            assert_eq!(n, out.len() as u64, "extract returns the size");
+        } else {
+            assert!(!verified, "verify passed but {:?} doesn't extract", e.path);
+        }
+    }
+}
+
+/// Decode the input as a codec payload: the first byte picks the codec and
+/// whether the parameters are honest, the next three the decoded size (at
+/// most 16 MiB), the rest is the payload. Decoding must never panic, never
+/// write more than the recorded size, and an `Ok` means exactly that many
+/// bytes came out.
+pub fn decode(data: &[u8]) {
+    let Some((&pick, rest)) = data.split_first() else {
+        return;
+    };
+    let Some((size, payload)) = rest.split_first_chunk::<3>() else {
+        return;
+    };
+    let size = u64::from(u32::from_be_bytes([0, size[0], size[1], size[2]]));
+    let window_log = u32::from(pick >> 3) % 32;
+    let params = match pick & 3 {
+        1 => lysis::codec::ZstdParams {
+            level: 3,
+            window_log,
+            long_distance: pick & 4 != 0,
+        }
+        .to_der(),
+        2 => lysis::codec::XzParams {
+            preset: 6,
+            extreme: pick & 4 != 0,
+            dict_size: 1 << window_log.clamp(12, 30),
+        }
+        .to_der(),
+        _ => Ok(Vec::new()),
+    }
+    .expect("params encode");
+    let codec = match pick & 3 {
+        1 => Codec::Zstd,
+        2 => Codec::Xz,
+        _ => Codec::Stored,
+    };
+    let info = lysis::format::CodecInfo {
+        codec,
+        implementation: "fuzz".into(),
+        params: (codec != Codec::Stored).then(|| lysis::container::octets(params).expect("octets")),
+    };
+    let mut out = Vec::new();
+    let r = lysis::codec::decode(&info, size, &mut &payload[..], &mut out, &fuzz_limits());
+    assert!(
+        out.len() as u64 <= size,
+        "wrote more than the recorded size"
+    );
+    if r.is_ok() {
+        assert_eq!(out.len() as u64, size, "Ok means exactly the recorded size");
+    }
+}

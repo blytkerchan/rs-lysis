@@ -25,6 +25,9 @@ updates:
       # never bumped alone and breaks the build.
       zstd:
         patterns: ["zstd", "zstd-safe", "zstd-sys"]
+      # liblzma-sys is a direct dependency too: build.rs reads its xz version.
+      liblzma:
+        patterns: ["liblzma", "liblzma-sys"]
       rustcrypto-der:
         patterns: ["der", "der_derive", "const-oid", "spki"]
       rustcrypto-hashes:
