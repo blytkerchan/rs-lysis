@@ -1,0 +1,771 @@
+//! The settings a run uses, from three layers: built-in defaults, the
+//! config file, then the command line ("CLI configuration file" in
+//! `docs/design.md`). Each setting comes from the highest layer that sets
+//! it, and a list set in a higher layer replaces the lower one.
+//!
+//! A reader limit can be lowered anywhere, but goes above its default only
+//! with its flag on the command line, so whoever controls the config file
+//! can make a reader stricter, never looser.
+
+use std::ffi::OsString;
+use std::fmt;
+use std::path::{Path, PathBuf};
+
+use clap::Args;
+use lysis::HashAlgorithm;
+use lysis::archive::Options;
+use lysis::codec::{CodecSettings, XzPreset};
+use lysis::format::Codec;
+use lysis::limits::{self, LimitSpec, ReaderLimits};
+use serde::{Deserialize, Deserializer};
+
+use crate::values::{
+    parse_codec, parse_count, parse_hash, parse_percent, parse_preset, parse_size, show_codecs,
+    show_preset, show_size,
+};
+
+/// What the program needs from its environment, so tests can supply it.
+pub trait Env {
+    /// An environment variable.
+    fn var(&self, key: &str) -> Option<OsString>;
+    /// The user's home folder.
+    fn home(&self) -> Option<PathBuf>;
+}
+
+/// The real environment.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ProcessEnv;
+
+impl Env for ProcessEnv {
+    fn var(&self, key: &str) -> Option<OsString> {
+        std::env::var_os(key)
+    }
+    fn home(&self) -> Option<PathBuf> {
+        std::env::home_dir()
+    }
+}
+
+/// Where a setting's value came from.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Source {
+    /// The built-in default.
+    Default,
+    /// The config file at this path.
+    File(PathBuf),
+    /// A command-line flag.
+    CommandLine,
+}
+
+impl fmt::Display for Source {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Default => f.write_str("default"),
+            Self::File(p) => write!(f, "config file {}", p.display()),
+            Self::CommandLine => f.write_str("command line"),
+        }
+    }
+}
+
+/// A value and where it came from.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Setting<T> {
+    /// The value.
+    pub value: T,
+    /// Where it came from.
+    pub source: Source,
+}
+
+impl<T> Setting<T> {
+    const fn default(value: T) -> Self {
+        Self {
+            value,
+            source: Source::Default,
+        }
+    }
+
+    fn set(&mut self, value: Option<T>, source: &Source) {
+        if let Some(v) = value {
+            self.value = v;
+            self.source = source.clone();
+        }
+    }
+}
+
+/// The settings flags every command takes.
+#[derive(Args, Clone, Debug, Default)]
+pub struct SettingArgs {
+    /// Read settings from this file instead of the default one.
+    #[arg(long, value_name = "FILE", conflicts_with = "no_config")]
+    pub config: Option<PathBuf>,
+    /// Read no config file: only defaults and these flags apply.
+    #[arg(long)]
+    pub no_config: bool,
+    /// The hash for digests in a new archive.
+    #[arg(long, value_parser = parse_hash)]
+    pub hash: Option<HashAlgorithm>,
+    /// A codec never to try; repeat for more. `none` clears the config
+    /// file's list.
+    #[arg(long = "exclude-codec", value_name = "CODEC", value_parser = parse_exclude)]
+    pub exclude_codec: Vec<Option<Codec>>,
+    /// How much smaller an experimental codec must be to win, in percent.
+    #[arg(long, value_name = "PERCENT", value_parser = parse_percent)]
+    pub experimental_margin: Option<u32>,
+    /// The zstd level.
+    #[arg(long, value_name = "LEVEL")]
+    pub zstd_level: Option<u32>,
+    /// The level of the second zstd candidate, with long-distance matching.
+    #[arg(long, value_name = "LEVEL")]
+    pub zstd_ultra_level: Option<u32>,
+    /// The largest zstd window the writer uses, as a power of two.
+    #[arg(long, value_name = "LOG")]
+    pub zstd_window_log_max: Option<u32>,
+    /// The xz preset, such as 9e.
+    #[arg(long, value_name = "PRESET", value_parser = parse_preset)]
+    pub xz_preset: Option<XzPreset>,
+    /// The largest xz dictionary.
+    #[arg(long, value_name = "SIZE", value_parser = parse_size)]
+    pub xz_dict_max: Option<u64>,
+    /// How many candidates run at once.
+    #[arg(long, value_name = "N")]
+    pub jobs: Option<usize>,
+    /// Where temp files go.
+    #[arg(long, value_name = "DIR")]
+    pub temp_dir: Option<PathBuf>,
+    /// Reader limit: largest header record.
+    #[arg(long, value_name = "SIZE", value_parser = parse_size)]
+    pub max_header: Option<u64>,
+    /// Reader limit: largest part of a blob record read before its payload.
+    #[arg(long, value_name = "SIZE", value_parser = parse_size)]
+    pub max_blob_prefix: Option<u64>,
+    /// Reader limit: largest manifest record.
+    #[arg(long, value_name = "SIZE", value_parser = parse_size)]
+    pub max_manifest: Option<u64>,
+    /// Reader limit: most records a walk of the file visits.
+    #[arg(long, value_name = "N", value_parser = parse_count)]
+    pub max_records: Option<u64>,
+    /// Reader limit: largest zstd window per decode, as a power of two.
+    #[arg(long, value_name = "LOG", value_parser = parse_count)]
+    pub max_zstd_window_log: Option<u64>,
+    /// Reader limit: most memory one xz decode may use.
+    #[arg(long, value_name = "SIZE", value_parser = parse_size)]
+    pub max_xz_memory: Option<u64>,
+}
+
+fn parse_exclude(s: &str) -> Result<Option<Codec>, String> {
+    if s.trim() == "none" {
+        Ok(None)
+    } else {
+        parse_codec(s).map(Some)
+    }
+}
+
+impl SettingArgs {
+    const fn limits(&self) -> [Option<u64>; 6] {
+        [
+            self.max_header,
+            self.max_blob_prefix,
+            self.max_manifest,
+            self.max_records,
+            self.max_zstd_window_log,
+            self.max_xz_memory,
+        ]
+    }
+}
+
+/// A config file value, as YAML gives it: a number or a string.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Raw {
+    Number(u64),
+    Text(String),
+}
+
+impl Raw {
+    fn text(self) -> String {
+        match self {
+            Self::Number(n) => n.to_string(),
+            Self::Text(s) => s,
+        }
+    }
+}
+
+/// A value the config file spells as the command line does, parsed with
+/// the command line's parser so a bad one is reported with its line.
+macro_rules! file_value {
+    ($name:ident, $ty:ty, $parse:expr) => {
+        struct $name($ty);
+        impl<'de> Deserialize<'de> for $name {
+            fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                let text = Raw::deserialize(d)?.text();
+                $parse(&text).map(Self).map_err(serde::de::Error::custom)
+            }
+        }
+    };
+}
+
+file_value!(SizeValue, u64, parse_size);
+file_value!(CountValue, u64, parse_count);
+file_value!(PercentValue, u32, parse_percent);
+file_value!(PresetValue, XzPreset, parse_preset);
+file_value!(HashValue, HashAlgorithm, parse_hash);
+file_value!(CodecValue, Codec, parse_codec);
+
+/// The config file. Keys are the long flag names; an unknown key is an
+/// error.
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+struct FileSettings {
+    hash: Option<HashValue>,
+    exclude_codec: Option<Vec<CodecValue>>,
+    experimental_margin: Option<PercentValue>,
+    zstd_level: Option<u32>,
+    zstd_ultra_level: Option<u32>,
+    zstd_window_log_max: Option<u32>,
+    xz_preset: Option<PresetValue>,
+    xz_dict_max: Option<SizeValue>,
+    jobs: Option<usize>,
+    temp_dir: Option<PathBuf>,
+    max_header: Option<SizeValue>,
+    max_blob_prefix: Option<SizeValue>,
+    max_manifest: Option<SizeValue>,
+    max_records: Option<CountValue>,
+    max_zstd_window_log: Option<CountValue>,
+    max_xz_memory: Option<SizeValue>,
+}
+
+impl FileSettings {
+    fn limits(&self) -> [Option<u64>; 6] {
+        [
+            self.max_header.as_ref().map(|v| v.0),
+            self.max_blob_prefix.as_ref().map(|v| v.0),
+            self.max_manifest.as_ref().map(|v| v.0),
+            self.max_records.as_ref().map(|v| v.0),
+            self.max_zstd_window_log.as_ref().map(|v| v.0),
+            self.max_xz_memory.as_ref().map(|v| v.0),
+        ]
+    }
+}
+
+/// Where the config file is and whether it must exist.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ConfigPath {
+    /// The path.
+    pub path: PathBuf,
+    /// Whether it was named (by `--config` or `LYSIS_CONFIG`), so must
+    /// exist.
+    pub named: bool,
+}
+
+/// The config file a run reads, or none: `--config`, then `LYSIS_CONFIG`,
+/// then `LYSIS_HOME/config.yml`, then `~/.lysis/config.yml`.
+#[must_use]
+pub fn config_path(args: &SettingArgs, env: &dyn Env) -> Option<ConfigPath> {
+    let set = |k: &str| env.var(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+    if args.no_config {
+        None
+    } else if let Some(p) = &args.config {
+        Some(ConfigPath {
+            path: p.clone(),
+            named: true,
+        })
+    } else if let Some(p) = set("LYSIS_CONFIG") {
+        Some(ConfigPath {
+            path: p,
+            named: true,
+        })
+    } else {
+        set("LYSIS_HOME")
+            .or_else(|| env.home().map(|h| h.join(".lysis")))
+            .map(|dir| ConfigPath {
+                path: dir.join("config.yml"),
+                named: false,
+            })
+    }
+}
+
+/// Every setting a run uses, with where each came from.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Settings {
+    /// The config file that was read, if any.
+    pub file: Option<PathBuf>,
+    /// `hash`.
+    pub hash: Setting<HashAlgorithm>,
+    /// `exclude-codec`.
+    pub exclude_codec: Setting<Vec<Codec>>,
+    /// `experimental-margin`.
+    pub experimental_margin: Setting<u32>,
+    /// `zstd-level`.
+    pub zstd_level: Setting<u32>,
+    /// `zstd-ultra-level`.
+    pub zstd_ultra_level: Setting<u32>,
+    /// `zstd-window-log-max`.
+    pub zstd_window_log_max: Setting<u32>,
+    /// `xz-preset`.
+    pub xz_preset: Setting<XzPreset>,
+    /// `xz-dict-max`.
+    pub xz_dict_max: Setting<u64>,
+    /// `jobs`.
+    pub jobs: Setting<usize>,
+    /// `temp-dir`.
+    pub temp_dir: Setting<Option<PathBuf>>,
+    /// The reader limits, in the order of [`limits::ALL`].
+    pub limits: [Setting<u64>; 6],
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        let o = Options::default();
+        let c = &o.codec_settings;
+        Self {
+            file: None,
+            hash: Setting::default(o.hash),
+            exclude_codec: Setting::default(o.exclude_codecs.clone()),
+            experimental_margin: Setting::default(o.experimental_margin),
+            zstd_level: Setting::default(c.zstd_level),
+            zstd_ultra_level: Setting::default(c.zstd_ultra_level),
+            zstd_window_log_max: Setting::default(c.zstd_window_log_max),
+            xz_preset: Setting::default(c.xz_preset),
+            xz_dict_max: Setting::default(u64::from(c.xz_dict_max)),
+            jobs: Setting::default(o.jobs),
+            temp_dir: Setting::default(None),
+            limits: limits::ALL.map(|spec| Setting::default(spec.default)),
+        }
+    }
+}
+
+impl Settings {
+    /// The settings from the defaults, the config file `args` and `env`
+    /// point to, and `args`.
+    ///
+    /// # Errors
+    /// A message for a config file that can't be read, is writable by
+    /// others, or is invalid; for a reader limit the file raises; and for
+    /// any setting out of range.
+    pub fn resolve(args: &SettingArgs, env: &dyn Env) -> Result<Self, String> {
+        let mut s = Self::default();
+        if let Some(cp) = config_path(args, env)
+            && let Some(file) = read_file(&cp)?
+        {
+            s.apply_file(file, &cp.path)?;
+            s.file = Some(cp.path);
+        }
+        s.apply_args(args);
+        s.options().check().map_err(|e| e.to_string())?;
+        s.limits().check().map_err(|e| e.to_string())?;
+        Ok(s)
+    }
+
+    fn apply_file(&mut self, f: FileSettings, path: &Path) -> Result<(), String> {
+        for ((spec, value), setting) in limits::ALL.iter().zip(f.limits()).zip(&self.limits) {
+            if let Some(v) = value.filter(|v| *v > setting.value) {
+                return Err(raise_refused(spec, v, path));
+            }
+        }
+        let src = Source::File(path.to_owned());
+        for (setting, value) in self.limits.iter_mut().zip(f.limits()) {
+            setting.set(value, &src);
+        }
+        self.hash.set(f.hash.map(|v| v.0), &src);
+        self.exclude_codec.set(
+            f.exclude_codec
+                .map(|list| list.into_iter().map(|v| v.0).collect()),
+            &src,
+        );
+        self.experimental_margin
+            .set(f.experimental_margin.map(|v| v.0), &src);
+        self.zstd_level.set(f.zstd_level, &src);
+        self.zstd_ultra_level.set(f.zstd_ultra_level, &src);
+        self.zstd_window_log_max.set(f.zstd_window_log_max, &src);
+        self.xz_preset.set(f.xz_preset.map(|v| v.0), &src);
+        self.xz_dict_max.set(f.xz_dict_max.map(|v| v.0), &src);
+        self.jobs.set(f.jobs, &src);
+        self.temp_dir.set(f.temp_dir.map(Some), &src);
+        Ok(())
+    }
+
+    fn apply_args(&mut self, a: &SettingArgs) {
+        let src = Source::CommandLine;
+        self.hash.set(a.hash, &src);
+        if !a.exclude_codec.is_empty() {
+            let list = a.exclude_codec.iter().flatten().copied().collect();
+            self.exclude_codec.set(Some(list), &src);
+        }
+        self.experimental_margin.set(a.experimental_margin, &src);
+        self.zstd_level.set(a.zstd_level, &src);
+        self.zstd_ultra_level.set(a.zstd_ultra_level, &src);
+        self.zstd_window_log_max.set(a.zstd_window_log_max, &src);
+        self.xz_preset.set(a.xz_preset, &src);
+        self.xz_dict_max.set(a.xz_dict_max, &src);
+        self.jobs.set(a.jobs, &src);
+        self.temp_dir.set(a.temp_dir.clone().map(Some), &src);
+        for (setting, value) in self.limits.iter_mut().zip(a.limits()) {
+            setting.set(value, &src);
+        }
+    }
+
+    /// The writer's options.
+    #[must_use]
+    pub fn options(&self) -> Options {
+        Options {
+            hash: self.hash.value,
+            exclude_codecs: self.exclude_codec.value.clone(),
+            experimental_margin: self.experimental_margin.value,
+            codec_settings: CodecSettings {
+                zstd_level: self.zstd_level.value,
+                zstd_ultra_level: self.zstd_ultra_level.value,
+                zstd_window_log_max: self.zstd_window_log_max.value,
+                xz_preset: self.xz_preset.value,
+                xz_dict_max: u32::try_from(self.xz_dict_max.value).unwrap_or(u32::MAX),
+            },
+            jobs: self.jobs.value,
+            temp_dir: self.temp_dir.value.clone(),
+        }
+    }
+
+    /// The reader's limits.
+    #[must_use]
+    pub fn limits(&self) -> ReaderLimits {
+        ReaderLimits::from_values(self.limits.each_ref().map(|s| s.value))
+    }
+
+    /// Each setting as `key: value (source)`, as `lysis config` shows them.
+    #[must_use]
+    pub fn lines(&self) -> Vec<String> {
+        let line = |k: &str, v: String, s: &Source| format!("{k}: {v} ({s})");
+        let mut out = vec![
+            line("hash", self.hash.value.name().into(), &self.hash.source),
+            line(
+                "exclude-codec",
+                show_codecs(&self.exclude_codec.value),
+                &self.exclude_codec.source,
+            ),
+            line(
+                "experimental-margin",
+                format!("{}%", self.experimental_margin.value),
+                &self.experimental_margin.source,
+            ),
+            line(
+                "zstd-level",
+                self.zstd_level.value.to_string(),
+                &self.zstd_level.source,
+            ),
+            line(
+                "zstd-ultra-level",
+                self.zstd_ultra_level.value.to_string(),
+                &self.zstd_ultra_level.source,
+            ),
+            line(
+                "zstd-window-log-max",
+                self.zstd_window_log_max.value.to_string(),
+                &self.zstd_window_log_max.source,
+            ),
+            line(
+                "xz-preset",
+                show_preset(self.xz_preset.value),
+                &self.xz_preset.source,
+            ),
+            line(
+                "xz-dict-max",
+                show_size(self.xz_dict_max.value),
+                &self.xz_dict_max.source,
+            ),
+            line("jobs", self.jobs.value.to_string(), &self.jobs.source),
+            line(
+                "temp-dir",
+                self.temp_dir.value.as_ref().map_or_else(
+                    || "the system's temp folder".into(),
+                    |p| p.display().to_string(),
+                ),
+                &self.temp_dir.source,
+            ),
+        ];
+        for (spec, s) in limits::ALL.iter().zip(&self.limits) {
+            out.push(line(spec.name, show_limit(spec, s.value), &s.source));
+        }
+        out
+    }
+}
+
+/// A limit's value: a size, except for the two that are counts.
+fn show_limit(spec: &LimitSpec, v: u64) -> String {
+    if *spec == limits::MAX_RECORDS || *spec == limits::MAX_ZSTD_WINDOW_LOG {
+        v.to_string()
+    } else {
+        show_size(v)
+    }
+}
+
+fn raise_refused(spec: &LimitSpec, v: u64, path: &Path) -> String {
+    format!(
+        "{}: {} is {}, but a config file can only lower a reader limit, to at most its default of {}; pass --{} on the command line to raise it",
+        path.display(),
+        spec.name,
+        show_limit(spec, v),
+        show_limit(spec, spec.default),
+        spec.name
+    )
+}
+
+/// The config file's settings, or `None` when the default file is missing.
+fn read_file(cp: &ConfigPath) -> Result<Option<FileSettings>, String> {
+    let shown = cp.path.display();
+    let text = match std::fs::read_to_string(&cp.path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !cp.named => return Ok(None),
+        Err(e) => return Err(format!("{shown}: {e}")),
+    };
+    crate::perm::check_config_file(&cp.path)?;
+    serde_saphyr::from_str(&text)
+        .map(Some)
+        .map_err(|e| format!("{shown}: {e}"))
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use std::collections::HashMap;
+    use std::fs;
+
+    use super::*;
+
+    #[derive(Default)]
+    struct FakeEnv {
+        vars: HashMap<&'static str, OsString>,
+        home: Option<PathBuf>,
+    }
+
+    impl Env for FakeEnv {
+        fn var(&self, key: &str) -> Option<OsString> {
+            self.vars.get(key).cloned()
+        }
+        fn home(&self) -> Option<PathBuf> {
+            self.home.clone()
+        }
+    }
+
+    fn env_with_home(home: &Path) -> FakeEnv {
+        FakeEnv {
+            home: Some(home.to_owned()),
+            ..FakeEnv::default()
+        }
+    }
+
+    /// A private config file holding `text` under `home/.lysis`.
+    fn config(home: &Path, text: &str) -> PathBuf {
+        let dir = home.join(".lysis");
+        fs::create_dir_all(&dir).expect("mkdir");
+        let f = dir.join("config.yml");
+        fs::write(&f, text).expect("write");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(home, fs::Permissions::from_mode(0o700)).expect("chmod");
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).expect("chmod");
+            fs::set_permissions(&f, fs::Permissions::from_mode(0o600)).expect("chmod");
+        }
+        f
+    }
+
+    #[test]
+    fn the_config_file_is_found_in_order() {
+        let mut env = FakeEnv::default();
+        let args = SettingArgs::default();
+        assert_eq!(config_path(&args, &env), None);
+        env.home = Some(PathBuf::from("/h"));
+        let p = config_path(&args, &env).expect("home");
+        assert_eq!(p.path, Path::new("/h/.lysis/config.yml"));
+        assert!(!p.named);
+        env.vars.insert("LYSIS_HOME", "/lh".into());
+        assert_eq!(
+            config_path(&args, &env).expect("lysis home").path,
+            Path::new("/lh/config.yml")
+        );
+        env.vars.insert("LYSIS_CONFIG", "".into());
+        assert!(!config_path(&args, &env).expect("empty is unset").named);
+        env.vars.insert("LYSIS_CONFIG", "/c.yml".into());
+        let p = config_path(&args, &env).expect("env");
+        assert_eq!((p.path.as_path(), p.named), (Path::new("/c.yml"), true));
+        let named = SettingArgs {
+            config: Some("/flag.yml".into()),
+            ..SettingArgs::default()
+        };
+        assert_eq!(
+            config_path(&named, &env).expect("flag").path,
+            Path::new("/flag.yml")
+        );
+        let none = SettingArgs {
+            no_config: true,
+            ..SettingArgs::default()
+        };
+        assert_eq!(config_path(&none, &env), None);
+    }
+
+    #[test]
+    fn with_no_file_the_defaults_apply() {
+        let home = tempfile::tempdir().expect("home");
+        let s = Settings::resolve(&SettingArgs::default(), &env_with_home(home.path()))
+            .expect("defaults");
+        assert_eq!(s, Settings::default());
+        assert_eq!(s.limits(), ReaderLimits::default());
+        assert_eq!(s.options(), Options::default());
+        let lines = s.lines();
+        assert!(
+            lines.contains(&"xz-preset: 9e (default)".to_owned()),
+            "{lines:?}"
+        );
+        assert!(lines.contains(&"max-records: 16777216 (default)".to_owned()));
+        assert!(lines.contains(&"max-manifest: 1GiB (default)".to_owned()));
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.starts_with("temp-dir: the system's"))
+        );
+    }
+
+    #[test]
+    fn the_file_overrides_defaults_and_flags_override_the_file() {
+        let home = tempfile::tempdir().expect("home");
+        let f = config(
+            home.path(),
+            "hash: sha3-256\nexclude-codec: [xz]\nexperimental-margin: 20%\nzstd-level: 5\n\
+             zstd-ultra-level: 6\nzstd-window-log-max: 20\nxz-preset: 6\nxz-dict-max: 8MiB\n\
+             jobs: 2\ntemp-dir: /var/tmp\nmax-header: 32KiB\nmax-blob-prefix: 32KiB\n\
+             max-manifest: 256MiB\nmax-records: 1000\nmax-zstd-window-log: 20\nmax-xz-memory: 64MiB\n",
+        );
+        let env = env_with_home(home.path());
+        let s = Settings::resolve(&SettingArgs::default(), &env).expect("file");
+        assert_eq!(s.file.as_deref(), Some(f.as_path()));
+        assert_eq!(s.hash.value, HashAlgorithm::Sha3_256);
+        assert_eq!(s.hash.source, Source::File(f.clone()));
+        assert_eq!(s.exclude_codec.value, [Codec::Xz]);
+        assert_eq!(s.experimental_margin.value, 20);
+        assert_eq!(
+            s.xz_preset.value,
+            XzPreset {
+                level: 6,
+                extreme: false
+            }
+        );
+        assert_eq!(s.limits().max_manifest, 256 << 20);
+        assert_eq!(s.options().temp_dir.as_deref(), Some(Path::new("/var/tmp")));
+        assert!(
+            s.lines()
+                .contains(&format!("temp-dir: /var/tmp (config file {})", f.display()))
+        );
+
+        let args = SettingArgs {
+            hash: Some(HashAlgorithm::Sha2_512),
+            exclude_codec: vec![None],
+            experimental_margin: Some(1),
+            zstd_level: Some(3),
+            zstd_ultra_level: Some(4),
+            zstd_window_log_max: Some(21),
+            xz_preset: Some(XzPreset {
+                level: 1,
+                extreme: true,
+            }),
+            xz_dict_max: Some(1 << 20),
+            jobs: Some(1),
+            temp_dir: Some("/tmp".into()),
+            max_header: Some(1 << 20),
+            max_blob_prefix: Some(2048),
+            max_manifest: Some(2 << 30),
+            max_records: Some(10),
+            max_zstd_window_log: Some(31),
+            max_xz_memory: Some(4 << 30),
+            ..SettingArgs::default()
+        };
+        let s = Settings::resolve(&args, &env).expect("flags");
+        assert_eq!(s.hash.value, HashAlgorithm::Sha2_512);
+        assert_eq!(s.hash.source, Source::CommandLine);
+        assert!(
+            s.exclude_codec.value.is_empty(),
+            "none clears the file's list"
+        );
+        assert_eq!(s.limits().max_manifest, 2 << 30, "a flag may raise a limit");
+        assert_eq!(s.jobs.value, 1);
+        let s = Settings::resolve(
+            &SettingArgs {
+                exclude_codec: vec![Some(Codec::Zstd), None, Some(Codec::Xz)],
+                ..SettingArgs::default()
+            },
+            &env,
+        )
+        .expect("list");
+        assert_eq!(s.exclude_codec.value, [Codec::Zstd, Codec::Xz]);
+    }
+
+    #[test]
+    fn a_file_can_lower_a_limit_but_not_raise_it() {
+        let home = tempfile::tempdir().expect("home");
+        let env = env_with_home(home.path());
+        config(home.path(), "max-records: 99999999999\n");
+        let e = Settings::resolve(&SettingArgs::default(), &env).expect_err("raise");
+        assert!(
+            e.contains("only lower") && e.contains("--max-records"),
+            "{e}"
+        );
+        assert!(e.contains("16777216"), "a count is shown as a number: {e}");
+        config(home.path(), "max-xz-memory: 2GiB\n");
+        let e = Settings::resolve(&SettingArgs::default(), &env).expect_err("raise");
+        assert!(e.contains("1GiB"), "{e}");
+        config(home.path(), "max-xz-memory: 1MiB\n");
+        let e = Settings::resolve(&SettingArgs::default(), &env).expect_err("floor");
+        assert!(e.contains("floor"), "{e}");
+        let raised = SettingArgs {
+            max_xz_memory: Some(8 << 30),
+            no_config: true,
+            ..SettingArgs::default()
+        };
+        let e = Settings::resolve(&raised, &env).expect_err("ceiling");
+        assert!(e.contains("ceiling"), "{e}");
+    }
+
+    #[test]
+    fn bad_files_are_reported_with_the_file_and_line() {
+        let home = tempfile::tempdir().expect("home");
+        let env = env_with_home(home.path());
+        for (text, want) in [
+            ("jobs: 1\nexclude-codecs: [zstd]\n", "line 2"),
+            ("max-manifest: 2XiB\n", "line 1"),
+            ("hash: md5\n", "sha2-256"),
+            ("xz-preset: [9]\n", "line 1"),
+            ("jobs: 0\n", "jobs"),
+        ] {
+            let f = config(home.path(), text);
+            let e = Settings::resolve(&SettingArgs::default(), &env).expect_err(text);
+            assert!(e.contains(want), "{text:?}: {e}");
+            if want.starts_with("line") {
+                assert!(e.contains(&f.display().to_string()), "{e}");
+            }
+        }
+        config(home.path(), "");
+        Settings::resolve(&SettingArgs::default(), &env).expect("an empty file is fine");
+    }
+
+    #[test]
+    fn a_named_file_must_exist_and_be_readable() {
+        let d = tempfile::tempdir().expect("d");
+        let missing = SettingArgs {
+            config: Some(d.path().join("missing.yml")),
+            ..SettingArgs::default()
+        };
+        let e = Settings::resolve(&missing, &FakeEnv::default()).expect_err("missing");
+        assert!(e.contains("missing.yml"), "{e}");
+        let folder = SettingArgs {
+            config: Some(d.path().to_owned()),
+            ..SettingArgs::default()
+        };
+        assert!(Settings::resolve(&folder, &FakeEnv::default()).is_err());
+    }
+
+    #[test]
+    fn the_real_environment_answers() {
+        let env = ProcessEnv;
+        assert!(env.var("LYSIS_TEST_UNSET_VARIABLE").is_none());
+        let _ = env.home();
+        assert_eq!(Source::Default.to_string(), "default");
+        assert_eq!(Source::CommandLine.to_string(), "command line");
+        assert_eq!(Source::File("/c".into()).to_string(), "config file /c");
+    }
+}

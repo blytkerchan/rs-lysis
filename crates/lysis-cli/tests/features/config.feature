@@ -45,12 +45,19 @@ Feature: The configuration file
 
   Scenario: The config file can lower a reader limit but not raise it
     Given a config file holding "max-manifest: 2GiB"
-    When I run lysis with "create -o out.lys in"
+    When I run lysis with "create --no-config -o out.lys in"
     And I run lysis with "list out.lys"
     Then it fails with exit code 2
     And the error output mentions "only lower"
     When I run lysis with "list --no-config --max-manifest 2GiB out.lys"
     Then it succeeds
+
+  Scenario: The config file can lower a reader limit
+    Given a config file holding "max-zstd-window-log: 10"
+    When I run lysis with "create --no-config --exclude-codec xz -o out.lys in"
+    And I run lysis with "verify out.lys"
+    Then it fails with exit code 1
+    And the error output mentions "window"
 
   Scenario: lysis config shows where each setting came from
     Given a config file holding "jobs: 3"

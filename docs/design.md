@@ -35,6 +35,11 @@ Planned library API (shape, not final names):
 Planned CLI (thin, one flag per option):
 
 - `lysis create -o out.lys <paths...>`, `lysis list <archive>`, `lysis extract <archive> [-C dir] [paths...]`, `lysis verify <archive>`, `lysis --version`.
+- In the code (2026-12-24):
+  - `create` takes `-C dir` to read the paths relative to `dir`, as tar does. It writes the archive to a temp file beside it and moves it into place only once it has been read back. It never replaces an existing archive. The paths must be relative and stay inside the current folder (or `-C`).
+  - Folders are walked in name order. Symbolic links, devices and names the format refuses (not NFC, for example) are skipped, and each one is named on stderr. The format has no entry for an empty folder, so empty folders aren't kept.
+  - `extract` checks every destination before writing anything. It refuses a file that exists (unless `--overwrite`), a folder on the way that is a symbolic link or a file, and, on Windows, names Windows can't create (`CON`, `a?b`). Each file goes to a temp file beside its destination and is moved into place only after the whole file has been checked. It gets its modification time, and its permission bits without setuid, setgid or sticky.
+  - `list` prints one line per file: path, size and codec, separated by tabs, with `+` between the codecs of a file in several parts. It decodes nothing.
 - `--exclude-codec <name>`, repeatable, for example `--exclude-codec openzl`.
 - `--experimental-margin <percent>`, default `10`.
 - `--hash sha2-256|sha2-384|sha2-512|sha3-256|sha3-384|sha3-512`, default `sha2-256`. Only `create` takes it; adding to an existing archive uses the hash in its header.
@@ -104,10 +109,17 @@ Decided by Ronald (2026-12-19): the CLI takes a YAML config file, and each layer
   - **Decoding memory.** The reader checks a zstd frame's window and an xz dictionary against its limits before decoding (libzstd refuses a window above 2^27 unless told otherwise), and the total across parallel jobs counts too. To make that check possible before decoding, each codec's `params` gets a defined DER encoding when the codec is implemented, so `list` and `extract` can show what a file needs, as they do for Argon2id.
   - **The writer stays within the defaults.** It checks its own output against the built-in reader limits and refuses to write beyond them unless its flag says to, because a default reader would refuse that archive.
   - **What stays fixed** is what the format fixes, because every reader must agree on it: the ranges in the ASN.1 module (segment size 4 KiB to 16 MiB, at most 256 slots per epoch, a codec `impl` string of at most 128 octets, one to eight signers), the exact sizes of digests, keys and signatures, and the trailer's 1,024-octet cap, which follows from its fixed shape. The limit of 16 password slots is a rule readers enforce, written as a comment in the module.
-  - The code today has the reader limits as constants (only the manifest cap can change, and only inside the library). Turning them and the writer choices into settings comes with the CLI step of the prototype plan.
+  - In the code (2026-12-24): the reader limits above that exist so far (`max-header`, `max-blob-prefix`, `max-manifest`, `max-records`, `max-zstd-window-log`, `max-xz-memory`) and the writer choices for the codecs that exist (`hash`, `exclude-codec`, `experimental-margin`, `zstd-level`, `zstd-ultra-level`, `zstd-window-log-max`, `xz-preset`, `xz-dict-max`, `jobs`) are settings, in the config file and as flags. So is `temp-dir`, where the writer's candidates and the reader's staged parts go (the system's temp folder by default). The other keys arrive with their features; until then the config file refuses them as unknown, so a key can't be set and silently ignored.
 - **Strict.** An unknown key or a wrong type is an error that names the file and the line, so a typo can't silently fall back to a default. Passwords never go in the file; they come from the terminal or a file descriptor as before.
 - **Seeing the result.** `lysis config` prints the settings a run would use and which layer each one came from.
 - **Only the CLI reads it.** The library still takes `Options`; `lysis-cli` builds them from the three layers. Software that embeds the library is unaffected.
+- **In the code (2026-12-24).**
+  - `lysis-cli` is a library and a 10-line `main`. Its library parses the command line (clap) and the config file and calls `lysis`.
+  - The config file and the flags read the same spellings: sizes in bytes or with `KiB`, `MiB`, `GiB` or `TiB`; percentages with or without `%`; xz presets such as `9e`. A bad value is reported with the file and the line.
+  - `--exclude-codec none` clears a list the config file set.
+  - A config file value above a limit's default is refused, even when a flag sets the same limit, because the file is wrong either way.
+  - Exit codes: 0 when the command did what it was asked; 1 when it couldn't (a damaged archive, a file in the way, an I/O error); 2 for a problem with the command line or the config file.
+  - The permission check on Windows needs the Win32 security API, which needs `unsafe` code. The workspace forbids `unsafe`, so that check lives in a crate of its own, `lysis-winacl`, which is empty on other systems. The safe wrappers on crates.io (`windows-acl`, `windows-permissions`) have had no release since 2021.
 - **Crates.** `serde-saphyr` 3.1.0 for YAML (MIT or Apache-2.0, `rust-version` 1.89, maintained; `serde_yaml` is deprecated and `serde_yml` is unmaintained), with `serde` derive. The home directory comes from `std::env::home_dir`.
 
 ## Pipeline
