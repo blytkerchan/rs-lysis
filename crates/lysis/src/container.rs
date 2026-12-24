@@ -575,7 +575,13 @@ impl ReaderState {
         }
         if let Some(prev) = manifest.previous {
             let (_, _, digest) = check_previous(inner, prev, header_end, manifest_offset)?;
-            check_previous_digest(manifest.previous_digest.as_ref(), digest.bytes())?;
+            // The whole digest, so the trailer must also name the header's
+            // hash, which the pair check holds the newest manifest's to.
+            if manifest.previous_digest.as_ref() != Some(&digest) {
+                return Err(Error::DigestMismatch(
+                    "the previous manifest's digest doesn't match the record it names".into(),
+                ));
+            }
         }
         let blob_index = manifest
             .blobs
@@ -1421,10 +1427,17 @@ impl<F: Read + Write + Seek> ContainerWriter<F> {
     /// (listing everything, with `previous` set) and a new trailer go after
     /// the old trailer; nothing already written changes.
     ///
+    /// Before anything is written, the older manifests are read back along
+    /// `previous`, checking every hop's digest, as the table of plugin steps
+    /// needs; so this reads each manifest in the chain once.
+    ///
     /// # Errors
-    /// If the archive can't be read.
+    /// If the archive can't be read, or its chain of manifests is broken.
     pub fn append(mut file: F) -> Result<Self> {
-        let reader = ReaderState::open(&mut file, &ReaderLimits::default())?;
+        let mut reader = ReaderState::open(&mut file, &ReaderLimits::default())?;
+        // Walk the chain back to the first manifest, checking every hop's
+        // digest, so an append never extends a chain that is already broken.
+        reader.chain_table(&mut file)?;
         let pos = file.seek(SeekFrom::End(0))?;
         let state = WriterState::for_append(reader, pos);
         Ok(Self { out: file, state })
@@ -2029,19 +2042,132 @@ mod tests {
         let (hdr, len) = read_record_head_at(&mut cur, older, RecordKind::Manifest).expect("head");
         let end = usize::try_from(older + hdr + len).expect("small");
         let rec = &second[usize::try_from(older).expect("small")..end];
-        // The right octets under another hash's name: they pass the newest
-        // manifest's previous digest, which compares octets, but not the walk.
+        // The right octets under another hash's name are caught at open.
         let named_wrong = Digest::from_bytes(
             HashAlgorithm::Sha3_256,
             Digest::of(HashAlgorithm::Sha2_256, rec).bytes().to_vec(),
         );
         let trailer = Trailer::record(older, named_wrong).expect("t");
         other_hash[end..end + trailer.len()].copy_from_slice(&trailer);
-        assert!(
-            walk(&other_hash, &ReaderLimits::default())
-                .expect_err("hash")
-                .contains("trailer's manifest digest")
+        assert!(open_err(other_hash).contains("previous manifest's digest"));
+    }
+
+    /// Rewrite every manifest and trailer of `bytes` in file order, moving
+    /// blob offsets and `previous` to where the rewritten records land and
+    /// setting each `previousDigest` to the record before it; then `edit`
+    /// changes the manifest at that index (0 is the oldest) before it is
+    /// sealed. What someone who rewrites the whole file can do.
+    fn rechain(bytes: &[u8], edit: impl Fn(usize, &mut Manifest)) -> Vec<u8> {
+        let spans = walk_records(&mut Cursor::new(bytes)).expect("walk");
+        let mut out = Vec::new();
+        let mut moved = BTreeMap::new();
+        let mut prev: Option<(u64, Digest)> = None;
+        let mut at = 0u64;
+        let mut n = 0;
+        for s in &spans {
+            let start = usize::try_from(s.offset).expect("small");
+            let rec = &bytes[start..start + usize::try_from(s.len).expect("small")];
+            match s.kind {
+                RecordKind::Manifest => {
+                    let hdr = if rec[1] < 0x80 {
+                        2
+                    } else {
+                        2 + usize::from(rec[1] & 0x7f)
+                    };
+                    let mut m = Manifest::from_der(&rec[hdr..]).expect("manifest");
+                    let hash = m.header_digest.check_plain("h").expect("plain");
+                    for b in &mut m.blobs {
+                        b.offset = moved[&b.offset];
+                    }
+                    m.previous = prev.as_ref().map(|p| p.0);
+                    m.previous_digest = prev.as_ref().map(|p| p.1.clone());
+                    edit(n, &mut m);
+                    n += 1;
+                    let new = encode_record(RecordKind::Manifest, &m).expect("manifest");
+                    at = out.len() as u64;
+                    prev = Some((at, Digest::of(hash, &new)));
+                    out.extend(new);
+                }
+                RecordKind::Trailer => {
+                    let d = prev.as_ref().expect("a manifest").1.clone();
+                    out.extend(Trailer::record(at, d).expect("trailer"));
+                }
+                _ => {
+                    moved.insert(s.offset, out.len() as u64);
+                    out.extend(rec);
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn every_hop_of_a_longer_chain_is_bound() {
+        let mut bytes = sample(HashAlgorithm::Sha2_256);
+        for name in ["b.txt", "c.txt", "d.txt"] {
+            let mut w = ContainerWriter::append(Cursor::new(bytes)).expect("append");
+            add_stored(&mut w, name, name.as_bytes());
+            bytes = w.finish().expect("finish").into_inner();
+        }
+        // rechain with no edit gives the same file back.
+        assert_eq!(rechain(&bytes, |_, _| {}), bytes);
+        let check = |b: Vec<u8>, want: &str| {
+            let mut r = ContainerReader::open(Cursor::new(b)).expect("opens");
+            let walked = r.transforms().map(|_| ()).expect_err("walk").to_string();
+            assert!(walked.contains(want), "walk: {walked}");
+            let checked = r.check_chain().expect_err("chain").to_string();
+            assert!(checked.contains(want), "chain: {checked}");
+        };
+        // The second manifest names a wrong digest of the first, and every
+        // newer manifest is relinked over it: open passes, the walk and
+        // verify don't.
+        check(
+            rechain(&bytes, |i, m| {
+                if i == 1 {
+                    m.previous_digest = Some(Digest::of(HashAlgorithm::Sha2_256, b"not it"));
+                }
+            }),
+            "previous manifest's digest",
         );
+        // An older manifest with a previous manifest but no digest of it.
+        check(
+            rechain(&bytes, |i, m| {
+                if i == 2 {
+                    m.previous_digest = None;
+                }
+            }),
+            "not its digest",
+        );
+        // An append refuses to extend either chain.
+        let broken = rechain(&bytes, |i, m| {
+            if i == 1 {
+                m.previous_digest = Some(Digest::of(HashAlgorithm::Sha2_256, b"not it"));
+            }
+        });
+        let err = ContainerWriter::append(Cursor::new(broken))
+            .expect_err("broken")
+            .to_string();
+        assert!(err.contains("previous manifest's digest"), "{err}");
+        // A trailer two hops back that names another hash for the right
+        // octets passes open, and is caught by the walk.
+        let spans = walk_records(&mut Cursor::new(&bytes[..])).expect("walk");
+        let manifests: Vec<_> = spans
+            .iter()
+            .filter(|s| s.kind == RecordKind::Manifest)
+            .collect();
+        let m2 = manifests[1];
+        let start = usize::try_from(m2.offset).expect("small");
+        let end = start + usize::try_from(m2.len).expect("small");
+        let wrong = Digest::from_bytes(
+            HashAlgorithm::Sha3_256,
+            Digest::of(HashAlgorithm::Sha2_256, &bytes[start..end])
+                .bytes()
+                .to_vec(),
+        );
+        let trailer = Trailer::record(m2.offset, wrong).expect("t");
+        let mut named = bytes.clone();
+        named[end..end + trailer.len()].copy_from_slice(&trailer);
+        check(named, "trailer's manifest digest");
     }
 
     #[test]

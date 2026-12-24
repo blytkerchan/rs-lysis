@@ -170,11 +170,13 @@ fn chain_base() -> &'static Vec<Vec<u8>> {
     })
 }
 
-/// Use the input as the three manifests of a valid archive (the first two
-/// each behind a two-octet big-endian length, the third the rest), with
-/// every trailer's offset, digest and CRC recomputed, and every previous
-/// digest that a manifest names set to the record before it, so the older
-/// manifests and the links between them get fuzzed by the chain check.
+/// Use the input as the three manifests of a valid archive (after a flags
+/// octet, the first two each behind a two-octet big-endian length, the third
+/// the rest), with every trailer's offset, digest and CRC recomputed. When
+/// the flags' low bit is clear, every previous digest that a later manifest
+/// names is set to the record before it, so the checks behind it are
+/// reached; when it is set, the digests stay as the input has them, so the
+/// mismatches are fuzzed too.
 pub fn sealed_chain(data: &[u8]) {
     if let Some(archive) = chain_archive(data) {
         open_archive(&archive);
@@ -188,6 +190,8 @@ pub fn sealed_chain(data: &[u8]) {
 /// input is too short for its two length prefixes.
 fn chain_archive(data: &[u8]) -> Option<Vec<u8>> {
     let groups = chain_base();
+    let (&flags, data) = data.split_first()?;
+    let repair = flags & 1 == 0;
     let mut values = Vec::new();
     let mut rest = data;
     for _ in 0..2 {
@@ -208,11 +212,14 @@ fn chain_archive(data: &[u8]) -> Option<Vec<u8>> {
         let offset = archive.len() as u64;
         // A manifest that names a previous digest gets the right one, so the
         // checks behind it are reached; leaving it out is still fuzzed.
-        let fixed = Manifest::from_der(value).ok().and_then(|mut m| {
-            m.previous_digest.as_ref()?;
-            m.previous_digest.clone_from(&previous);
-            m.to_der().ok()
-        });
+        let fixed = Manifest::from_der(value)
+            .ok()
+            .filter(|_| repair)
+            .and_then(|mut m| {
+                m.previous_digest.as_ref()?;
+                m.previous_digest = Some(previous.clone()?);
+                m.to_der().ok()
+            });
         let record = wrap_record(RecordKind::Manifest, fixed.as_deref().unwrap_or(value));
         let digest = Digest::of(hash, &record);
         archive.extend(&record);
