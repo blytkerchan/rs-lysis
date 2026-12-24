@@ -70,6 +70,17 @@ pub fn read_message(r: &mut dyn Read) -> Result<Vec<u8>> {
     Ok(msg)
 }
 
+/// Take the first whole message out of `buf`, if `buf` holds one. Its tag
+/// and length are checked as soon as they are in `buf`, as
+/// [`read_message`] checks them, before the rest of it is waited for.
+///
+/// # Errors
+/// [`ErrorKind::Protocol`] for a bad tag or length.
+pub fn take_message(buf: &mut Vec<u8>) -> Result<Option<Vec<u8>>> {
+    let _ = buf;
+    Err(Error::protocol("not yet"))
+}
+
 /// Read one message and decode it as `T`, naming `what` in the error.
 ///
 /// # Errors
@@ -163,6 +174,37 @@ mod tests {
         let not_octets = [2u8, 1, 1];
         let e = read::<OctetString>(&mut &not_octets[..], "the thing").expect_err("type");
         assert!(e.to_string().contains("the thing is not DER"), "{e}");
+    }
+
+    #[test]
+    fn whole_messages_are_taken_out_of_a_buffer_one_at_a_time() {
+        let mut buf = vec![4, 1, 7, 4];
+        assert_eq!(take_message(&mut buf).expect("one"), Some(vec![4, 1, 7]));
+        assert_eq!(buf, [4]);
+        // Half a header, then a header without its value: nothing yet.
+        assert_eq!(take_message(&mut buf).expect("half"), None);
+        buf.extend([0x82, 1]);
+        assert_eq!(take_message(&mut buf).expect("long form"), None);
+        buf.push(0);
+        assert_eq!(take_message(&mut buf).expect("value"), None);
+        buf.resize(4 + 256, 9);
+        let m = take_message(&mut buf).expect("whole").expect("some");
+        assert_eq!((m.len(), &m[..4]), (260, &[4, 0x82, 1, 0][..]));
+        assert!(buf.is_empty());
+        assert_eq!(take_message(&mut buf).expect("empty"), None);
+    }
+
+    #[test]
+    fn a_bad_header_in_a_buffer_is_refused_before_its_value_arrives() {
+        let err = |b: &[u8]| take_message(&mut b.to_vec()).expect_err("bad").to_string();
+        assert!(err(&[0x1f]).contains("high-tag-number"));
+        assert!(err(&[4, 0x80]).contains("indefinite"));
+        assert!(err(&[4, 0x85]).contains("more than four"));
+        assert!(err(&[4, 0x83, 0x20, 0, 0]).contains("of 2097152 octets"));
+        let mut fits = vec![4, 0x83];
+        let len = u32::try_from(MAX_MESSAGE - 5).expect("fits");
+        fits.extend_from_slice(&len.to_be_bytes()[1..]);
+        assert_eq!(take_message(&mut fits).expect("fits"), None);
     }
 
     #[test]
