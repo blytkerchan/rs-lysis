@@ -175,19 +175,19 @@ Why it is worth it: preflate prep made 97 sample files 40% smaller than the best
 
 ### How a plugin runs
 
-Two ways, and this is the first choice for Ronald:
+Decided (Ronald, 2026-12-24): a plugin is a separate program that Lysis talks to over pipes. The shared library below was the alternative, and isn't used.
 
-1. **A separate program (recommended).** Lysis starts the plugin as a child process and talks to it over its standard input and output with a small framed protocol in DER: a hello that states the protocol version, then one request per stream (encode, decode, prep or unprep), with the parameters and the data in chunks. Every frame has a fixed ceiling set by the protocol, checked before it is read. Reasons:
+1. **A separate program (decided).** Lysis starts the plugin as a child process and talks to it over its standard input and output with a small framed protocol in DER: a hello that states the protocol version, then one request per stream (encode, decode, prep or unprep), with the parameters and the data in chunks. Every frame has a fixed ceiling set by the protocol, checked before it is read. Reasons:
    - The Linux release binaries are static musl ("Building for long-term restore"), and a static musl binary can't load shared libraries at all: its `dlopen` is a stub that always fails. (A static glibc binary can call `dlopen`, but the library brings its own libc, which breaks threads and `malloc`. A Windows executable with the static CRT can still load a DLL.)
    - **The pipes are the plugin's own standard input and output, never named pipes** (Ronald, 2026-12-24: pipes are less common on Windows and harder to secure there). Lysis creates anonymous pipes and hands them to the child when it starts it, so they have no name and no other process can open or connect to them. On Windows, only those three handles are inherited (an explicit handle list at `CreateProcess`, not every inheritable handle Lysis holds). Lysis never creates a named pipe, socket or shared-memory section for a plugin.
    - A crash, a hang or a memory blow-up in a plugin is the plugin's, not Lysis's, and the host can hold a plugin to limits from outside (below).
    - No `unsafe` in Lysis, and the LGPL code is plainly a separate program.
    - The cost is a process start and a copy of every byte through a pipe, small next to xz or preflate.
-2. **A shared library with a C interface.** Lysis loads it with `dlopen` or `LoadLibrary` and calls `lysis_plugin_v1()`, which returns a table of functions with caller-owned buffers, error codes and no panics across the boundary. Faster, but it needs dynamically linked release builds and `unsafe` loading code in its own crate (as `lysis-winacl` does). Worse, the host can't limit a plugin in its own process, and the plugin shares memory with the content key and the private key of an encrypted archive. If Ronald picks this, I suggest refusing it for encrypted archives.
+2. **A shared library with a C interface (not chosen).** Lysis loads it with `dlopen` or `LoadLibrary` and calls `lysis_plugin_v1()`, which returns a table of functions with caller-owned buffers, error codes and no panics across the boundary. Faster, but it needs dynamically linked release builds and `unsafe` loading code in its own crate (as `lysis-winacl` does). Worse, the host can't limit a plugin in its own process, and the plugin shares memory with the content key and the private key of an encrypted archive. That is why it wasn't chosen.
 
-Either way the interface is versioned and public: `lysis-plugin` (a small crate with the protocol types or the C header) is what a third party builds against, and a plugin states the interface version it speaks. Lysis supports version 1 until it says otherwise.
+The interface is versioned and public: `lysis-plugin` (a small crate with the protocol types, and their DER definitions for plugins in other languages) is what a third party builds against, and a plugin states the interface version it speaks. Lysis supports version 1 until it says otherwise.
 
-### Holding a plugin to its limits (separate-program option)
+### Holding a plugin to its limits
 
 - **Every plugin is sandboxed by default, signed or not** (Ronald, 2026-12-24: "Default on, configurable"). A signature says who wrote a plugin, not that it has no bugs, and a plugin parses whatever file or archive it is handed, so a crafted input that hits a bug in a trusted decoder is the classic way in. The config file can turn the sandbox off for the plugins signed under one trust anchor (`sandbox: false` on that anchor's `plugin-trust-anchors` entry), never for an unsigned plugin and never from the command line or an environment variable. Turning it off drops the isolation from files and network only: the memory, time and output limits below always apply.
 - **The host sets up the sandbox, never the plugin.**
