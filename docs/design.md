@@ -211,33 +211,54 @@ The interface is versioned and public: `lysis-plugin` (a small crate with the pr
 
 - **What is signed.** Each plugin comes with a DER `SignedPluginManifest`: the plugin's OID and name, its version as text and as an increasing `versionNumber`, the interface version, the codec and prep ids it offers (each under its own OID), the digest of each platform's binary, and the hash it uses for `signerId`. Signers sign a `PluginSignedContext` that starts with its own purpose OID, `id-lysis-pluginSignature`, so a plugin signature can never pass for an append signature or the other way round, whatever the algorithm (Ed25519 and ECDSA take no context string). The signature algorithms are those of "Signing appends", SLH-DSA-SHA2-256s by default, but the signer is identified by an X.509 certificate (below), not a Lysis key file.
 - **Trust is X.509, chained to a CA the user trusts** (Ronald, 2026-12-24: "Agreed on the X.509"), so Ronald, as the root of trust through his CA, can delegate plugin signing to other publishers, with expiry and revocation.
-  - `SignedPluginManifest` carries the signer's certificate and the intermediate certificates up to, but not including, a trust anchor. `signerId` is the digest of the signer certificate's `SubjectPublicKeyInfo`.
-  - Trust anchors are CA certificates listed in the config file (`plugin-trust-anchors`, each entry a certificate file with, optionally, `sandbox: false`) or given with `--trust-plugin-ca CERT` on the command line (always sandboxed). Release binaries can carry Vlinder's plugin CA built in; `builtin-plugin-trust: false` turns it off. Unlike the reader limits, this list loosens what Lysis accepts; that is deliberate, and rests on the rule that only the config file's owner can change it.
-  - Path validation follows RFC 5280, with each certificate's validity checked at the signing time (below), and each one's signature verifying.
-  - The signer certificate must carry a Lysis extended key usage, `id-lysis-kp-pluginSigning`, so a certificate issued for TLS or for signing mail can't sign plugins.
-  - It must also carry a Lysis extension, `id-lysis-pe-pluginArcs`, listing the OID arcs it may sign plugins under. Every CA certificate in the chain may carry the same extension to narrow what the certificates below it may claim, like name constraints. A plugin's `pluginId` must sit under an arc that every certificate in the chain allows, compared component by component (`1.2.3` is not a prefix of `1.2.30`). So no publisher can sign a plugin under Vlinder's arc, or under zstd's built-in name.
-  - The host takes the offered ids from the signed manifest, never from the plugin's hello.
-- **Which certificate may sign what** (Ronald, 2026-12-24, on the call). Three things in the signer certificate decide it, all under Vlinder's arc (`id-lysis-purpose` is 1.3.6.1.4.1.49974.1.0.1.1):
-  - `id-lysis-kp-pluginSigning` (…1.1.3), an extended key usage: this certificate may sign Lysis plugins at all. Without it, a certificate signs nothing for Lysis, whatever else it may do.
-  - `id-lysis-pe-pluginArcs` (…1.1.4), an extension: the codec and prep ids it may sign. Each entry is either one exact id or an arc that covers everything under it, so Ronald can issue a certificate for just preflate's `{2 1 1}` and `{2 1 2}`, or for a publisher's whole arc. A CA certificate carrying it narrows what every certificate below it may claim.
-  - `id-lysis-kp-pluginLoading` (…1.1.5), a second extended key usage, required on top of plugin signing for a loader of unsigned plugins, so a codec's certificate can never pass as a loader.
-  - Lysis checks these twice: when it accepts a plugin, every id in the signed manifest must be allowed by every certificate in the chain; and when it reads an archive, the codec or prep id named in each blob must be one that the plugin chosen to decode it was signed for. A blob whose id no accepted plugin was signed for is reported as needing that plugin, never handed to another one.
-- **Revocation without the network.** Lysis never fetches anything while it reads or writes an archive. Revocation lists come from files: a CRL shipped next to the plugin, or listed in the config (`plugin-crls`). A chain whose CA asks for revocation checking (it sets a CRL distribution point) is refused when Lysis has no current CRL for it, unless the config says `plugin-crl-required: false` for that trust anchor. Revocation is checked against the signing time (below).
-- **Valid when signed, not forever** (Ronald, 2026-12-24: the signing certificate "should only have to be valid when the signature was made"). Each plugin signature carries an RFC 3161 timestamp token over its signature value, from a time-stamping authority the user trusts (`plugin-tsa-anchors` in the config, or built in for the TSA Vlinder uses). The token's time is the signing time, and the chain is validated at that time, not today: every certificate valid then, the TSA's own chain valid then, and the token's hash at least as strong as the signature's. An expired signer certificate is then fine, so a restore years later still runs the plugin, and a leaked or expired key can't backdate a new signature, because the TSA vouches for the time.
-- **Revocation against the signing time.** A certificate revoked before the token's time makes the signature invalid; one revoked after leaves it valid. If the CRL entry gives an `invalidityDate` (when the key is believed compromised), that date counts instead of the revocation date. A signature with no timestamp is valid only while its whole chain is valid now and none of it is revoked.
-- **Pinning, as a last resort.** If even the TSA's chain can no longer be checked, the config can pin a plugin by the digest of its `SignedPluginManifest` (`pinned-plugins`): a pinned plugin runs whatever its certificates' dates, as long as its signature and binary digest still verify. Keep the pinned manifest's digest next to an archive meant to last, with the plugin release.
-- **Accepted when** at least one signature verifies under a certificate chain trusted for that arc and no signature with a trusted chain fails; signatures without a trusted chain are reported and otherwise ignored. If two installed plugins claim the same id, or one plugin is installed twice with the same `versionNumber`, Lysis refuses to use either and says which.
-- **Rollback.** Lysis uses the installed plugin with the highest `versionNumber` (one OID, one meaning, above). The config can set a minimum `versionNumber` per plugin and list distrusted signer certificates, in addition to the CRLs.
+  - `SignedPluginManifest` carries the signer's certificate and the intermediate certificates up to, but not including, a trust anchor.
+  - Each signature names its certificate: `signerId` is the digest of the whole DER signer certificate (in `digestAlgorithm`), and it is inside what is signed. So nobody can swap in another certificate for the same key, such as a reissue with wider arcs or an unrevoked twin. A bundle that holds two certificates with the same public key is refused. The distrust list can name a certificate or a public key.
+  - Path validation follows RFC 5280, with each certificate's validity checked at the signing time (below) and each one's signature verifying. The anchor's own dates aren't checked, as in RFC 5280.
+- **Trust anchors, each bound to its arcs.**
+  - Anchors are CA certificates listed in the config file under `plugin-trust-anchors`. An entry has the certificate file, a required `arcs:` list, and optional `sandbox`, `loaders`, `timestamp-required` and `crl-required` settings (below). Or one is given with `--trust-plugin-ca CERT --arcs OID...` on the command line, always sandboxed, with no loaders.
+  - Release binaries can carry Vlinder's plugin CA built in, fixed to Vlinder's arc (`id-lysis-plugin`, 1.3.6.1.4.1.49974.1.0.1.2). Its settings take the same form under `builtin-plugin-trust:`, and `builtin-plugin-trust: false` turns it and the built-in TSA off.
+  - Each referenced file (certificate, CRL, TSA anchor) gets the config file's ownership and permission check, or the entry gives its SHA-256 inline and Lysis checks it on load.
+  - These keys loosen what Lysis accepts. That is deliberate, and it rests on the rule that only the config file's owner can change them. So they are read only from the default config path or an explicit `--config`, never from a file that `LYSIS_CONFIG` or `LYSIS_HOME` chose, which keeps "the environment can only make a reader stricter" true.
+  - When a signature has several valid paths (cross-certificates, two anchors), Lysis applies the strictest settings among them.
+- **Which certificate may sign what** (Ronald, 2026-12-24, on the call). Three things in the certificates decide it, all under Vlinder's arc (`id-lysis-purpose` is 1.3.6.1.4.1.49974.1.0.1.1):
+  - `id-lysis-kp-pluginSigning` (…1.1.3), an extended key usage: this certificate may sign Lysis plugins at all. The signer certificate's extended key usage extension must be critical and hold only Lysis purposes, so a key on a TLS server or a mail key can't sign plugins. `anyExtendedKeyUsage` never counts. The signer must be an end-entity certificate (`cA` false) with key usage `digitalSignature` only.
+  - `id-lysis-pe-pluginArcs` (…1.1.4), a critical extension: the ids it may sign. Each entry is either `exact`, one id, or `subtree`, an id and everything under it. So Ronald can issue a certificate for just preflate's plugin id and its two prep ids, or for a publisher's whole arc. The signer certificate must have it. A CA certificate in the path, the anchor's included, may have it, and then it narrows what every certificate below may claim; a CA without it adds no limit, but the anchor entry's required `arcs:` always does.
+  - `id-lysis-kp-pluginLoading` (…1.1.5), a second extended key usage, needed on top of plugin signing for a loader of unsigned plugins, so a codec's certificate can never pass as a loader. It counts only when every CA certificate in the path also lists it, or the anchor's entry says `loaders: true`, so a sub-CA trusted only for codecs can't mint a loader.
+  - Ids are compared component by component (`1.2.3` is not a prefix of `1.2.30`). Every id the manifest names, its `pluginId` and each codec and prep id, must sit under `pluginId` and be allowed by the anchor entry's `arcs:` and by every `pluginArcs` in one signature's path. Arcs from different signers never add up. So no publisher can sign a plugin under Vlinder's arc, or under zstd's built-in name.
+  - Lysis checks these twice: when it accepts a plugin, and when it reads an archive, where the codec or prep id in each blob must be one that the plugin chosen to decode it was accepted for. A blob whose id no accepted plugin covers is reported as needing that plugin, never handed to another one.
+  - The host takes the offered ids from the signed manifest, never from the plugin's hello, except for a loader (below).
+- **Valid when signed, not forever** (Ronald, 2026-12-24: the signing certificate "should only have to be valid when the signature was made").
+  - Each plugin signature carries an RFC 3161 timestamp token. Its message imprint is over the contents of `signerInfo.signature`, and its `genTime` is the signing time. The signer's chain is validated at that time, not today, so an expired signer certificate is fine, and a restore years later still runs the plugin.
+  - A timestamp is required by default (`timestamp-required: true` on each anchor). Turned off, a signature with no timestamp is valid only while its whole chain is valid now and none of it is revoked.
+  - A `genTime` later than the local clock plus `plugin-clock-skew` (default 5 minutes) is refused. Revocation is compared with `genTime` plus the token's `accuracy`.
+  - The TSA is a separate trust: `plugin-tsa-anchors` in the config, or the TSA Vlinder uses, built in. Its certificate must carry `id-kp-timeStamping` as its only, critical extended key usage (RFC 3161 §2.3), and no Lysis purpose. A signer certificate that carries `id-kp-timeStamping` is refused. The token must bind the TSA certificate with `ESSCertIDv2`. A TSA anchor entry may list accepted TSA policy OIDs.
+  - The TSA's own chain and revocation are checked now, not at the time the token claims, because a stolen TSA key could otherwise stamp any time within its own certificate's life. Once a TSA certificate has expired, its tokens count only if a newer timestamp covers the old token (renewed before the TSA certificate expired, as in RFC 4998 or CAdES-A), or the plugin is pinned (below). Lysis ships a `lysis plugin retimestamp` command for publishers and keeps renewed tokens beside the manifest.
+  - A TSA anchor entry can require two tokens from independent TSAs, or a post-quantum TSA signature, because today's TSAs sign with RSA or ECDSA, which a future quantum attacker could forge even though the plugin's own signature is SLH-DSA.
+- **Revocation against the signing time, without the network.** Lysis never fetches anything while it reads or writes an archive.
+  - CRLs come from files: those bundled in the manifest's `crls`, those shipped beside the plugin, and those listed in the config (`plugin-crls`). For each issuer, Lysis uses the CRL with the highest `cRLNumber` from any source whose signature and scope check out, so a bundled CRL can never stand in for a newer one the user has. Only complete, direct CRLs are accepted; delta and indirect CRLs are refused.
+  - Whether revocation is checked is set per anchor (`crl-required`, default true), never by whether a certificate names a CRL distribution point.
+  - For a timestamped signature, the CRL used must have a `thisUpdate` at least `plugin-crl-grace` (default 7 days) after the signing time, so a CRL from just before the revocation doesn't count. Only a signature without a timestamp needs a CRL that is current today.
+  - A certificate revoked before the signing time makes the signature invalid; one revoked after leaves it valid. If the entry gives an `invalidityDate`, that date counts instead. Reason `keyCompromise` or `cACompromise` with no `invalidityDate` counts as compromised from the certificate's `notBefore`, so every signature it made fails.
+  - CAs that issue plugin certificates must keep revoked certificates on their CRLs after they expire, and say so with the `expiredCertsOnCRL` extension. A CRL without it is used only up to the certificate's `notAfter`. Vlinder's CA policy says so.
+- **One list of algorithms, everywhere.** Every signature in the path (certificates, CRLs, TSA tokens, the plugin signature) and every digest must be on one allowed list, which the config can narrow but never widen:
+  - Digests: SHA-256 or stronger, or SHA-3. A token's message imprint must be at least as strong as the plugin signature's security category: SHA-384 or SHA-512 for SLH-DSA-SHA2-256s.
+  - Signatures: those of "Signing appends", plus, for certificates, CRLs and TSA tokens only, RSA-3072 or larger, ECDSA P-256 or larger, and Ed25519, never with SHA-1.
+  - A hybrid key is a composite public key with exactly one `AlgorithmIdentifier`. Where an algorithm takes a context string (ML-DSA, SLH-DSA, Ed448), it is `"Lysis plugin"`.
+- **Pinning, as a last resort.** If the TSA's chain can no longer be checked, the config can pin a plugin (`pinned-plugins`, never from beside an archive) by the SHA-256 or stronger digest of its DER `PluginManifest` together with its signer certificate's digest. A pin waives only validity dates and the TSA checks. It never waives the extended key usages, the arcs, the one-id-one-plugin rule, a known revocation, the minimum `versionNumber` or the sandbox. Keep the pin with the plugin release next to an archive meant to last.
+- **Accepted when** one signature's whole check passes: its path reaches a configured anchor, its timestamp and revocation checks pass, its algorithms are allowed, and its certificates allow every id the manifest names. If any signature whose path reaches a configured anchor fails any check, the plugin is refused. Signatures whose path reaches no configured anchor are reported and otherwise ignored. If two installed plugins claim the same id, or one plugin is installed twice with the same `versionNumber`, Lysis refuses to use either and says which.
+- **Rollback.** Lysis uses the installed plugin with the highest `versionNumber` (one OID, one meaning, above). If that version fails its check, Lysis refuses the plugin and says why; it never falls back to an older one, which would let someone downgrade a plugin by damaging the newest file. The config can set a minimum `versionNumber` per plugin and list distrusted certificates and keys, in addition to the CRLs.
+- **The sandbox setting is narrow.** `sandbox: false` on an anchor entry can be limited to some arcs or to one signer certificate's digest (`sandbox: {off-for: [...]}`), so turning it off for Vlinder's own plugins doesn't turn it off for every publisher Ronald delegates to. With several paths it is off only if every path's entry says so.
 - **Checked before it runs, and run as checked.** Plugins must be statically linked (no libraries of their own beside the system's). The host copies the binary once, checks that copy's digest against the signed manifest, and runs exactly that copy:
   - Linux: into a sealed `memfd` (`F_SEAL_WRITE`, `F_SEAL_SHRINK`, `F_SEAL_GROW`), run with `fexecve`.
   - Windows: into a fresh folder only the user can open, keeping the copy's handle open without share-write or share-delete through `CreateProcess`.
   - macOS: into a fresh `mkdtemp` folder with mode 0700 (never the shared `temp-dir`), with an ad-hoc code signature where Apple Silicon requires one.
 - **Unsigned plugins run only through a signed loader** (Ronald, 2026-12-24: "I would want an unsigned plugin to be loaded through a signed plugin loader"). Lysis itself never starts an unsigned program: no flag, config entry or environment variable makes it.
-  - A loader is an ordinary signed plugin whose signer certificate also carries `id-lysis-kp-pluginLoading`. It starts the unsigned plugin and relays the protocol between Lysis and it, so the trust decision, and its responsibility, sit with whoever signed the loader.
-  - The loader runs in Lysis's sandbox like any plugin, and the unsigned plugin runs inside that same sandbox and limits, never outside them. `sandbox: false` on the loader's trust anchor doesn't carry over to what it loads: a loader always runs sandboxed.
-  - A loader may offer only ids under its own signed arcs, as any plugin, so a loaded plugin can never claim zstd's built-in name, Vlinder's arc or an id that another installed signed plugin offers.
-  - What the loader accepts, and from where, is its own policy, written down in its docs. Lysis reports in `list` and `verify` which loader produced each blob.
-  - Vlinder may ship a development loader for plugin authors, signed for a development arc only, that warns on stderr each time it runs.
+  - A loader is a signed plugin whose certificate also has `id-lysis-kp-pluginLoading` (above). It is an interpreter: it runs the unsigned code itself, for example as WebAssembly, inside its own unchanged sandbox and limits. It never starts another process and never opens a file, so the sandbox needs no exception for it, and the unsigned code has no more rights than the loader.
+  - The host, not the loader, finds the unsigned code. It comes only from a file the user names in the config (`loaded-plugins:`, each entry the file, its SHA-256 and the loader to run it with), with the config file's permission rules. The host reads it and hands it to the loader over the pipe. It never comes from an archive or from the data stream.
+  - A loader's signed manifest has `loadableArcs`, the arcs under which what it loads may offer ids, and they must also be allowed by its certificates. Here alone the host takes ids from the hello, and only inside `loadableArcs`. It refuses any id that another accepted plugin offers, so a loaded plugin can never claim zstd's built-in name, Vlinder's arc or a signed plugin's id.
+  - A loader is used for reading only when the config or command line names it, never just because it is in `plugin-dir`. `sandbox: false` never applies to a loader, so loaders don't run on macOS until Lysis has a sandbox there.
+  - `list` and `verify` say which installed loader would decode each blob. The archive itself records only the codec id and `impl`.
+  - Vlinder may ship a development loader for plugin authors, with `loadableArcs` set to a development arc only, that warns on stderr each time it runs.
 - **Turning plugins on.** For reading, plugins come from `plugin-dir` (default `~/.lysis/plugins`, or `$LYSIS_HOME/plugins`), which must follow the config file's ownership and permission rules. `--no-plugins` turns them off, and `--no-config` does too unless a plugin is named with a flag, so a service that opens untrusted archives runs none by accident. For writing, a plugin is used only when the config file or the command line names it (`plugin: [lysis-preflate]`), so dropping a file into the folder never changes what new archives need. Every archive a plugin helped write is flagged in `create`'s report and in `list`: it is the one exception to "the writer stays within the defaults", because a reader without the plugin can't read those files. When an append would reuse a blob made by a plugin this writer lacks, it writes the content again with its own codecs instead, so its read-back check still works.
 - **Plugins see plaintext.** On both sides they handle the decrypted contents of an encrypted archive, so a plugin is trusted with the data; the sandbox keeps it from passing that data on.
 
@@ -864,10 +885,13 @@ SignedPluginManifest ::= SEQUENCE {
 }
 
 PluginSignature ::= SEQUENCE {
-    signerInfo  SignerInfo,              -- signerId: digest of the signer
-                                         -- certificate's SubjectPublicKeyInfo
-    timestamp   TimeStampToken OPTIONAL  -- RFC 3161, over signerInfo.signature;
-                                         -- its time is the signing time
+    signerInfo  SignerInfo,              -- signerId: digest of the whole DER
+                                         -- signer certificate, in digestAlgorithm
+    timestamps  SEQUENCE SIZE (1..MAX) OF TimeStampToken OPTIONAL
+                                         -- RFC 3161; the first over the contents of
+                                         -- signerInfo.signature, each later one a renewal
+                                         -- over the one before; required unless the anchor
+                                         -- says timestamp-required: false
 }
 
 -- Proposed (2026-12-24): what a plugin-signing certificate must carry.
@@ -875,10 +899,17 @@ PluginSignature ::= SEQUENCE {
 id-lysis-kp-pluginSigning OBJECT IDENTIFIER ::= { id-lysis-purpose 3 }
 -- Certificate extension: the OID arcs plugins may be signed under; a CA
 -- certificate with it narrows what every certificate below it may claim.
+-- The signer's extended key usage extension is critical and lists only Lysis
+-- purposes; anyExtendedKeyUsage never counts.
 id-lysis-pe-pluginArcs OBJECT IDENTIFIER ::= { id-lysis-purpose 4 }
--- Extended key usage for a loader of unsigned plugins (with pluginSigning):
+-- Extended key usage for a loader of unsigned plugins (with pluginSigning);
+-- counts only if every CA in the path lists it or the anchor allows loaders:
 id-lysis-kp-pluginLoading OBJECT IDENTIFIER ::= { id-lysis-purpose 5 }
-PluginArcs ::= SEQUENCE SIZE (1..MAX) OF OBJECT IDENTIFIER
+PluginArcs ::= SEQUENCE SIZE (1..MAX) OF PluginArc  -- the extension is critical
+PluginArc ::= CHOICE {
+    exact    [0] OBJECT IDENTIFIER,  -- this id only
+    subtree  [1] OBJECT IDENTIFIER   -- this id and every id under it
+}
 
 PluginManifest ::= SEQUENCE {
     pluginId          OBJECT IDENTIFIER,
@@ -889,7 +920,10 @@ PluginManifest ::= SEQUENCE {
     digestAlgorithm   AlgorithmIdentifier,        -- for signerId and the binaries
     codecs            SEQUENCE OF OBJECT IDENTIFIER,   -- each under pluginId; may be empty
     preps             SEQUENCE OF OBJECT IDENTIFIER,   -- each under pluginId; may be empty
-    binaries          SEQUENCE SIZE (1..MAX) OF PluginBinary
+    binaries          SEQUENCE SIZE (1..MAX) OF PluginBinary,
+    loadableArcs  [0] SEQUENCE SIZE (1..MAX) OF PluginArc OPTIONAL
+                                     -- loaders only (id-lysis-kp-pluginLoading):
+                                     -- where what it loads may offer ids
 }
 
 -- Never stored: what each plugin signer signs, as DER.
