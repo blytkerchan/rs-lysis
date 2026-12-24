@@ -167,12 +167,17 @@ Why it is worth it: preflate prep made 97 sample files 40% smaller than the best
 ### Naming plugins in the archive
 
 - **Names only, never code.** An archive holds no plugin code: each content's record names the steps that made it, and the reader must have those plugins installed. A content is a pipeline: zero or more prep steps, then exactly one codec. A prep step undoes compression the file already has (preflate turns a ZIP's deflate streams back into plain text, plus the corrections that rebuild them byte for byte), and the codec then compresses the result. Extract runs it backwards: the codec decompresses, then each prep step is undone, last first. Prep steps and codecs are the same thing to a plugin, a reversible transform with a forward and an inverse direction, and they share one interface (Ronald, 2026-12-24: "even the prep steps are codecs"). What differs is how Lysis uses them: a prep step runs when its plugin recognises the file's format, and the codecs then race under the winner rule. That role comes from the id itself (below), never from what a plugin says.
-- **An OID per codec or prep step.** `CodecInfo.codec` becomes `CodecId ::= CHOICE { builtin Codec, plugin OBJECT IDENTIFIER, ... }`, and `PrepStep.kind` becomes `PrepId` the same way. The built-ins keep their `ENUMERATED` encoding (tag 10, where an OID is tag 6), so the archives written so far stay valid byte for byte. Each plugin has its own OID, and the transforms it offers sit under it, so every id says whose it is. Anyone can get an IANA Private Enterprise Number for their own arc. Vlinder's plugins go under a new arc, `id-lysis-plugin` `1.3.6.1.4.1.49974.1.0.1.2`: preflate is `{ id-lysis-plugin 1 }`, its ZIP, PNG and gzip prep `{ id-lysis-plugin 1 2 1 }` and its PDF prep `{ id-lysis-plugin 1 2 2 }`. The built-in `PrepKind` values for preflate (1 and 2) are then never written; they stay reserved.
+- **An OID per codec or prep step.** Each plugin has its own OID, and the transforms it offers sit under it, so every id says whose it is. Anyone can get an IANA Private Enterprise Number for their own arc. Vlinder's plugins go under a new arc, `id-lysis-plugin` `1.3.6.1.4.1.49974.1.0.1.2`: preflate is `{ id-lysis-plugin 1 }`, its ZIP, PNG and gzip prep `{ id-lysis-plugin 1 2 1 }` and its PDF prep `{ id-lysis-plugin 1 2 2 }`. The built-in `PrepKind` values for preflate (1 and 2) are then never written; they stay reserved.
 - **The arc says the role** (Ronald, 2026-12-24, on the call). Under each plugin's OID, `{ pluginId 1 }` holds its final codecs and `{ pluginId 2 }` its prep steps, and a plugin may offer ids nowhere else. So a plugin can't present a codec as a prep step or the other way round: the role is in the signed id, and the certificates' `pluginArcs` can grant one role without the other. An archive that puts an id from the prep arc in `CodecId`, or from the codec arc in `PrepId`, is refused, and so is a manifest that offers an id outside both.
-- **One OID, one meaning, forever.** A plugin's later versions must decode everything its earlier versions wrote under the same OID. When a plugin's own format changes (preflate-rs makes no stability promise for its corrections), the new format gets a new id under the plugin's OID. So a reader always uses the newest installed version of a plugin and never needs an old one, and an archive can't pick an older version with a known bug.
-- **The version is recorded, not used.** `impl` holds the plugin's name and version and that of the library it wraps, for example `lysis-preflate 0.1.0; preflate-rs 0.7.6`, at most 128 octets of printable ASCII (`PrepStep.impl` gets the same limit). As for OpenZL (Ronald, 2026-12-20), `impl` is never used to choose or find a plugin: it is named only when the installed plugin can't reconstitute the original data (the payload digest checks the compressed bytes and the blob key checks the decoded ones).
-- **The manifest lists the plugins it needs.** Codecs live in each blob's own record, and opening an archive reads only the header, the trailer and the manifest. So the manifest gains `pluginsUsed [4] SEQUENCE OF OBJECT IDENTIFIER OPTIONAL`: every plugin codec and prep id any content uses, sorted, absent when there are none. `ArchiveReader::open` checks it against the installed plugins; a file that needs a missing one is refused with "needs plugin lysis-preflate (1.3.6.1.4.1.49974.1.0.1.2.1)", never a wrong restore, while files that need no plugin still extract. `list` and `verify` name every plugin an archive needs. A blob whose codec isn't listed is refused when it is read.
-- **Older readers.** Today's reader fails on a manifest with an OID in `PrepStep.kind` with a DER error, and an unknown `ENUMERATED` value the same way. Decoding the CHOICEs, and reporting an unknown value or OID as "needs a newer lysis", ships before v1, so every released reader gets it right.
+- **Three things name a plugin step** (Ronald, 2026-12-24, on the call): its OID, the version of the format it wrote, and the version of the plugin that wrote it. The format version is separate because a plugin's format can change without its version changing, and the other way round (preflate-rs makes no stability promise for its corrections).
+- **One table in the manifest, an index in each blob.** The manifest gains `transformsUsed [4]`, a list of `TransformUse` entries, each one OID, one format version and one `impl` string. A step that many blobs use appears there once. Each blob's `CodecInfo.codec`, and each content's `PrepStep.kind`, then holds either a built-in value, as today, or the index of its entry in that table:
+  - `CodecId ::= CHOICE { builtin Codec, plugin TransformIndex, ... }`, and `PrepId` the same way, with `TransformIndex ::= INTEGER (0..MAX)`. The built-ins keep their `ENUMERATED` encoding (tag 10, where an INTEGER is tag 2), so the archives written so far stay valid byte for byte.
+  - For a plugin step, `impl` lives in the table and is absent from `CodecInfo` and `PrepStep` (both make it `OPTIONAL`: required for a built-in, refused for a plugin). Per-blob parameters stay in the blob's own `params`.
+  - The table only grows. Each append's manifest starts with the previous manifest's table unchanged and adds new entries at the end, so a blob written earlier keeps pointing at the right entry. An entry is never repeated, and an index past the end, or an id from the prep arc in `CodecId` (or the codec arc in `PrepId`), is refused.
+- **The format version decides what reads it.** A plugin's signed manifest says, for each transform id, which format version it writes and which ones it can read. For each table entry, the reader picks, among the accepted installed plugins that offer that id and read that format version, the one with the highest `versionNumber`, subject to the configured minimum. So an archive can never choose an older plugin build, because nothing in it names one; it names only the format. The writer records the format version from the plugin's signed manifest, never from its hello. Publishers should keep reading every format version they have ever written. If one is dropped, archives that use it need an older release, and Lysis says so: "needs a plugin that reads format 1 of lysis-preflate deflate prep (1.3.6.1.4.1.49974.1.0.1.2.1.2.1)".
+- **The plugin version is for people.** `impl` holds the plugin's name and version and that of the library it wraps, for example `lysis-preflate 0.1.0; preflate-rs 0.7.6`, at most 128 octets of printable ASCII. As for OpenZL (Ronald, 2026-12-20), `impl` is never used to choose or find a plugin. It is there to say which build wrote a blob, and it is named when the installed plugin can't reconstitute the original data (the payload digest checks the compressed bytes and the blob key checks the decoded ones).
+- **The table is also the list of plugins needed.** Opening an archive reads only the header, the trailer and the manifest, so `ArchiveReader::open` checks `transformsUsed` against the installed plugins. A file that needs a missing one is refused with the message above, never a wrong restore, while files that need no plugin still extract. `list` and `verify` name every plugin and format version an archive needs, and the builds that wrote them.
+- **Older readers.** Today's reader fails on a manifest with an index in `PrepStep.kind`, a missing `impl` or a `transformsUsed` table with a DER error, and on an unknown `ENUMERATED` value the same way. Decoding the CHOICEs and the table, and reporting an unknown value as "needs a newer lysis", ships before v1, so every released reader gets it right.
 
 ### How a plugin runs
 
@@ -226,7 +231,7 @@ The interface is versioned and public: `lysis-plugin` (a small crate with the pr
   - `id-lysis-pe-pluginArcs` (…1.1.4), a critical extension: the ids it may sign. Each entry is either `exact`, one id, or `subtree`, an id and everything under it. So Ronald can issue a certificate for just preflate's plugin id and its prep arc (`subtree { id-lysis-plugin 1 2 }`), for a publisher's codecs only (`subtree { pluginId 1 }`), or for a publisher's whole arc. The signer certificate must have it. A CA certificate in the path, the anchor's included, may have it, and then it narrows what every certificate below may claim; a CA without it adds no limit, but the anchor entry's required `arcs:` always does.
   - `id-lysis-kp-pluginLoading` (…1.1.5), a second extended key usage, needed on top of plugin signing for a loader of unsigned plugins, so a codec's certificate can never pass as a loader. It counts only when every CA certificate in the path also lists it, or the anchor's entry says `loaders: true`, so a sub-CA trusted only for codecs can't mint a loader.
   - Ids are compared component by component (`1.2.3` is not a prefix of `1.2.30`). Every id the manifest names, its `pluginId` and each transform id, must sit under `pluginId`, in its codec or prep arc, and be allowed by the anchor entry's `arcs:` and by every `pluginArcs` in one signature's path. Arcs from different signers never add up. So no publisher can sign a plugin under Vlinder's arc, or under zstd's built-in name.
-  - Lysis checks these twice: when it accepts a plugin, and when it reads an archive, where the codec or prep id in each blob must be one that the plugin chosen to decode it was accepted for. A blob whose id no accepted plugin covers is reported as needing that plugin, never handed to another one.
+  - Lysis checks these twice: when it accepts a plugin, and when it reads an archive, where the id of each blob's `transformsUsed` entry must be one that the plugin chosen to decode it was accepted for. A blob whose id no accepted plugin covers is reported as needing that plugin, never handed to another one.
   - The host takes the offered ids from the signed manifest, never from the plugin's hello, except for a loader (below).
 - **Valid when signed, not forever** (Ronald, 2026-12-24: the signing certificate "should only have to be valid when the signature was made").
   - Each plugin signature carries an RFC 3161 timestamp token. Its message imprint is over the contents of `signerInfo.signature`, and its `genTime` is the signing time. The signer's chain is validated at that time, not today, so an expired signer certificate is fine, and a restore years later still runs the plugin.
@@ -247,7 +252,7 @@ The interface is versioned and public: `lysis-plugin` (a small crate with the pr
   - A hybrid key is a composite public key with exactly one `AlgorithmIdentifier`. Where an algorithm takes a context string (ML-DSA, SLH-DSA, Ed448), it is `"Lysis plugin"`.
 - **Pinning, as a last resort.** If the TSA's chain can no longer be checked, the config can pin a plugin (`pinned-plugins`, never from beside an archive) by the SHA-256 or stronger digest of its DER `PluginManifest` together with its signer certificate's digest. A pin waives only validity dates and the TSA checks. It never waives the extended key usages, the arcs, the one-id-one-plugin rule, a known revocation, the minimum `versionNumber` or the sandbox. Keep the pin with the plugin release next to an archive meant to last.
 - **Accepted when** one signature's whole check passes: its path reaches a configured anchor, its timestamp and revocation checks pass, its algorithms are allowed, and its certificates allow every id the manifest names. If any signature whose path reaches a configured anchor fails any check, the plugin is refused. Signatures whose path reaches no configured anchor are reported and otherwise ignored. If two installed plugins claim the same id, or one plugin is installed twice with the same `versionNumber`, Lysis refuses to use either and says which.
-- **Rollback.** Lysis uses the installed plugin with the highest `versionNumber` (one OID, one meaning, above). If that version fails its check, Lysis refuses the plugin and says why; it never falls back to an older one, which would let someone downgrade a plugin by damaging the newest file. The config can set a minimum `versionNumber` per plugin and list distrusted certificates and keys, in addition to the CRLs.
+- **Rollback.** Lysis uses, for each id and format version, the installed plugin with the highest `versionNumber` that reads it (above). If that version fails its check, Lysis refuses the plugin and says why; it never falls back to an older one, which would let someone downgrade a plugin by damaging the newest file. The config can set a minimum `versionNumber` per plugin and list distrusted certificates and keys, in addition to the CRLs.
 - **The sandbox setting is narrow.** `sandbox: false` on an anchor entry can be limited to some arcs or to one signer certificate's digest (`sandbox: {off-for: [...]}`), so turning it off for Vlinder's own plugins doesn't turn it off for every publisher Ronald delegates to. With several paths it is off only if every path's entry says so.
 - **Checked before it runs, and run as checked.** Plugins must be statically linked (no libraries of their own beside the system's). The host copies the binary once, checks that copy's digest against the signed manifest, and runs exactly that copy:
   - Linux: into a sealed `memfd` (`F_SEAL_WRITE`, `F_SEAL_SHRINK`, `F_SEAL_GROW`), run with `fexecve`.
@@ -258,7 +263,7 @@ The interface is versioned and public: `lysis-plugin` (a small crate with the pr
   - The host, not the loader, finds the unsigned code. It comes only from a file the user names in the config (`loaded-plugins:`, each entry the file, its SHA-256 and the loader to run it with), with the config file's permission rules. The host reads it and hands it to the loader over the pipe. It never comes from an archive or from the data stream.
   - A loader's signed manifest has `loadableArcs`, the arcs under which what it loads may offer ids, and they must also be allowed by its certificates. Here alone the host takes ids from the hello, only inside `loadableArcs`, and the codec or prep role still comes from the arc each id sits in. It refuses any id that another accepted plugin offers, so a loaded plugin can never claim zstd's built-in name, Vlinder's arc or a signed plugin's id.
   - A loader is used for reading only when the config or command line names it, never just because it is in `plugin-dir`. `sandbox: false` never applies to a loader, so loaders don't run on macOS until Lysis has a sandbox there.
-  - `list` and `verify` say which installed loader would decode each blob. The archive itself records only the codec id and `impl`.
+  - `list` and `verify` say which installed loader would decode each blob. The archive itself records only the id, the format version and `impl`.
   - Vlinder may ship a development loader for plugin authors, with `loadableArcs` set to a development arc only, that warns on stderr each time it runs.
 - **Turning plugins on.** For reading, plugins come from `plugin-dir` (default `~/.lysis/plugins`, or `$LYSIS_HOME/plugins`), which must follow the config file's ownership and permission rules. `--no-plugins` turns them off, and `--no-config` does too unless a plugin is named with a flag, so a service that opens untrusted archives runs none by accident. For writing, a plugin is used only when the config file or the command line names it (`plugin: [lysis-preflate]`), so dropping a file into the folder never changes what new archives need. Every archive a plugin helped write is flagged in `create`'s report and in `list`: it is the one exception to "the writer stays within the defaults", because a reader without the plugin can't read those files. When an append would reuse a blob made by a plugin this writer lacks, it writes the content again with its own codecs instead, so its read-back check still works.
 - **Plugins see plaintext.** On both sides they handle the decrypted contents of an encrypted archive, so a plugin is trusted with the data; the sandbox keeps it from passing that data on.
@@ -638,10 +643,20 @@ Manifest ::= SEQUENCE {
     signers    [2] SEQUENCE SIZE (1..8) OF Digest OPTIONAL,  -- signerIds of this append's
                                           -- signatures (not yet in the code)
     previousSignature [3] RecordRef OPTIONAL,  -- the previous AppendSignature record
-    pluginsUsed [4] SEQUENCE SIZE (1..MAX) OF OBJECT IDENTIFIER OPTIONAL
-                                          -- proposed (2026-12-24): every plugin codec and
-                                          -- prep id the contents use, sorted
+    transformsUsed [4] SEQUENCE SIZE (1..MAX) OF TransformUse OPTIONAL
+                                          -- proposed (2026-12-24): every plugin step the
+                                          -- contents use; blobs hold an index into it; each
+                                          -- append keeps the previous table and adds at the end
 }
+
+TransformUse ::= SEQUENCE {
+    id             OBJECT IDENTIFIER,     -- under { pluginId 1 } (codec) or { pluginId 2 } (prep)
+    formatVersion  INTEGER (1..MAX),      -- what decides which plugin reads it
+    impl           UTF8String (SIZE (1..128))  -- the plugin's name and version, then the
+                                          -- library's; printable ASCII; for people only
+}
+
+TransformIndex ::= INTEGER (0..MAX)       -- an index into transformsUsed
 
 -- Always the last record. Its last field's content is the file's last two
 -- octets, so a reader reads those, jumps back that far and reads the trailer,
@@ -853,8 +868,9 @@ ChunkingAlgorithm ::= ENUMERATED {
 
 PrepStep ::= SEQUENCE {
     kind        PrepId,
-    impl        UTF8String (SIZE (1..128)),  -- crate and exact version, e.g. "preflate-rs 0.7.6";
-                                         -- printable ASCII, as for CodecInfo
+    impl        UTF8String (SIZE (1..128)) OPTIONAL,  -- crate and exact version, printable
+                                         -- ASCII; required for a built-in, absent for a
+                                         -- plugin step (its impl is in transformsUsed)
     reversible  BOOLEAN,
     params      OCTET STRING OPTIONAL
 }
@@ -867,16 +883,17 @@ PrepKind ::= ENUMERATED {
 }
 
 -- Proposed (2026-12-24, "Plugins"): a built-in keeps its ENUMERATED
--- encoding, so existing archives stay valid; a plugin names itself by OID.
+-- encoding, so existing archives stay valid; a plugin step is an index
+-- into the manifest's transformsUsed.
 PrepId ::= CHOICE {
     builtin  PrepKind,
-    plugin   OBJECT IDENTIFIER,            -- a prep id under its plugin's OID
+    plugin   TransformIndex,               -- its entry's id must be in a prep arc
     ...
 }
 
 CodecId ::= CHOICE {
     builtin  Codec,
-    plugin   OBJECT IDENTIFIER,            -- a codec id under its plugin's OID
+    plugin   TransformIndex,               -- its entry's id must be in a codec arc
     ...
 }
 
@@ -923,13 +940,19 @@ PluginManifest ::= SEQUENCE {
     versionNumber     INTEGER (1..MAX),           -- higher is newer; used to choose
     interfaceVersion  INTEGER (1..MAX),
     digestAlgorithm   AlgorithmIdentifier,        -- for signerId and the binaries
-    transforms        SEQUENCE SIZE (1..MAX) OF OBJECT IDENTIFIER,
-                                     -- each under { pluginId 1 } (a codec) or
-                                     -- { pluginId 2 } (a prep step); the arc is the role
+    transforms        SEQUENCE SIZE (1..MAX) OF TransformOffer,
     binaries          SEQUENCE SIZE (1..MAX) OF PluginBinary,
     loadableArcs  [0] SEQUENCE SIZE (1..MAX) OF PluginArc OPTIONAL
                                      -- loaders only (id-lysis-kp-pluginLoading):
                                      -- where what it loads may offer ids
+}
+
+TransformOffer ::= SEQUENCE {
+    id       OBJECT IDENTIFIER,              -- under { pluginId 1 } (a codec) or
+                                             -- { pluginId 2 } (a prep step); the arc is the role
+    writes   INTEGER (1..MAX),               -- the format version it writes
+    reads    SEQUENCE SIZE (1..MAX) OF INTEGER (1..MAX)  -- every format version it reads,
+                                             -- ascending; includes writes
 }
 
 -- Never stored: what each plugin signer signs, as DER.
@@ -948,9 +971,10 @@ PluginBinary ::= SEQUENCE {
 
 CodecInfo ::= SEQUENCE {
     codec   CodecId,
-    impl    UTF8String (SIZE (1..128)),  -- library and exact version, printable ASCII;
-                                         -- for OpenZL "openzl <ver>; <crate> <ver>" (required);
-                                         -- for a plugin, its name and version, then the library's
+    impl    UTF8String (SIZE (1..128)) OPTIONAL,  -- library and exact version, printable
+                                         -- ASCII; for OpenZL "openzl <ver>; <crate> <ver>";
+                                         -- required for a built-in, absent for a plugin
+                                         -- (its impl is in transformsUsed)
     params  OCTET STRING OPTIONAL        -- the DER of the codec's parameters below;
                                          -- absent for stored
 }
