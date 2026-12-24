@@ -534,14 +534,15 @@ mod tests {
 
     fn cmd(script: &str) -> Command {
         let mut c = Command::new("cmd.exe");
-        c.args(["/D", "/C"]).raw_arg(script);
+        // Delayed expansion, so `!line!` is read after `set /p` sets it.
+        c.args(["/D", "/V:ON", "/C"]).raw_arg(script);
         c
     }
 
     #[test]
     fn a_turn_moves_both_ways_and_sees_the_ends_and_the_exit() {
         let (mut child, mut pipes) =
-            spawn(cmd("set /p line=& echo out %line%& echo err>&2")).expect("spawn");
+            spawn(cmd("set /p line=& echo out !line!& echo err>&2")).expect("spawn");
         let mut input: &[u8] = b"hi\r\n";
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let (mut out_open, mut err_open, mut exited) = (true, true, false);
