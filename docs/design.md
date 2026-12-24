@@ -262,7 +262,7 @@ Offer ::= SEQUENCE {
 }
 
 Request ::= CHOICE {
-    takes    [0] Takes,      -- a prep step: do you take this file?
+    takes    [0] Takes,      -- a prep step: do you take this stream?
     memory   [1] Memory,     -- how much memory does undoing this need?
     forward  [2] Forward,    -- prep a file, or compress with a codec
     inverse  [3] Inverse,    -- undo a prep step, or decompress
@@ -334,9 +334,9 @@ END
 ### What a plugin must do
 
 - **Declare its limits before decoding.** Like zstd's window and xz's dictionary, a plugin's `params` are DER it defines (at most 1 KiB, a fixed format limit), and it answers "how much memory does decoding this need" before decoding, so a reader can refuse early. The host still enforces the limits itself and doesn't trust the answer.
-- **Keep its corrections in the stream.** A prep plugin returns one prepped stream that holds both the inflated data and whatever it needs to rebuild the original (for preflate, its corrections), in a layout it defines. That stream is what the codecs compress and the chunker cuts, so corrections are compressed and deduplicated like everything else, and the manifest stays small. A prep plugin may decline a file or a stream; it never loses data.
+- **Keep its corrections in the stream.** A prep plugin returns one prepped stream that holds both the inflated data and whatever it needs to rebuild the original (for preflate, its corrections), in a layout it defines. That stream is what the codecs compress and the chunker cuts, so corrections are compressed and deduplicated like everything else, and the manifest stays small. A prep plugin may decline a stream; it never loses data.
 - **Byte-exact only.** In interface version 1 a prep plugin must rebuild the original exactly (`reversible` is always TRUE for plugins). The non-reversible `inflateOnly` mode stays reserved and is decided together with the PDF scanner.
-- **Who picks prep.** Lysis offers each enabled prep plugin the file's first bytes and name; the plugin says whether it takes the file. The round-trip check then decides whether the prepped version is kept.
+- **Who picks prep.** Lysis offers each enabled prep plugin the stream's first bytes and its name (the name of the file it was read from), over the pipe; the plugin says whether it takes the stream. A plugin never opens a file. The round-trip check then decides whether the prepped version is kept.
 - **Answer each request on its own.** A request may not depend on any earlier one. The writer runs each input file through a fresh plugin process, and the round-trip check after `finish` decodes in yet another fresh process, so a plugin that a crafted input file took over can't fake the check by answering from its own memory. A reader may reuse one process for a whole archive, because every decoded part is checked against its blob key, so a misbehaving plugin can make a restore fail but never pass with wrong bytes.
 - **Third-party codecs are experimental by default.** They win only by the experimental margin, unless the config lists them as stable.
 

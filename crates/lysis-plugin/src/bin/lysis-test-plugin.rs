@@ -36,7 +36,7 @@ fn offers() -> Vec<Offer> {
     ]
 }
 
-/// X xors every octet with 0x5a; P takes files that start with "PK" and
+/// X xors every octet with 0x5a; P takes streams that start with "PK" and
 /// passes them through.
 struct Test {
     implementation: String,

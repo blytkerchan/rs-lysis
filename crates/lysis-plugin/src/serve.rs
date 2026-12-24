@@ -19,7 +19,8 @@ pub trait Transform {
     /// The plugin's `impl` and what it offers.
     fn hello(&self) -> (String, Vec<Offer>);
 
-    /// Whether prep step `id` takes the file `name` that starts with `head`.
+    /// Whether prep step `id` takes the stream named `name` that starts
+    /// with `head`.
     fn takes(&mut self, id: &ObjectIdentifier, name: &str, head: &[u8]) -> bool {
         let _ = (id, name, head);
         false

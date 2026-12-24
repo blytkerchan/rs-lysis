@@ -180,10 +180,10 @@ fn asks(w: &mut HostWorld, request: String) {
         "how much memory undoing with params \"fail\" needs" => {
             plugin.memory(&x, 1, b"fail").map(|_| ())
         }
-        "whether it takes a file with a long head" => {
+        "whether it takes a stream with a long head" => {
             plugin.takes(&p, "a", &vec![0u8; 65_537]).map(|_| ())
         }
-        "whether it takes a file with a long name" => {
+        "whether it takes a stream with a long name" => {
             plugin.takes(&p, &"n".repeat(4097), b"").map(|_| ())
         }
         "how much memory undoing needs, with long params" => {

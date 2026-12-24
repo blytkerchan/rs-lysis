@@ -540,7 +540,7 @@ impl Plugin {
         got.ok_or_else(|| Error::new(ErrorKind::Stopped))
     }
 
-    /// Ask prep step `id` whether it takes the file `name` that starts with
+    /// Ask prep step `id` whether it takes the stream named `name` that starts with
     /// `head`.
     ///
     /// # Errors

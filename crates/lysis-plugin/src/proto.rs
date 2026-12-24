@@ -14,9 +14,9 @@ pub const MAX_CHUNK: usize = 1 << 20;
 pub const MAX_PARAMS: usize = 1024;
 /// The longest `failed` message.
 pub const MAX_FAILURE: usize = 1024;
-/// The longest file name in `takes`.
+/// The longest stream name in `takes`.
 pub const MAX_NAME: usize = 4096;
-/// The most of a file's first octets in `takes`.
+/// The most of a stream's first octets in `takes`.
 pub const MAX_HEAD: usize = 65_536;
 /// The longest `impl`.
 pub const MAX_IMPL: usize = 128;
@@ -171,14 +171,14 @@ impl PluginHello {
     }
 }
 
-/// `takes`: does a prep step take this file?
+/// `takes`: does a prep step take this stream?
 #[derive(Clone, Debug, Eq, PartialEq, Sequence)]
 pub struct Takes {
     /// The prep step.
     pub id: ObjectIdentifier,
-    /// The file's name.
+    /// The stream's name: the name of the file it was read from.
     pub name: String,
-    /// The file's first octets.
+    /// The stream's first octets.
     pub head: OctetString,
 }
 
@@ -193,7 +193,7 @@ pub struct Memory {
     pub params: OctetString,
 }
 
-/// `forward`: prep a file, or compress it.
+/// `forward`: prep a stream, or compress it.
 #[derive(Clone, Debug, Eq, PartialEq, Sequence)]
 pub struct Forward {
     /// The transform.

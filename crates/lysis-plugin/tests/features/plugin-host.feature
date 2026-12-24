@@ -24,7 +24,7 @@ Feature: Running a plugin as a separate program
     And the plugin offers "1.3.6.1.4.1.49974.1.0.1.2.99.1.1" writing format 1 and reading formats 1, 2
     And the plugin shows its impl when it is debugged
 
-  Scenario: A prep plugin says whether it takes a file
+  Scenario: A prep plugin says whether it takes a stream
     Given the test plugin in mode "good"
     Then the plugin takes "a.zip" starting with "PK" for "1.3.6.1.4.1.49974.1.0.1.2.99.2.1"
     And the plugin doesn't take "a.txt" starting with "hi" for "1.3.6.1.4.1.49974.1.0.1.2.99.2.1"
@@ -33,7 +33,7 @@ Feature: Running a plugin as a separate program
     Given the test plugin in mode "good"
     Then undoing "1.3.6.1.4.1.49974.1.0.1.2.99.1.1" format 1 with params "x5a" needs 4096 octets
 
-  Scenario: A plugin may decline to prep a file
+  Scenario: A plugin may decline to prep a stream
     Given the test plugin in mode "good"
     When the host forwards "decline me" through "1.3.6.1.4.1.49974.1.0.1.2.99.2.1"
     Then the plugin declined
@@ -110,8 +110,8 @@ Feature: Running a plugin as a separate program
 
     Examples:
       | request                                   |
-      | whether it takes a file with a long name  |
-      | whether it takes a file with a long head  |
+      | whether it takes a stream with a long name  |
+      | whether it takes a stream with a long head  |
       | how much memory undoing needs, with long params |
       | to undo 8 octets, with long params        |
 
