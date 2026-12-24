@@ -34,6 +34,9 @@ use std::time::SystemTime;
 use der::asn1::ObjectIdentifier;
 use lysis_trust::{AcceptedPlugin, TrustLimits, TrustPolicy, TrustStore};
 
+/// Whether this build can trust developer roots (the `dev-roots` feature).
+pub use lysis_trust::DEV_ROOTS;
+
 /// The Rust target triple this build is for, as manifests name platforms.
 pub const PLATFORM: &str = env!("LYSIS_TARGET");
 

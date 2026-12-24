@@ -8,6 +8,13 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[features]
+# Development builds only: lets a TrustStore add roots a developer supplies,
+# so they can sign and load their own plugins. A build made with
+# `--cfg lysis_release` refuses to compile with it (docs/design.md, "Developer
+# roots"), and CI checks that release builds never turn it on.
+dev-roots = []
+
 [dependencies]
 der.workspace = true
 x509-cert.workspace = true

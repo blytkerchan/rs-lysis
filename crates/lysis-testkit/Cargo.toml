@@ -15,7 +15,8 @@ spki.workspace = true
 sha2.workspace = true
 ml-dsa.workspace = true
 slh-dsa.workspace = true
-lysis-trust.workspace = true
+# The test roots are developer roots to lysis-trust.
+lysis-trust = { workspace = true, features = ["dev-roots"] }
 
 [lints]
 workspace = true

@@ -49,4 +49,9 @@ pub use accept::{
 };
 pub use error::{Error, ErrorKind, Result};
 pub use manifest::good_name;
-pub use policy::{Roots, TrustLimits, TrustPolicy, TrustStore};
+pub use policy::{DEV_ROOTS, Roots, TrustLimits, TrustPolicy, TrustStore};
+
+#[cfg(all(feature = "dev-roots", lysis_release))]
+compile_error!(
+    "a release build (--cfg lysis_release) can't have the dev-roots feature: it would let a config trust any root"
+);

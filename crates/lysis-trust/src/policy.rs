@@ -39,7 +39,7 @@ impl Roots {
     /// Only if a compiled-in root doesn't parse, which a test rules out.
     #[must_use]
     pub fn builtin() -> Self {
-        Self::from_der(BUILTIN_ROOTS).expect("the built-in roots parse")
+        Self::parse(BUILTIN_ROOTS).expect("the built-in roots parse")
     }
 
     /// The built-in anchors for timestamp authorities.
@@ -48,16 +48,23 @@ impl Roots {
     /// Only if a compiled-in anchor doesn't parse, which a test rules out.
     #[must_use]
     pub fn builtin_tsa() -> Self {
-        Self::from_der(BUILTIN_TSA_ROOTS).expect("the built-in TSA roots parse")
+        Self::parse(BUILTIN_TSA_ROOTS).expect("the built-in TSA roots parse")
     }
 
     /// Roots from their DER certificates. Each must be an SLH-DSA-SHA2-256s
-    /// certificate, and no two may share a key.
+    /// certificate, and no two may share a key. Only tests and development
+    /// builds (the `dev-roots` feature) can make roots other than the
+    /// built-in ones.
     ///
     /// # Errors
     /// When a certificate doesn't parse, isn't SLH-DSA-SHA2-256s or repeats
     /// another's key.
+    #[cfg(any(test, feature = "dev-roots"))]
     pub fn from_der(certs: &[&[u8]]) -> Result<Self> {
+        Self::parse(certs)
+    }
+
+    fn parse(certs: &[&[u8]]) -> Result<Self> {
         let mut out = Vec::with_capacity(certs.len());
         let mut keys = BTreeSet::new();
         for der in certs {
@@ -100,6 +107,36 @@ pub struct TrustStore {
     pub tsa_roots: Roots,
     /// More DER CRLs.
     pub crls: Vec<Vec<u8>>,
+}
+
+/// Whether this build can trust developer roots (the `dev-roots` feature).
+/// A release build never can.
+pub const DEV_ROOTS: bool = cfg!(feature = "dev-roots");
+
+#[cfg(feature = "dev-roots")]
+impl TrustStore {
+    /// The built-in store with `plugin_roots` added to the plugin roots and
+    /// `tsa_roots` to the timestamp roots: DER certificates a developer
+    /// supplies, under the same rules as the built-in roots. Development
+    /// builds only.
+    ///
+    /// # Errors
+    /// As [`Roots::from_der`], for the built-in and added roots together.
+    pub fn with_dev_roots(plugin_roots: &[&[u8]], tsa_roots: &[&[u8]]) -> Result<Self> {
+        let join = |builtin: &[&'static [u8]], added: &[&[u8]]| -> Result<Roots> {
+            let all: Vec<&[u8]> = builtin
+                .iter()
+                .copied()
+                .chain(added.iter().copied())
+                .collect();
+            Roots::parse(&all)
+        };
+        Ok(Self {
+            roots: join(BUILTIN_ROOTS, plugin_roots)?,
+            tsa_roots: join(BUILTIN_TSA_ROOTS, tsa_roots)?,
+            crls: Vec::new(),
+        })
+    }
 }
 
 impl Default for TrustStore {
