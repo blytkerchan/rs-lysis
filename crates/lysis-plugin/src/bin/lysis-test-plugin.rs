@@ -191,20 +191,28 @@ fn misbehave(mode: &str, i: &mut dyn Read, o: &mut dyn Write) {
 
 /// Try what a sandbox forbids, as `mode` names it, before the hello:
 /// "allowed" or "denied" ("refused" or not for memory; "none" or a count
-/// for descriptors).
-fn probe(mode: &str) -> String {
+/// for descriptors). The files it tries are in `folder`, one of the user's
+/// own that the test made, holding `secret.txt`.
+fn probe(mode: &str, folder: &std::path::Path) -> String {
     use std::fs;
     let ok = |r: bool| if r { "allowed" } else { "denied" };
     let result = match mode {
-        "probe-read" => ok(fs::File::open("/etc/passwd").is_ok()).to_owned(),
-        "probe-list" => ok(fs::read_dir(".").is_ok()).to_owned(),
-        "probe-write" => ok(fs::File::create("probe.txt").is_ok()).to_owned(),
+        "probe-read" => ok(fs::File::open(folder.join("secret.txt")).is_ok()).to_owned(),
+        "probe-list" => ok(fs::read_dir(folder).is_ok()).to_owned(),
+        "probe-write" => ok(fs::File::create(folder.join("probe.txt")).is_ok()).to_owned(),
         "probe-socket" => ok(std::net::UdpSocket::bind("127.0.0.1:0").is_ok()).to_owned(),
-        "probe-spawn" => ok(std::process::Command::new("/bin/sh")
-            .args(["-c", "exit 0"])
-            .stdin(std::process::Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success()))
+        "probe-spawn" => ok(if cfg!(windows) {
+            std::process::Command::new("cmd.exe")
+                .args(["/D", "/C", "exit 0"])
+                .stdin(std::process::Stdio::null())
+                .status()
+        } else {
+            std::process::Command::new("/bin/sh")
+                .args(["-c", "exit 0"])
+                .stdin(std::process::Stdio::null())
+                .status()
+        }
+        .is_ok_and(|s| s.success()))
         .to_owned(),
         // Listing opens one descriptor, the lowest free: 3 when the plugin
         // has only its pipes.
@@ -286,7 +294,8 @@ fn main() {
         "good" | "env" | "stay" | "bad-exit" | "fork" | "probe-read" | "probe-list"
         | "probe-write" | "probe-socket" | "probe-spawn" | "probe-fds" | "probe-alloc" => {
             let implementation = if mode.starts_with("probe-") {
-                probe(&mode)
+                let folder = std::env::args_os().nth(2).unwrap_or_default();
+                probe(&mode, std::path::Path::new(&folder))
             } else if mode == "fork" {
                 format!("child {}", spawn_self("sleep", false, false))
             } else if mode == "env" {
