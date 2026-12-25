@@ -117,7 +117,7 @@ Decided by Ronald (2026-12-19): the CLI takes a YAML config file, and each layer
   ```
 
 - **Configurable values** (Ronald, 2026-12-20: "I don't like hard-coded values"). Every tunable the writer or reader uses is a setting with a built-in default, with a config key and a long flag of the same name, and `lysis config` shows where each came from.
-  - **Writer choices:** `hash`, `exclude-codec`, `experimental-margin` (10%), the chunking sizes (4 MiB, 256 KiB, 1 MiB, 4 MiB), `incompressible-check` (on), `incompressible-sample` (4 MiB), `incompressible-threshold` (1%), `zstd-level` (19), `zstd-ultra-level` (22), `zstd-window-log-max` (27), `xz-preset` (9e), `xz-dict-max` (64 MiB, what preset 9 uses), `jobs` (the number of cores), `segment-size` (1 MiB; at 4 KiB the 16-octet tags add 0.4%), `aead`, and the Argon2id profile or parameters.
+  - **Writer choices:** `hash`, `exclude-codec`, `experimental-margin` (10%), the chunking sizes (4 MiB, 256 KiB, 1 MiB, 4 MiB), `incompressible-check` (on), `incompressible-sample` (4 MiB), `incompressible-threshold` (1%), `zstd-level` (19), `zstd-ultra-level` (22), `zstd-window-log-max` (27), `xz-preset` (9e), `xz-dict-max` (64 MiB, what preset 9 uses), `jobs` (the number of cores), and, planned, `delta` (on), `delta-max-depth` (8), `delta-max-base` (128 MiB) and `delta-min-size` (4 KiB), `segment-size` (1 MiB; at 4 KiB the 16-octet tags add 0.4%), `aead`, and the Argon2id profile or parameters.
   - **Reader limits on untrusted archives**, each with its default and the implementation's hard ceiling:
 
     | Setting | Default | Ceiling |
@@ -140,6 +140,7 @@ Decided by Ronald (2026-12-19): the CLI takes a YAML config file, and each layer
     | `max-link-hops` (links followed to resolve one link's target, proposed) | 40 | 255 |
     | `max-xattr-size` (one extended attribute's value, proposed) | 64 KiB | 64 MiB |
     | `max-xattrs` (extended attributes per entry, proposed) | 1,024 | 65,536 |
+    | `max-delta-depth` (bases decoded to restore one delta, planned) | 16 | 256 |
     | `plugin-max-memory` (per plugin process, proposed) | 1 GiB | none built in (below) |
     | `plugin-time-per-mib` (proposed) | 60 s | none built in (below) |
     | `plugin-max-stderr` (kept of one plugin's standard error, proposed) | 64 KiB | none built in |
@@ -453,6 +454,20 @@ Appending to an existing archive:
 - **Cost.** With delta manifests (step 9), opening an archive reads every manifest in the chain, so open time grows with the number of appends rather than staying flat; for tens to hundreds of appends that is small next to the data. In the code today, opening reads the newest manifest, the previous one's trailer and the record headers of the newest append (a few octets each, skipping the blobs' contents, so the cost grows with that append's blob count, not with the archive); the record headers are read in turn through the reader's buffer, and they count toward `max-records`; the table of plugin steps and `verify` read the rest, the table walk counting every record it reads once toward `max-records`, and so does every append, which checks the chain before it extends it.
 - **What stays in the file.** A replaced, renamed or removed file's content and blobs stay in the file (an append never rewrites earlier bytes), and the chain still lists them, so a later append can deduplicate against them and adding the same file back costs nothing. `list` shows the current tree (with `--history`, each append's changes), and `verify` checks every blob the chain lists. Removed data is still readable by anyone who can read the archive; a later `lysis compact` could copy only the live blobs to a new archive.
 - **Encrypted appends.** Each sealed manifest is a delta in its epoch. With only an encapsulation key, a writer can't read the earlier manifests, but it doesn't need to: it starts a new epoch and writes a delta that only adds, with `previousDigest` taken over the previous sealed record as it is stored. It can't rename or remove, because it can't see what is there.
+
+## Delta against an earlier version (planned, not in the code)
+
+Ronald, 2026-12-24, on the call: "add it to the plan". With delta manifests an archive keeps every version of a file, and the new version of a file is often a small change to the old one. Deduplication saves only the chunks that didn't move; a delta saves the rest.
+
+- **A built-in codec, `zstdDelta`.** zstd can compress a file with another file as its dictionary (`--patch-from`, `ZSTD_CCtx_refPrefix`), and the output is an ordinary zstd frame that decodes only when the same base is given back. So a new version becomes a small blob whose `CodecInfo` names its base: `ZstdDeltaParams` holds the zstd parameters, as `ZstdParams` does, plus `base`, the `originalDigest` of the content it was made against. It is stable, because the frame format is zstd's own, and it competes under the winner rule like zstd, xz and stored: it is kept only when it is the smallest.
+- **Choosing the base.** The writer tries, as the base for a file, the content the same path had in the chain before this append, since that is usually the previous version. A rename keeps the content, so a renamed file still finds its base. The base must be a content the chain already lists (never one written later), so bases can't form a loop.
+- **Chains.** A base may itself be stored as a delta, so restoring one file can mean decoding a chain of bases. The writer keeps chains short: `delta-max-depth` (writer setting, default 8) stops it from making a delta whose base chain is already that deep; it then compresses the file on its own instead, which starts a new chain. A reader refuses a chain deeper than `max-delta-depth` (reader limit, default 16, ceiling 256) before decoding anything.
+- **Memory.** zstd needs the whole base in its window, so the base's size must fit within the frame's window, which `max-zstd-window-log` already bounds (128 MiB by default), and the reader checks the window as for any zstd frame. A file whose base is larger than `delta-max-base` (writer setting, default 128 MiB, the same as the default window) isn't tried as a delta.
+- **When it is tried.** `delta` (writer setting, `on` by default, `off` to never try) and `delta-min-size` (default 4 KiB, below which the base's overhead isn't worth it). Only whole-file contents with no prep step are tried, against a base that is also whole-file with no prep; chunked contents keep deduplicating by chunk. Deltas of chunked or prepped contents are a later step, if measurements show they pay.
+- **Bases must stay.** A delta blob is useless without its base, so the base's content and blobs can never be dropped while a delta uses them. Removing or replacing a file never drops content anyway (see "Appending"); the planned `lysis compact` must either keep every base a live content needs, or rewrite such contents without their deltas.
+- **Encryption.** A delta and its base must be in the same epoch, because the base is named by its keyed digest; a writer that opens a new epoch with only an encapsulation key can't read any base, so it makes no deltas.
+- **Verify and the round-trip check** decode a delta by first restoring its base (through its own chain) and then checking the result against the blob key, as for any blob.
+- **To measure first:** how much this saves on real version histories (source trees, documents, VM images), against what chunk deduplication already gets. The plan step starts with that measurement, as preflate's did.
 
 ## Encryption
 
@@ -1178,6 +1193,15 @@ ZstdParams ::= SEQUENCE {
     longDistance BOOLEAN
 }
 
+-- Planned (2026-12-24): a zstd frame made with a base as its prefix.
+ZstdDeltaParams ::= SEQUENCE {
+    level        INTEGER (1..22),
+    windowLog    INTEGER (10..31),       -- the base and the new content must both fit
+    longDistance BOOLEAN,
+    base         Digest                  -- originalDigest of a content listed earlier in
+                                         -- the chain, whole-file and with no prep
+}
+
 XzParams ::= SEQUENCE {
     preset   INTEGER (0..9),
     extreme  BOOLEAN,
@@ -1192,6 +1216,8 @@ Codec ::= ENUMERATED {
                                          -- reused: OpenZL is the lysis-openzl plugin
                                          -- (2026-12-24); no archive ever used this value
     cmix   (4),                          -- reserved; never written (a plugin, if ever)
+    zstdDelta (5),                       -- planned (2026-12-24): zstd with an earlier
+                                         -- content as its base; params ZstdDeltaParams
     ...
 }
 
@@ -1312,7 +1338,8 @@ This follows the vln-devsecops `guidance` repository (compliance scaffold, relea
 8. OpenZL as the `lysis-openzl` plugin, and its musl C++ build test. No archive has used OpenZL, so there is nothing to stay compatible with: step 4 drops `Codec::OpenZl` from the code (done in step 4a: the value stays reserved, and a reader refuses it as damage).
 9. Delta manifests (`removed`, reading the whole chain; `previousDigest` is done, moved ahead of the plugin host on 2026-12-24), empty folders (`emptyFolders`) in collect, the writer, extract and append, symbolic links inside the tree (`links`), the metadata a faithful restore needs (`EntryMetadata`, hard links), and `lysis rename`, `lysis remove` and `extract --as`, with their scenarios first. Delta manifests change the reader's open path, so they come before step 7's signatures.
 10. A `lysis stats` report on a sample folder, to replace the rough table above with measured numbers.
-11. Documentation (added 2026-12-24 at Ronald's request): a user manual, and a paper on how Lysis works. The manual covers installing, each command, the config file and its precedence, enabling and trusting plugins, keys and passwords, and restoring. The paper explains the format, how a codec is picked, prep and plugins, dedup, encryption and signing. Both build on this design, the doc comments and the scenarios; the paper copies no text from the KEM paper. Where they live and in what form is still to settle.
+11. The `zstdDelta` codec (see "Delta against an earlier version"), starting with a measurement on real version histories.
+12. Documentation (added 2026-12-24 at Ronald's request): a user manual, and a paper on how Lysis works. The manual covers installing, each command, the config file and its precedence, enabling and trusting plugins, keys and passwords, and restoring. The paper explains the format, how a codec is picked, prep and plugins, dedup, encryption and signing. Both build on this design, the doc comments and the scenarios; the paper copies no text from the KEM paper. Where they live and in what form is still to settle.
 
 ## Sources
 
