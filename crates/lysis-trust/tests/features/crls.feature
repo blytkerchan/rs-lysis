@@ -88,6 +88,11 @@ Feature: Revocation of plugin signers against the signing time
     When the plugin is checked
     Then it is refused because "revoked before the signature was made"
 
+  Scenario: A timestamp authority's key compromise refuses every timestamp it made, whatever its date
+    Given the TSA CA revoked the timestamp authority's key as compromised, invalid from 1 day after the signing time
+    When the plugin is checked
+    Then it is refused because "revoked before the signature was made"
+
   Scenario: A timestamp authority's key compromise without a date refuses every timestamp it made
     Given the TSA CA revoked the timestamp authority's key as compromised 1 day after the signing time
     When the plugin is checked
@@ -132,6 +137,32 @@ Feature: Revocation of plugin signers against the signing time
     Then it is accepted as "lysis-test-plugin" version 3
     And it warns that "a CRL for the timestamp authority's path is past its next update"
 
+  Scenario: A CRL that gives no next update still counts, with a warning
+    Given the TSA CA's only CRL, issued 1 day after the signing time, has no next update
+    When the plugin is checked
+    Then it is accepted as "lysis-test-plugin" version 3
+    And it warns that "the timestamp authority's path is past its next update or gives none"
+
+  Scenario: A stale CRL with a current newer one beside it gives no warning
+    Given the signer's certificate expired 2 days before now
+    And the issuing CA's CRL number 2, issued 8 days after the signing time, expired 3 days before now
+    And the issuing CA's CRL number 3, issued after the signer expired, revokes nothing
+    When the plugin is checked
+    Then it is accepted as "lysis-test-plugin" version 3
+    And it gives no warning
+
+  Scenario: Stale CRLs give one warning for each path
+    Given the main root's CRL number 2, issued 8 days after the signing time, expired 1 day before now
+    And the issuing CA's only CRL, issued 8 days after the signing time, expired 1 day before now
+    When the plugin is checked
+    Then it is accepted as "lysis-test-plugin" version 3
+    And it gives 2 warnings, one for "the signer's path" and one for "the timestamp authority's path"
+
+  Scenario: A CRL dated in the future doesn't count
+    Given the TSA CA's only CRL was issued 2 days after now
+    When the plugin is checked
+    Then it is refused because "dated in the future"
+
   Scenario: A timestamp authority's CRL issued just after the signing time counts
     Given the TSA CA's only CRL was issued 1 hour after the signing time
     When the plugin is checked
@@ -140,7 +171,7 @@ Feature: Revocation of plugin signers against the signing time
   Scenario: A timestamp authority's CRL issued before the signing time doesn't count
     Given the TSA CA's only CRL was issued 1 hour before the signing time
     When the plugin is checked
-    Then it is refused because "issued before the signing time"
+    Then it is refused because "the timestamp authority's path was issued before the signing time"
 
   Scenario: A plugin without CRLs is refused
     Given the manifest bundles no CRLs

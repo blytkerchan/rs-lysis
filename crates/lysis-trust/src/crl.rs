@@ -287,7 +287,12 @@ pub(crate) fn check(
             );
         }
         let (fresh, at) = match when {
-            When::Signed { at, grace } => (crl.this_update >= at.saturating_add(grace), at),
+            // A CRL dated past now (beyond the clock skew) can't vouch yet.
+            When::Signed { at, grace } => (
+                crl.this_update >= at.saturating_add(grace)
+                    && crl.this_update <= now.saturating_add(policy.clock_skew()),
+                at,
+            ),
             When::Now(now) => (
                 crl.this_update <= now && crl.next_update.is_some_and(|n| now <= n),
                 now,
@@ -297,18 +302,37 @@ pub(crate) fn check(
         // but a revocation it lists still counts.
         if !fresh && policy.crl_required() {
             return refused(match when {
-                When::Signed { grace: 0, .. } => {
-                    "the newest CRL from a certificate's issuer was issued before the signing time"
+                When::Signed { .. }
+                    if crl.this_update > now.saturating_add(policy.clock_skew()) =>
+                {
+                    format!(
+                        "the newest CRL from an issuer on {} is dated in the future",
+                        role.path()
+                    )
                 }
-                When::Signed { .. } => {
-                    "the newest CRL from a certificate's issuer was issued too soon after the signing time (plugin-crl-grace)"
+                When::Signed { grace: 0, .. } => format!(
+                    "the newest CRL from an issuer on {} was issued before the signing time",
+                    role.path()
+                ),
+                When::Signed { .. } => format!(
+                    "the newest CRL from an issuer on {} was issued too soon after the signing time (plugin-crl-grace)",
+                    role.path()
+                ),
+                When::Now(_) => {
+                    "the newest CRL from a certificate's issuer isn't current".to_owned()
                 }
-                When::Now(_) => "the newest CRL from a certificate's issuer isn't current",
             });
         }
-        if matches!(when, When::Signed { .. }) && crl.next_update.is_some_and(|n| n < now) {
+        // The warning goes by the issuer's newest CRL, covering or not: a
+        // newer one's revocations count below, so an old deciding CRL for
+        // an expired certificate is no reason to warn when a current one is
+        // at hand.
+        let newest = issued.iter().copied().max_by(|a, b| number_order(a, b));
+        if matches!(when, When::Signed { .. })
+            && newest.is_some_and(|n| n.next_update.is_none_or(|u| u < now))
+        {
             let w = format!(
-                "a CRL for {} is past its next update, so a newer one may list a revocation it doesn't",
+                "a CRL for {} is past its next update or gives none, so a newer one may list a revocation it doesn't",
                 role.path()
             );
             if !warnings.contains(&w) {
@@ -323,10 +347,16 @@ pub(crate) fn check(
             .filter(|o| number_order(o, crl).is_ge())
             .find_map(|o| o.entries.iter().find(|e| e.serial == c.serial));
         if let Some(e) = entry {
-            let from = match (e.invalidity, e.compromise) {
-                (Some(t), _) => t,
-                (None, true) => c.not_before,
-                (None, false) => e.revoked,
+            // On the authority's path, a compromised key refuses every
+            // timestamp it made, whatever date the entry gives: the
+            // authority sets the signing time itself, so a stolen key could
+            // stamp a time before any date (Ronald, 2026-12-25: a key
+            // compromise refuses everything the key signed, whatever the
+            // date).
+            let from = match (e.invalidity, e.compromise, role) {
+                (_, true, Role::Authority) | (None, true, Role::Signer) => c.not_before,
+                (Some(t), _, _) => t,
+                (None, false, _) => e.revoked,
             };
             if from <= at {
                 return refused(match when {

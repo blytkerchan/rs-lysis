@@ -50,7 +50,8 @@ struct Parts<'a> {
 }
 
 /// Check `token` as a timestamp over `signature`, its authority chained to
-/// `tsa_roots` and not revoked per `crls`, at `now`. Returns the time it
+/// `tsa_roots`, valid now and at the time the token gives, and not revoked
+/// before that time per `crls`. Returns the time it
 /// gives and any warning about its authority's CRLs.
 pub(crate) fn check(
     token: &[u8],

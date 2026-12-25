@@ -1171,6 +1171,67 @@ fn revoke_tsa(w: &mut TrustWorld, at: u64, compromise: bool) {
     w.extra_crls.push(crl.issue(&tsa_ca(i).key));
 }
 
+#[given(
+    "the TSA CA revoked the timestamp authority's key as compromised, invalid from 1 day after the signing time"
+)]
+fn compromised_tsa_dated(w: &mut TrustWorld) {
+    let i = w.root;
+    let mut r = Revoked::of(&tsa_spec(i), SIGNED_AT + 2 * DAY);
+    r.reason = Some(1);
+    r.invalidity = Some(SIGNED_AT + DAY);
+    let mut crl = CrlSpec::new(&tsa_ca(i).cn);
+    crl.number = Some(vec![2]);
+    crl.revoked = vec![r];
+    w.extra_crls.push(crl.issue(&tsa_ca(i).key));
+}
+
+#[given("the TSA CA's only CRL, issued 1 day after the signing time, has no next update")]
+fn tsa_crl_no_next(w: &mut TrustWorld) {
+    let mut crl = CrlSpec::new(&tsa_ca(w.root).cn);
+    crl.this_update = SIGNED_AT + DAY;
+    crl.next_update = None;
+    w.only_tsa_crl(&crl);
+}
+
+#[given("the TSA CA's only CRL was issued 2 days after now")]
+fn tsa_crl_future(w: &mut TrustWorld) {
+    let mut crl = CrlSpec::new(&tsa_ca(w.root).cn);
+    crl.this_update = NOW + 2 * DAY;
+    crl.next_update = Some(NOW + 30 * DAY);
+    w.only_tsa_crl(&crl);
+}
+
+#[given(
+    "the issuing CA's CRL number 2, issued 8 days after the signing time, expired 3 days before now"
+)]
+fn stale_covering(w: &mut TrustWorld) {
+    let i = w.root;
+    let mut crl = CrlSpec::new(&issuing(i).cn);
+    crl.number = Some(vec![2]);
+    crl.this_update = SIGNED_AT + 8 * DAY;
+    crl.next_update = Some(NOW - 3 * DAY);
+    w.extra_crls.push(crl.issue(&issuing(i).key));
+}
+
+#[given("the issuing CA's CRL number 3, issued after the signer expired, revokes nothing")]
+fn current_after_expiry(w: &mut TrustWorld) {
+    let i = w.root;
+    let mut crl = CrlSpec::new(&issuing(i).cn);
+    crl.number = Some(vec![3]);
+    w.extra_crls.push(crl.issue(&issuing(i).key));
+}
+
+#[given(
+    "the main root's CRL number 2, issued 8 days after the signing time, expired 1 day before now"
+)]
+fn stale_root_crl(w: &mut TrustWorld) {
+    let mut crl = CrlSpec::new(ROOT_CN[w.root]);
+    crl.number = Some(vec![2]);
+    crl.this_update = SIGNED_AT + 8 * DAY;
+    crl.next_update = Some(NOW - DAY);
+    w.extra_crls.push(crl.issue(&roots()[w.root].key));
+}
+
 #[given("the TSA CA revoked the timestamp authority's certificate 1 day after the signing time")]
 fn revoked_tsa(w: &mut TrustWorld) {
     revoke_tsa(w, SIGNED_AT + DAY, false);
@@ -1223,6 +1284,19 @@ fn no_warning(w: &mut TrustWorld) {
         "{:?}",
         accepted(w).warnings()
     );
+}
+
+#[then(expr = "it gives {int} warnings, one for {string} and one for {string}")]
+fn warns_each(w: &mut TrustWorld, n: usize, a: String, b: String) {
+    let warnings = accepted(w).warnings();
+    assert_eq!(warnings.len(), n, "{warnings:?}");
+    for p in [a, b] {
+        assert_eq!(
+            warnings.iter().filter(|w| w.contains(&p)).count(),
+            1,
+            "{warnings:?}"
+        );
+    }
 }
 
 #[then(expr = "it warns that {string}")]
