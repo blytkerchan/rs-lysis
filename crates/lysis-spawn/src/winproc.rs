@@ -10,11 +10,11 @@
 //! - sandboxed, an AppContainer with no capabilities
 //!   (`PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES`): no access to the
 //!   user's files, the registry beyond what every AppContainer may read, or
-//!   the network. Each start gets an AppContainer of its own, named
-//!   `Vlinder.Lysis.Plugin.` and a random suffix, with no profile, so no
-//!   two plugins, nor two runs of one, share a SID, a folder they can write
-//!   or named objects. The copy it runs, and its folder, are opened to that
-//!   AppContainer alone.
+//!   the network. Each start gets an AppContainer profile of its own, named
+//!   `Vlinder.Lysis.Plugin.` and a random suffix, removed with its folder
+//!   once the plugin is gone, so no two plugins, nor two runs of one, share
+//!   a SID, a folder they can write or named objects. The copy it runs, and
+//!   its folder, are opened to that AppContainer alone.
 //! - no console (`DETACHED_PROCESS`), and a job that keeps it from the
 //!   desktop, the clipboard, global atoms and system settings.
 //!
@@ -44,7 +44,7 @@ use windows_sys::Win32::Security::Authorization::{
     SetEntriesInAclW, SetNamedSecurityInfoW, TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
 };
 use windows_sys::Win32::Security::Isolation::{
-    DeleteAppContainerProfile, DeriveAppContainerSidFromAppContainerName,
+    CreateAppContainerProfile, DeleteAppContainerProfile,
 };
 use windows_sys::Win32::Security::{
     ACL, DACL_SECURITY_INFORMATION, FreeSid, NO_INHERITANCE, PSID, SECURITY_CAPABILITIES,
@@ -110,9 +110,25 @@ impl Drop for Sid {
     }
 }
 
-/// A new AppContainer SID of its own for one start: derived from a name
-/// no other start uses, with no profile behind it.
-fn container() -> io::Result<Sid> {
+/// An AppContainer profile of its own for one start, deleted (with the
+/// folder Windows makes for it) when this is dropped: `CreateProcessW`
+/// starts an AppContainer only from a profile.
+#[derive(Debug)]
+struct Profile {
+    name: Vec<u16>,
+    sid: Sid,
+}
+
+impl Drop for Profile {
+    fn drop(&mut self) {
+        // SAFETY: a NUL-terminated string of ours. Best effort: a profile
+        // left behind (Lysis killed) holds nothing another start can use.
+        unsafe { DeleteAppContainerProfile(self.name.as_ptr()) };
+    }
+}
+
+/// Make a new profile, named from a name no other start uses.
+fn container() -> io::Result<Profile> {
     use std::hash::{BuildHasher, Hasher};
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -127,17 +143,35 @@ fn container() -> io::Result<Sid> {
             .map_or(0, |d| d.as_nanos()),
     );
     let name = wide(OsStr::new(&format!("{PROFILE}.{:016x}", h.finish())));
+    let display = wide(OsStr::new("Lysis plugin"));
+    let about = wide(OsStr::new(
+        "One run of a Lysis codec plugin, with no capabilities.",
+    ));
     let mut sid: PSID = ptr::null_mut();
-    // SAFETY: a NUL-terminated string and an out pointer, both ours.
-    let hr = unsafe { DeriveAppContainerSidFromAppContainerName(name.as_ptr(), &raw mut sid) };
+    // SAFETY: NUL-terminated strings and an out pointer, all ours; no
+    // capabilities.
+    let hr = unsafe {
+        CreateAppContainerProfile(
+            name.as_ptr(),
+            display.as_ptr(),
+            about.as_ptr(),
+            ptr::null(),
+            0,
+            &raw mut sid,
+        )
+    };
     if hr < 0 {
         return Err(hresult(hr));
     }
-    Ok(Sid(sid))
+    Ok(Profile {
+        name,
+        sid: Sid(sid),
+    })
 }
 
 /// Remove the shared AppContainer profile an earlier build made, if there
-/// is one (for an uninstall command). Plugins no longer use a profile.
+/// is one (for an uninstall command). Each start now makes its own and
+/// removes it when the plugin is gone.
 ///
 /// # Errors
 /// When the profile exists and can't be removed.
@@ -232,7 +266,7 @@ pub struct Command {
     max_memory: Option<usize>,
     sandboxed: bool,
     /// The AppContainer it runs in, sandboxed.
-    sandboxed_as: Option<Sid>,
+    sandboxed_as: Option<Profile>,
 }
 
 impl Command {
@@ -392,6 +426,8 @@ pub struct Child {
     process: OwnedHandle,
     pid: u32,
     job: OwnedHandle,
+    /// Its AppContainer's profile, removed once it is gone.
+    profile: Option<Profile>,
 }
 
 impl Child {
@@ -444,6 +480,20 @@ impl Child {
             WAIT_OBJECT_0 => self.status().map(Some),
             WAIT_FAILED => Err(last_error()),
             _ => Ok(None),
+        }
+    }
+}
+
+impl Drop for Child {
+    fn drop(&mut self) {
+        if self.profile.is_some() {
+            // The profile goes only once nothing runs in it: end the job and
+            // wait a little for the process (the host has usually reaped it).
+            // SAFETY: both handles are ours and open.
+            unsafe {
+                TerminateJobObject(self.job.as_raw_handle(), 1);
+                WaitForSingleObject(self.process.as_raw_handle(), 5000);
+            }
         }
     }
 }
@@ -613,7 +663,7 @@ impl Drop for Attributes {
 
 /// Start `cmd` with `stdio` (the child's ends of its pipes) as its standard
 /// input, output and error.
-pub(crate) fn start(cmd: &Command, stdio: [&OwnedHandle; 3]) -> io::Result<Child> {
+pub(crate) fn start(mut cmd: Command, stdio: [&OwnedHandle; 3]) -> io::Result<Child> {
     let ctx =
         |what: &'static str| move |e: io::Error| io::Error::new(e.kind(), format!("{what}: {e}"));
     let app = cmd.application();
@@ -622,7 +672,7 @@ pub(crate) fn start(cmd: &Command, stdio: [&OwnedHandle; 3]) -> io::Result<Child
     let cwd = cmd.cwd.as_ref().map(|d| wide(d.as_os_str()));
     let job = job(cmd.max_memory, cmd.sandboxed).map_err(ctx("making its job object"))?;
     let jobs: [HANDLE; 1] = [job.as_raw_handle()];
-    let sid = cmd.sandboxed_as.as_ref().map(|sid| sid.0);
+    let sid = cmd.sandboxed_as.as_ref().map(|p| p.sid.0);
     let caps = SECURITY_CAPABILITIES {
         AppContainerSid: sid.unwrap_or(ptr::null_mut()),
         Capabilities: ptr::null_mut(),
@@ -715,6 +765,7 @@ pub(crate) fn start(cmd: &Command, stdio: [&OwnedHandle; 3]) -> io::Result<Child
         process,
         pid: pi.dwProcessId,
         job,
+        profile: cmd.sandboxed_as.take(),
     })
 }
 
@@ -751,13 +802,13 @@ pub fn command(
         })?;
         vars.retain(|(k, _)| !k.eq_ignore_ascii_case("LOCALAPPDATA"));
         vars.push(("LOCALAPPDATA".into(), local));
-        let sid = container()?;
+        let profile = container()?;
         let folder = program.folder();
         // Its working folder: passing through, nothing more.
-        grant(folder, &sid, FILE_TRAVERSE | SYNCHRONIZE)?;
-        grant(program.path(), &sid, GENERIC_READ | GENERIC_EXECUTE)?;
+        grant(folder, &profile.sid, FILE_TRAVERSE | SYNCHRONIZE)?;
+        grant(program.path(), &profile.sid, GENERIC_READ | GENERIC_EXECUTE)?;
         cmd.current_dir(folder);
-        cmd.sandboxed_as = Some(sid);
+        cmd.sandboxed_as = Some(profile);
     } else {
         cmd.current_dir(cwd);
     }

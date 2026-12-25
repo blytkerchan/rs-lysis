@@ -457,7 +457,7 @@ pub fn spawn(cmd: Command) -> io::Result<(Child, Pipes)> {
     let (stdin, theirs_in) = pipe(Direction::Write, CHUNK)?;
     let (stdout, theirs_out) = pipe(Direction::Read, CHUNK)?;
     let (stderr, theirs_err) = pipe(Direction::Read, CHUNK)?;
-    let child = crate::winproc::start(&cmd, [&theirs_in, &theirs_out, &theirs_err])?;
+    let child = crate::winproc::start(cmd, [&theirs_in, &theirs_out, &theirs_err])?;
     // Drop the child's ends here, so the host sees the end of a pipe when
     // the child closes it.
     drop((theirs_in, theirs_out, theirs_err));
