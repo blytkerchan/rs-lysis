@@ -622,6 +622,31 @@ pub fn preflate_forward(data: &[u8]) {
     }
 }
 
+/// Prepping an arbitrary file as a PDF, behind a PDF header: never a panic
+/// out of the plugin, never past the output limit, and every prepped stream
+/// undoes to the file. The PDF step's prepped stream has the deflate step's
+/// layout, so `preflate_undo` covers undoing it.
+pub fn preflate_pdf_forward(data: &[u8]) {
+    use lysis_plugin::proto::Forwarded;
+    use lysis_plugin::serve::Transform;
+    quiet_panics();
+    let mut file = b"%PDF-1.7\n".to_vec();
+    file.extend_from_slice(data);
+    let limit = 1 << 22;
+    let mut plugin = lysis_preflate::Preflate;
+    if let Ok(Forwarded::Output {
+        params,
+        data: prepped,
+    }) = plugin.forward(&lysis_preflate::PDF, file.clone(), limit)
+    {
+        assert!(prepped.len() as u64 <= limit);
+        let back = plugin
+            .inverse(&lysis_preflate::PDF, 1, &params, prepped, file.len() as u64)
+            .expect("undo");
+        assert!(back == file);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
