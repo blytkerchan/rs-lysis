@@ -210,7 +210,8 @@ pub struct Command {
     program: PathBuf,
     args: Vec<OsString>,
     raw: Vec<OsString>,
-    env: Vec<(OsString, OsString)>,
+    /// `None`: Lysis's own environment, as the standard library's default.
+    env: Option<Vec<(OsString, OsString)>>,
     cwd: Option<PathBuf>,
     max_memory: Option<usize>,
     sandboxed: bool,
@@ -218,13 +219,14 @@ pub struct Command {
 
 impl Command {
     /// A command that starts `program`, found as `CreateProcessW` finds the
-    /// first word of a command line, with an empty environment.
+    /// first word of a command line, with Lysis's own environment (the
+    /// plugin host always gives its own, empty).
     pub fn new(program: impl AsRef<OsStr>) -> Self {
         Self {
             program: PathBuf::from(program.as_ref()),
             args: Vec::new(),
             raw: Vec::new(),
-            env: Vec::new(),
+            env: None,
             cwd: None,
             max_memory: None,
             sandboxed: false,
@@ -277,10 +279,11 @@ impl Command {
     }
 
     /// The environment block: sorted `name=value` strings, each ending in
-    /// NUL, then one more NUL.
-    fn environment(&self) -> Vec<u16> {
+    /// NUL, then one more NUL; `None` for Lysis's own.
+    fn environment(&self) -> Option<Vec<u16>> {
         let mut vars: Vec<Vec<u16>> = self
             .env
+            .as_ref()?
             .iter()
             .map(|(k, v)| {
                 let mut s: Vec<u16> = k.encode_wide().collect();
@@ -296,7 +299,7 @@ impl Command {
             block.push(0);
         }
         block.push(0);
-        block
+        Some(block)
     }
 }
 
@@ -605,7 +608,7 @@ pub(crate) fn start(cmd: &Command, stdio: [&OwnedHandle; 3]) -> io::Result<Child
             ptr::null(),
             1,
             EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT,
-            env.as_ptr().cast(),
+            env.as_ref().map_or(ptr::null(), |e| e.as_ptr().cast()),
             cwd.as_ref().map_or(ptr::null(), |c| c.as_ptr()),
             &raw const si.StartupInfo,
             &raw mut pi,
@@ -646,10 +649,11 @@ pub fn command(
 ) -> io::Result<Command> {
     let mut cmd = Command::new(program.path());
     cmd.args(args);
-    cmd.env = env
-        .iter()
-        .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
-        .collect();
+    cmd.env = Some(
+        env.iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect(),
+    );
     cmd.max_memory = Some(usize::try_from(sandbox.max_memory).unwrap_or(usize::MAX));
     cmd.sandboxed = sandbox.enabled;
     if sandbox.enabled {
@@ -696,10 +700,12 @@ mod tests {
     #[test]
     fn the_environment_block_is_sorted_and_ends_in_two_nuls() {
         let mut c = Command::new("p.exe");
-        assert_eq!(c.environment(), vec![0, 0]);
-        c.env = vec![("B".into(), "2".into()), ("A".into(), "1".into())];
+        assert_eq!(c.environment(), None);
+        c.env = Some(Vec::new());
+        assert_eq!(c.environment(), Some(vec![0, 0]));
+        c.env = Some(vec![("B".into(), "2".into()), ("A".into(), "1".into())]);
         let want: Vec<u16> = "A=1\0B=2\0\0".encode_utf16().collect();
-        assert_eq!(c.environment(), want);
+        assert_eq!(c.environment(), Some(want));
     }
 
     #[test]
