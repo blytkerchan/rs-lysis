@@ -146,9 +146,51 @@ fn errno_name(e: i32) -> String {
     }
 }
 
+/// Start a sandboxed copy of this program that sleeps for a minute, print
+/// its process id, and exit without stopping it: a host that is killed.
+#[cfg(target_os = "linux")]
+fn orphan_parent() {
+    use std::ffi::OsStr;
+    let me = std::fs::File::open("/proc/self/exe").expect("self");
+    let program = match lysis_spawn::Program::copy(me, "probe", 64 << 20, &mut |_| {}) {
+        Ok(p) => p,
+        Err(e) if e.to_string().contains("statically linked") => {
+            println!("skipped");
+            return;
+        }
+        Err(e) => panic!("copy: {e}"),
+    };
+    let sandbox = lysis_spawn::Sandbox {
+        enabled: true,
+        max_memory: 256 << 20,
+        landlock: true,
+    };
+    let mut cmd = lysis_spawn::command(
+        &program,
+        &[OsStr::new("orphan-sleep")],
+        &[],
+        std::path::Path::new("/"),
+        sandbox,
+    )
+    .expect("command");
+    // Not this program's output, or the test would wait for the child.
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let child = cmd.spawn().expect("spawn");
+    println!("child {}", child.id());
+    std::process::exit(0);
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let name = args.first().cloned().unwrap_or_default();
+    #[cfg(target_os = "linux")]
+    match name.as_str() {
+        "orphan-parent" => return orphan_parent(),
+        "orphan-sleep" => return std::thread::sleep(std::time::Duration::from_secs(60)),
+        _ => {}
+    }
     #[cfg(target_os = "linux")]
     {
         let memfd = args.get(1).and_then(|a| a.parse().ok()).expect("memfd");

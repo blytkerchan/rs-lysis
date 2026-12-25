@@ -636,6 +636,28 @@ pub trait PluginSteps {
         input: &[u8],
         output_size: u64,
     ) -> Result<Vec<u8>>;
+
+    /// Whether `step` can be undone at all, asked for every plugin step of
+    /// a content before any plugin runs, so a missing plugin is found
+    /// before another is handed the archive's data. The default says yes.
+    ///
+    /// # Errors
+    /// As [`PluginSteps::undo`], for a step no plugin can undo.
+    fn check(&mut self, step: &TransformUse, role: Role) -> Result<()> {
+        let _ = (step, role);
+        Ok(())
+    }
+}
+
+/// An empty buffer that can hold `n` octets, or a refusal when the memory
+/// isn't there, rather than an abort.
+fn buffer(n: u64, what: &str) -> Result<Vec<u8>> {
+    let mut v = Vec::new();
+    usize::try_from(n)
+        .ok()
+        .and_then(|n| v.try_reserve_exact(n).ok())
+        .ok_or_else(|| Error::Limit(format!("no memory for {what} of {n} octets")))?;
+    Ok(v)
 }
 
 /// Reads an archive of files.
@@ -880,6 +902,13 @@ fn restore_with_plugins(
         };
         parts.push((key, info, codec));
     }
+    // Every plugin the content needs can run, before any is asked anything.
+    for entry in &prep {
+        plugins.check(entry, Role::Prep)?;
+    }
+    for step in parts.iter().filter_map(|p| p.2.as_ref()) {
+        plugins.check(step, Role::Codec)?;
+    }
     let streamed = content.prepped_size.unwrap_or(content.original_size);
     within_stream(content.original_size, limits, "a file")?;
     within_stream(streamed, limits, "a prepped stream")?;
@@ -899,30 +928,26 @@ fn restore_with_plugins(
     if total != streamed {
         return format_err("a content's parts add up to less than its size");
     }
-    // The prepped stream, part by part.
-    let mut data = Vec::with_capacity(within_stream(streamed, limits, "a prepped stream")?);
-    for (key, info, codec) in &parts {
-        let hash = key.check_plain("a blob key")?;
-        let decoded = match codec {
-            Some(step) => {
-                let (info, mut payload) = src.open_payload(key)?;
-                let mut input = Vec::new();
-                payload.read_to_end(&mut input)?;
-                payload.finish()?;
-                let params = info.codec.params.as_ref().map_or(&[][..], |p| p.as_bytes());
-                let d = plugins.undo(step, Role::Codec, params, &input, info.decoded_size)?;
-                if d.len() as u64 != info.decoded_size || hash.digest(&d) != key.bytes() {
-                    return Err(Error::DigestMismatch("a blob a plugin decoded".into()));
-                }
-                d
-            }
-            None => {
-                let mut d = Vec::with_capacity(within_stream(info.decoded_size, limits, "a blob")?);
-                decode_part(src, limits, key, &mut d)?;
-                d
-            }
+    // The prepped stream, part by part: a built-in part decoded straight
+    // into it, a plugin part's payload read, undone and dropped.
+    let mut data = buffer(streamed, "a prepped stream")?;
+    for (key, _, codec) in &parts {
+        let Some(step) = codec else {
+            decode_part(src, limits, key, &mut data)?;
+            continue;
         };
-        data.extend_from_slice(&decoded);
+        let hash = key.check_plain("a blob key")?;
+        let (info, mut payload) = src.open_payload(key)?;
+        let mut input = buffer(info.payload_len, "a blob")?;
+        payload.read_to_end(&mut input)?;
+        payload.finish()?;
+        let params = info.codec.params.as_ref().map_or(&[][..], |p| p.as_bytes());
+        let d = plugins.undo(step, Role::Codec, params, &input, info.decoded_size)?;
+        drop(input);
+        if d.len() as u64 != info.decoded_size || hash.digest(&d) != key.bytes() {
+            return Err(Error::DigestMismatch("a blob a plugin decoded".into()));
+        }
+        data.extend_from_slice(&d);
     }
     // The prep steps, undone from the last.
     // Each step's input is the size it records: the last's is the prepped
@@ -1169,6 +1194,40 @@ mod tests {
     use crate::format::{Codec, CodecInfo};
 
     type Mem = Cursor<Vec<u8>>;
+
+    #[test]
+    fn a_buffer_that_cant_be_had_is_refused_not_an_abort() {
+        assert_eq!(buffer(16, "a test").expect("small").capacity(), 16);
+        let e = buffer(u64::MAX, "a test").expect_err("huge");
+        assert!(e.to_string().contains("no memory for a test"), "{e}");
+    }
+
+    #[test]
+    fn plugins_say_yes_to_every_check_unless_they_know_better() {
+        struct Any;
+        impl PluginSteps for Any {
+            fn undo(
+                &mut self,
+                _: &TransformUse,
+                _: Role,
+                _: &[u8],
+                i: &[u8],
+                _: u64,
+            ) -> Result<Vec<u8>> {
+                Ok(i.to_vec())
+            }
+        }
+        let step = TransformUse {
+            id: "1.2.3".parse().expect("oid"),
+            format_version: 1,
+            implementation: "x 1".into(),
+        };
+        assert!(Any.check(&step, Role::Codec).is_ok());
+        assert_eq!(
+            Any.undo(&step, Role::Codec, &[], b"ab", 2).expect("undo"),
+            b"ab"
+        );
+    }
 
     fn text(n: usize) -> Vec<u8> {
         b"lorem ipsum dolor sit amet "

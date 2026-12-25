@@ -25,7 +25,7 @@ use lysis::steps::Role;
 
 use lysis::files::{self, ExtractOptions};
 
-use crate::plugins::{DEV_BUILD, Installed, LoadError};
+use crate::plugins::{DEV_BUILD, Plugins};
 use crate::settings::{Env, SettingArgs, Settings};
 
 /// The command line.
@@ -250,16 +250,10 @@ fn open(s: &Settings, archive: &Path) -> Result<ArchiveReader<BufReader<File>>, 
     Ok(r)
 }
 
-/// The installed plugins, if plugins are on, with the notes loading them
-/// made written to `err`.
-fn plugins(s: &Settings, err: &mut dyn Write) -> Result<Option<Installed>, Stop> {
-    let mut notes = Vec::new();
-    let loaded = plugins::load(&s.plugins, &mut notes);
-    say(&notes, err)?;
-    loaded.map_err(|e| match e {
-        LoadError::Usage(m) => usage(m),
-        LoadError::Failed(m) => failed(m),
-    })
+/// The installed plugins, if plugins are on: looked for only when a step
+/// needs one.
+fn plugins(s: &Settings) -> Option<Plugins> {
+    s.plugins.enabled.value.then(|| Plugins::new(&s.plugins))
 }
 
 fn say(notes: &[String], err: &mut dyn Write) -> Done {
@@ -274,15 +268,11 @@ type Notes = Option<std::rc::Rc<std::cell::RefCell<Vec<String>>>>;
 
 /// The archive's reader, undoing plugin steps with the installed plugins
 /// if any, and the notes those plugins will make.
-fn reader(
-    s: &Settings,
-    archive: &Path,
-    err: &mut dyn Write,
-) -> Result<(ArchiveReader<BufReader<File>>, Notes), Stop> {
+fn reader(s: &Settings, archive: &Path) -> Result<(ArchiveReader<BufReader<File>>, Notes), Stop> {
     let mut r = open(s, archive)?;
-    let installed = plugins(s, err)?;
-    let notes = installed.as_ref().map(Installed::notes);
-    if let Some(p) = installed {
+    let plugins = plugins(s);
+    let notes = plugins.as_ref().map(Plugins::notes);
+    if let Some(p) = plugins {
         r.set_plugins(Box::new(p));
     }
     Ok((r, notes))
@@ -296,7 +286,7 @@ fn say_notes(notes: &Notes, err: &mut dyn Write) -> Done {
 fn steps_of(
     r: &mut ArchiveReader<BufReader<File>>,
     entry: &lysis::format::FileEntry,
-    plugins: Option<&Installed>,
+    plugins: &mut Option<Plugins>,
 ) -> lysis::Result<String> {
     let mut steps = Vec::new();
     let prep: Vec<StepId> = r
@@ -324,23 +314,39 @@ fn name_step(
     r: &mut ArchiveReader<BufReader<File>>,
     id: &StepId,
     role: Role,
-    plugins: Option<&Installed>,
+    plugins: &mut Option<Plugins>,
 ) -> lysis::Result<String> {
     match id {
-        StepId::Plugin(i) => Ok(plugins::describe(plugins, &r.plugin_step(*i, role)?)),
+        StepId::Plugin(i) => {
+            let step = r.plugin_step(*i, role)?;
+            Ok(plugins
+                .as_mut()
+                .map_or_else(|| plugins::describe_off(&step), |p| p.describe(&step)))
+        }
         _ => r.codec_name(id),
     }
 }
 
 fn list(s: &Settings, archive: &Path, out: &mut dyn Write, err: &mut dyn Write) -> Done {
     let mut r = open(s, archive)?;
-    let installed = plugins(s, err)?;
+    let mut installed = plugins(s);
+    let notes = installed.as_ref().map(Plugins::notes);
+    let listed = list_entries(&mut r, &mut installed, out);
+    say_notes(&notes, err)?;
+    listed
+}
+
+fn list_entries(
+    r: &mut ArchiveReader<BufReader<File>>,
+    plugins: &mut Option<Plugins>,
+    out: &mut dyn Write,
+) -> Done {
     for entry in r.entries().to_vec() {
         let parts = r.parts(&entry).map_err(failed)?;
         let size: u64 = parts.iter().map(|p| p.decoded_size).sum();
         let size = r.content(&entry).map_or(size, |c| c.original_size);
-        let steps = steps_of(&mut r, &entry, installed.as_ref())
-            .map_err(|e| failed(format!("{}: {e}", entry.path)))?;
+        let steps =
+            steps_of(r, &entry, plugins).map_err(|e| failed(format!("{}: {e}", entry.path)))?;
         writeln!(out, "{}\t{size}\t{steps}", entry.path).map_err(failed)?;
     }
     Ok(())
@@ -354,7 +360,7 @@ fn extract(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Done {
-    let (mut r, notes) = reader(s, archive, err)?;
+    let (mut r, notes) = reader(s, archive)?;
     let report = r.extract_to(dir, opts).map_err(failed);
     say_notes(&notes, err)?;
     let report = report?;
@@ -367,7 +373,7 @@ fn extract(
 }
 
 fn verify(s: &Settings, archive: &Path, out: &mut dyn Write, err: &mut dyn Write) -> Done {
-    let (mut r, notes) = reader(s, archive, err)?;
+    let (mut r, notes) = reader(s, archive)?;
     let v = r
         .verify()
         .map_err(|e| failed(format!("{}: {e}", archive.display())));

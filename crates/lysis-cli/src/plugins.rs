@@ -17,8 +17,9 @@ use der::asn1::ObjectIdentifier;
 use lysis::archive::PluginSteps;
 use lysis::format::TransformUse;
 use lysis::steps::Role;
+use lysis_plugin::error::escape;
 use lysis_plugin::host::{Plugin, PluginLimits};
-use lysis_plugin::set::{InstalledPlugin, PluginSet, Trust};
+use lysis_plugin::set::{InstalledPlugin, NotAvailable, PluginSet, Trust};
 use lysis_plugin::trust::{TrustPolicy, TrustStore};
 
 use crate::settings::{Setting, Source};
@@ -31,6 +32,10 @@ pub const DEV_BUILD: bool = cfg!(feature = "dev-roots");
 /// A fixed cap, like the config file's own, since it guards reading what
 /// the config names.
 pub const MAX_TRUST_FILE: u64 = 1 << 20;
+
+/// The fewest components an arc in `plugin-sandbox-off` may have: an
+/// enterprise's own arc, `1.3.6.1.4.1.<number>`.
+const MIN_ARCS: usize = 7;
 
 /// A plugin `plugin-sandbox-off` lets run without the sandbox: by an arc
 /// its id is under (or is), or by the SHA-256 of a certificate that signed
@@ -55,11 +60,19 @@ impl FromStr for SandboxOff {
             }
             return Ok(Self::Signer(d));
         }
-        ObjectIdentifier::new(s).map(Self::Arc).map_err(|_| {
+        let arc = ObjectIdentifier::new(s).map_err(|_| {
             format!(
                 "{s:?} is neither an arc (such as 1.3.6.1.4.1.49974) nor a signer certificate's SHA-256 (64 hex digits)"
             )
-        })
+        })?;
+        // Shorter than an enterprise's own arc (1.3.6.1.4.1.<number>), it
+        // would turn the sandbox off for every publisher under it.
+        if arc.arcs().count() < MIN_ARCS {
+            return Err(format!(
+                "{s:?} is too broad: name a publisher's arc, such as 1.3.6.1.4.1.49974, or one under it"
+            ));
+        }
+        Ok(Self::Arc(arc))
     }
 }
 
@@ -178,6 +191,22 @@ impl PluginSettings {
         };
         let roots = !f.dev_plugin_roots.as_deref().unwrap_or_default().is_empty()
             || !f.dev_tsa_roots.as_deref().unwrap_or_default().is_empty();
+        let tilde = |p: &PathBuf| p.as_os_str().as_encoded_bytes().starts_with(b"~");
+        let paths = [
+            ("plugin-dir", f.dir.iter().collect::<Vec<_>>()),
+            ("plugin-crls", f.crls.iter().flatten().collect()),
+            (
+                "dev-plugin-roots",
+                f.dev_plugin_roots.iter().flatten().collect(),
+            ),
+            ("dev-tsa-roots", f.dev_tsa_roots.iter().flatten().collect()),
+        ];
+        if let Some((key, _)) = paths.iter().find(|(_, l)| l.iter().any(|p| tilde(p))) {
+            return Err(format!(
+                "{}: {key}: lysis doesn't expand ~; write the whole path, or one relative to the config file's folder",
+                path.display()
+            ));
+        }
         if roots && !dev {
             return Err(format!(
                 "{}: dev-plugin-roots and dev-tsa-roots are read only by a developer build of lysis",
@@ -271,6 +300,11 @@ impl PluginSettings {
     pub fn apply_args(&mut self, a: PluginArgs) -> Result<(), String> {
         let src = Source::CommandLine;
         if a.no_plugins || a.no_config {
+            if a.dir.is_some() {
+                return Err(
+                    "--plugin-dir does nothing with --no-plugins or --no-config, which turn plugins off".into(),
+                );
+            }
             self.enabled.set(Some(false), &src);
         }
         self.dir.set(a.dir.map(Some), &src);
@@ -497,51 +531,43 @@ pub struct PluginArgs {
     pub exit_grace: Option<Duration>,
 }
 
-/// Why plugins couldn't be loaded: a problem with the settings or the
-/// files they name (`Usage`), or with reading the plugin folder.
-#[derive(Debug, Eq, PartialEq)]
-pub enum LoadError {
-    /// The settings, or a file they name.
-    Usage(String),
-    /// The plugin folder can't be read.
-    Failed(String),
+/// Read a file the config names, checked as the config file is, up to
+/// [`MAX_TRUST_FILE`].
+fn read_named(path: &Path, key: &str) -> Result<Vec<u8>, String> {
+    crate::perm::read_private(path, MAX_TRUST_FILE).map_err(|e| format!("{key}: {e}"))
 }
 
-/// Read a file the config names, up to [`MAX_TRUST_FILE`].
-fn read_named(path: &Path, key: &str) -> Result<Vec<u8>, LoadError> {
-    use std::io::Read;
-    let bad = |e: &dyn fmt::Display| LoadError::Usage(format!("{key}: {}: {e}", path.display()));
-    let f = std::fs::File::open(path).map_err(|e| bad(&e))?;
-    let mut data = Vec::new();
-    f.take(MAX_TRUST_FILE + 1)
-        .read_to_end(&mut data)
-        .map_err(|e| bad(&e))?;
-    if data.len() as u64 > MAX_TRUST_FILE {
-        return Err(bad(&format!("it holds more than {MAX_TRUST_FILE} bytes")));
-    }
-    Ok(data)
-}
-
-fn read_all(paths: &[PathBuf], key: &str) -> Result<Vec<Vec<u8>>, LoadError> {
+fn read_all(paths: &[PathBuf], key: &str) -> Result<Vec<Vec<u8>>, String> {
     paths.iter().map(|p| read_named(p, key)).collect()
+}
+
+/// Paths for a message, escaped: they come from the config file and from
+/// folder names.
+fn shown(paths: &[&Path]) -> String {
+    paths
+        .iter()
+        .map(|p| escape(p.as_os_str().as_encoded_bytes()))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// The trust store: the built-in roots, a developer build's own roots from
 /// the config, and the config's CRLs.
-fn store(s: &PluginSettings, notes: &mut Vec<String>) -> Result<TrustStore, LoadError> {
+fn store(s: &PluginSettings, notes: &mut Vec<String>) -> Result<TrustStore, String> {
     let plugin_roots = read_all(&s.dev_plugin_roots.value, "dev-plugin-roots")?;
     let tsa_roots = read_all(&s.dev_tsa_roots.value, "dev-tsa-roots")?;
     let mut store = dev_store(&plugin_roots, &tsa_roots)?;
     if !plugin_roots.is_empty() || !tsa_roots.is_empty() {
+        let files: Vec<&Path> = s
+            .dev_plugin_roots
+            .value
+            .iter()
+            .chain(&s.dev_tsa_roots.value)
+            .map(PathBuf::as_path)
+            .collect();
         notes.push(format!(
             "warning: this developer build trusts the developer roots in {}",
-            s.dev_plugin_roots
-                .value
-                .iter()
-                .chain(&s.dev_tsa_roots.value)
-                .map(|p| p.display().to_string())
-                .collect::<Vec<_>>()
-                .join(", ")
+            shown(&files)
         ));
     }
     store.crls = read_all(&s.crls.value, "plugin-crls")?;
@@ -549,79 +575,68 @@ fn store(s: &PluginSettings, notes: &mut Vec<String>) -> Result<TrustStore, Load
 }
 
 #[cfg(feature = "dev-roots")]
-fn dev_store(plugin_roots: &[Vec<u8>], tsa_roots: &[Vec<u8>]) -> Result<TrustStore, LoadError> {
+fn dev_store(plugin_roots: &[Vec<u8>], tsa_roots: &[Vec<u8>]) -> Result<TrustStore, String> {
     let plugin: Vec<&[u8]> = plugin_roots.iter().map(Vec::as_slice).collect();
     let tsa: Vec<&[u8]> = tsa_roots.iter().map(Vec::as_slice).collect();
     TrustStore::with_dev_roots(&plugin, &tsa)
-        .map_err(|e| LoadError::Usage(format!("dev-plugin-roots or dev-tsa-roots: {e}")))
+        .map_err(|e| format!("dev-plugin-roots or dev-tsa-roots: {e}"))
 }
 
 /// A release build has no developer roots; the settings refuse them.
 #[cfg(not(feature = "dev-roots"))]
-fn dev_store(_: &[Vec<u8>], _: &[Vec<u8>]) -> Result<TrustStore, LoadError> {
+fn dev_store(_: &[Vec<u8>], _: &[Vec<u8>]) -> Result<TrustStore, String> {
     Ok(TrustStore::default())
 }
 
-/// The installed plugins, or `None` when plugins are off or no plugin
-/// folder exists. Notes for the user (a warning about developer roots, a
-/// plugin folder that was ignored and why) are added to `notes`.
+/// The installed plugins, or `None` when no plugin folder exists. Notes
+/// for the user (a warning about developer roots, a plugin that was ignored
+/// and why) are added to `notes`.
 ///
 /// # Errors
-/// See [`LoadError`].
-pub fn load(s: &PluginSettings, notes: &mut Vec<String>) -> Result<Option<Installed>, LoadError> {
-    let Some(dir) = s.dir.value.as_ref().filter(|_| s.enabled.value) else {
+/// A message for a plugin folder, or a file the config names, that can't
+/// be read or that others could change.
+pub fn load(s: &PluginSettings, notes: &mut Vec<String>) -> Result<Option<PluginSet>, String> {
+    let Some(dir) = s.dir.value.as_ref() else {
         return Ok(None);
     };
     if !dir.exists() {
         return Ok(None);
     }
-    crate::perm::folder_checked(dir, "the plugin folder").map_err(LoadError::Usage)?;
+    let real = crate::perm::plugin_dir_checked(dir)?;
     let trust = Trust {
         store: store(s, notes)?,
         policy: s.policy(),
         ..Trust::default()
     };
-    let set = PluginSet::scan(dir, &trust, SystemTime::now())
-        .map_err(|e| LoadError::Failed(format!("{}: {e}", dir.display())))?;
+    let set = PluginSet::scan(&real, &trust, SystemTime::now())
+        .map_err(|e| format!("{}: {e}", shown(&[dir])))?;
     for (folder, why) in set.refusals() {
         notes.push(format!(
-            "warning: ignored the plugin in {}: {why}",
-            folder.display()
+            "warning: ignored the plugin in {}: {}",
+            shown(&[folder]),
+            escape(why.as_bytes())
         ));
     }
-    Ok(Some(Installed {
-        set,
-        limits: s.limits(),
-        sandbox_off: s.sandbox_off.value.clone(),
-        notes: Rc::default(),
-        said_landlock: false,
-    }))
+    Ok(Some(set))
 }
 
-/// The installed plugins, undoing steps for an archive reader.
+/// The installed plugins, looked for the first time a content needs one,
+/// so a plugin folder that can't be used stops only what needs a plugin.
+/// They undo steps for an archive reader, and name the plugin a step needs
+/// for `list`.
 #[derive(Debug)]
-pub struct Installed {
-    set: PluginSet,
-    limits: PluginLimits,
-    sandbox_off: Vec<SandboxOff>,
-    /// Notes made while reading, for the CLI to print.
+pub struct Plugins {
+    settings: PluginSettings,
+    /// `None` until looked for; then the plugins found (or none
+    /// installed), or why none can be used.
+    state: Option<Result<Option<PluginSet>, String>>,
+    /// Notes for the user, for the CLI to print.
     notes: Rc<RefCell<Vec<String>>>,
     said_landlock: bool,
 }
 
-/// The plugin a step needs, and whether it runs sandboxed: for listing.
-#[must_use]
-pub fn describe(plugins: Option<&Installed>, step: &TransformUse) -> String {
-    let head = format!("{} format {}", step.id, step.format_version);
-    match plugins.and_then(|p| p.set.for_reading(&step.id, step.format_version).ok()) {
-        Some(p) => format!(
-            "{head} by {} {}",
-            p.accepted().name(),
-            p.accepted().manifest().version
-        ),
-        None => format!("{head} (no plugin)"),
-    }
-}
+/// What `list` says of a step no plugin can undo.
+const NO_PLUGIN: &str = "(no plugin)";
 
 /// What to say, once, when a sandboxed plugin first runs on Linux without
 /// Landlock (Ronald, 2026-12-25: it runs under seccomp and `no_new_privs`,
@@ -647,16 +662,89 @@ fn check_memory(need: u64, max: u64) -> lysis::Result<()> {
     Ok(())
 }
 
-impl Installed {
+/// The refusal for a step no installed plugin reads: as a reader without
+/// plugins says it, and why when the plugin that offers it was refused.
+fn missing(step: &TransformUse, why: Option<&NotAvailable>) -> lysis::Error {
+    let refused = match why {
+        Some(NotAvailable::Refused(m)) => format!("; {}", escape(m.as_bytes())),
+        _ => String::new(),
+    };
+    lysis::Error::NeedsPlugin(format!(
+        "one that reads format {} of {} (the archive says it was written by {}){refused}",
+        step.format_version, step.id, step.implementation
+    ))
+}
+
+impl Plugins {
+    /// The plugins `settings` say to use, not looked for yet.
+    #[must_use]
+    pub fn new(settings: &PluginSettings) -> Self {
+        Self {
+            settings: settings.clone(),
+            state: None,
+            notes: Rc::default(),
+            said_landlock: false,
+        }
+    }
+
     /// The notes made so far, shared, for the CLI to print afterwards.
     #[must_use]
     pub fn notes(&self) -> Rc<RefCell<Vec<String>>> {
         Rc::clone(&self.notes)
     }
 
+    /// The installed plugins, looked for once.
+    ///
+    /// # Errors
+    /// Why they couldn't be loaded.
+    fn set(&mut self) -> lysis::Result<Option<&PluginSet>> {
+        if self.state.is_none() {
+            let mut notes = Vec::new();
+            let loaded = load(&self.settings, &mut notes);
+            if let Err(e) = &loaded {
+                notes.push(format!("warning: no plugins can be used: {e}"));
+            }
+            self.notes.borrow_mut().extend(notes);
+            self.state = Some(loaded);
+        }
+        match self.state.as_ref().expect("looked for above") {
+            Ok(set) => Ok(set.as_ref()),
+            Err(e) => Err(lysis::Error::Usage(format!("no plugins can be used: {e}"))),
+        }
+    }
+
+    /// The plugin that reads `step`.
+    fn find(&mut self, step: &TransformUse) -> lysis::Result<InstalledPlugin> {
+        match self.set()? {
+            Some(set) => set
+                .for_reading(&step.id, step.format_version)
+                .cloned()
+                .map_err(|e| missing(step, Some(&e))),
+            None => Err(missing(step, None)),
+        }
+    }
+
+    /// `step` as `list` shows it, with the plugin that would undo it.
+    pub fn describe(&mut self, step: &TransformUse) -> String {
+        let head = format!("{} format {}", step.id, step.format_version);
+        match self.find(step) {
+            Ok(p) => format!(
+                "{head} by {} {}",
+                p.accepted().name(),
+                p.accepted().manifest().version
+            ),
+            Err(_) => format!("{head} {NO_PLUGIN}"),
+        }
+    }
+
     /// Whether `plugin` runs in the sandbox.
     fn sandboxed(&self, plugin: &InstalledPlugin) -> bool {
-        !self.sandbox_off.iter().any(|o| o.names(plugin))
+        !self
+            .settings
+            .sandbox_off
+            .value
+            .iter()
+            .any(|o| o.names(plugin))
     }
 
     fn run(
@@ -669,7 +757,7 @@ impl Installed {
     ) -> lysis_plugin::Result<lysis::Result<Vec<u8>>> {
         let limits = PluginLimits {
             sandbox: self.sandboxed(plugin),
-            ..self.limits
+            ..self.settings.limits()
         };
         if limits.sandbox && !self.said_landlock {
             self.said_landlock = true;
@@ -690,7 +778,14 @@ impl Installed {
     }
 }
 
-impl PluginSteps for Installed {
+/// `step` as `list` shows it when plugins are off.
+#[must_use]
+pub fn describe_off(step: &TransformUse) -> String {
+    format!("{} format {} (plugins off)", step.id, step.format_version)
+}
+
+impl PluginSteps for Plugins {
+    // The role isn't needed: the reader resolved it from the step's id.
     fn undo(
         &mut self,
         step: &TransformUse,
@@ -699,16 +794,7 @@ impl PluginSteps for Installed {
         input: &[u8],
         output_size: u64,
     ) -> lysis::Result<Vec<u8>> {
-        let plugin = self
-            .set
-            .for_reading(&step.id, step.format_version)
-            .map_err(|e| {
-                lysis::Error::NeedsPlugin(format!(
-                    "{e} (the archive says it was written by {})",
-                    step.implementation
-                ))
-            })?
-            .clone();
+        let plugin = self.find(step)?;
         let named = |e: &dyn fmt::Display| {
             lysis::Error::Plugin(format!(
                 "{} {}: {e}",
@@ -722,6 +808,10 @@ impl PluginSteps for Installed {
                 lysis::Error::Plugin(m) => named(&m),
                 e => e,
             })
+    }
+
+    fn check(&mut self, step: &TransformUse, _role: Role) -> lysis::Result<()> {
+        self.find(step).map(|_| ())
     }
 }
 
@@ -741,6 +831,8 @@ mod tests {
         for bad in ["", "vlinder", "1", &"zz".repeat(32)] {
             assert!(bad.parse::<SandboxOff>().is_err(), "{bad}");
         }
+        let e = "1.3".parse::<SandboxOff>().expect_err("broad");
+        assert!(e.contains("too broad"), "{e}");
     }
 
     #[test]
@@ -769,7 +861,7 @@ mod tests {
             (
                 "plugin-sandbox-off",
                 PluginFile {
-                    sandbox_off: Some(vec!["1.2.3".parse().expect("arc")]),
+                    sandbox_off: Some(vec!["1.3.6.1.4.1.9".parse().expect("arc")]),
                     ..file()
                 },
             ),
@@ -845,7 +937,7 @@ mod tests {
         let mut s = PluginSettings::new(None);
         s.apply_file(
             PluginFile {
-                sandbox_off: Some(vec!["1.2.3".parse().expect("arc")]),
+                sandbox_off: Some(vec!["1.3.6.1.4.1.9".parse().expect("arc")]),
                 max_memory: Some(2 * gb),
                 ..file()
             },
@@ -889,6 +981,37 @@ mod tests {
         )
         .expect("tightening");
         assert_eq!(s.max_memory.value, gb / 2);
+    }
+
+    #[test]
+    fn a_path_with_a_tilde_is_refused() {
+        for f in [
+            PluginFile {
+                dir: Some("~/plugins".into()),
+                ..file()
+            },
+            PluginFile {
+                dev_tsa_roots: Some(vec!["r.der".into(), "~x/r.der".into()]),
+                ..file()
+            },
+        ] {
+            let e = PluginSettings::new(None)
+                .apply_file(f, Path::new("c.yml"), true, true)
+                .expect_err("tilde");
+            assert!(e.contains("doesn't expand ~"), "{e}");
+        }
+    }
+
+    #[test]
+    fn a_plugin_folder_with_plugins_off_is_refused() {
+        let e = PluginSettings::new(None)
+            .apply_args(PluginArgs {
+                no_config: true,
+                dir: Some("p".into()),
+                ..PluginArgs::default()
+            })
+            .expect_err("both");
+        assert!(e.contains("--plugin-dir does nothing"), "{e}");
     }
 
     #[test]
@@ -973,45 +1096,74 @@ mod tests {
             let mut s = PluginSettings::new(Some("p".into()));
             s.apply_args(a).expect("off");
             assert!(!s.enabled.value);
-            assert!(matches!(load(&s, &mut Vec::new()), Ok(None)));
+        }
+    }
+
+    fn step() -> TransformUse {
+        TransformUse {
+            id: "1.3.6.1.4.1.49974.1.0.1.2.99.1.1".parse().expect("oid"),
+            format_version: 1,
+            implementation: "x 1".into(),
         }
     }
 
     #[test]
-    fn a_missing_plugin_folder_is_no_plugins() {
+    fn with_no_plugin_folder_every_step_needs_a_plugin() {
         let d = tempfile::tempdir().expect("dir");
-        let s = PluginSettings::new(Some(d.path().join("none")));
-        assert!(matches!(load(&s, &mut Vec::new()), Ok(None)));
-        assert!(matches!(
-            load(&PluginSettings::new(None), &mut Vec::new()),
-            Ok(None)
-        ));
+        for s in [
+            PluginSettings::new(Some(d.path().join("none"))),
+            PluginSettings::new(None),
+        ] {
+            let mut p = Plugins::new(&s);
+            let e = p.check(&step(), Role::Codec).expect_err("none");
+            assert!(
+                e.to_string()
+                    .contains("needs a plugin: one that reads format 1"),
+                "{e}"
+            );
+            assert!(p.describe(&step()).ends_with(NO_PLUGIN));
+            assert!(p.undo(&step(), Role::Codec, &[], b"x", 1).is_err());
+        }
+        assert!(describe_off(&step()).ends_with("(plugins off)"));
     }
 
     #[test]
-    fn files_the_config_names_are_read_within_a_cap() {
+    fn a_plugin_folder_that_cant_be_used_stops_only_what_needs_a_plugin() {
         let d = tempfile::tempdir().expect("dir");
-        let missing = d.path().join("none.crl");
-        assert!(matches!(
-            read_named(&missing, "plugin-crls"),
-            Err(LoadError::Usage(m)) if m.contains("plugin-crls")
-        ));
-        let big = d.path().join("big.crl");
-        std::fs::write(
-            &big,
-            vec![0u8; usize::try_from(MAX_TRUST_FILE).expect("small") + 1],
-        )
-        .expect("write");
-        assert!(matches!(
-            read_named(&big, "plugin-crls"),
-            Err(LoadError::Usage(m)) if m.contains("more than")
-        ));
+        let file = d.path().join("plugins");
+        std::fs::write(&file, "not a folder").expect("write");
+        let mut p = Plugins::new(&PluginSettings::new(Some(file)));
+        let e = p.check(&step(), Role::Codec).expect_err("unusable");
+        assert!(e.to_string().contains("no plugins can be used"), "{e}");
+        // Looked for once: the second ask gives the same answer, one note.
+        assert!(p.check(&step(), Role::Codec).is_err());
+        let notes = p.notes();
+        assert_eq!(notes.borrow().len(), 1, "{:?}", notes.borrow());
+        assert!(notes.borrow()[0].contains("isn't a folder"));
+    }
+
+    #[test]
+    fn files_the_config_names_are_read_checked() {
+        let d = tempfile::tempdir().expect("dir");
+        let e = read_named(&d.path().join("none.crl"), "plugin-crls").expect_err("gone");
+        assert!(e.starts_with("plugin-crls: "), "{e}");
+        let mut s = PluginSettings::new(None);
+        s.crls.value = vec![d.path().join("none.crl")];
+        assert!(store(&s, &mut Vec::new()).is_err());
+    }
+
+    #[test]
+    fn a_refused_plugin_says_why() {
+        let e = missing(&step(), Some(&NotAvailable::Refused("bad\u{1b}[0m".into())));
+        let m = e.to_string();
+        assert!(m.contains("; bad\\u{1b}[0m"), "{m}");
+        assert!(!m.contains('\u{1b}'), "{m}");
     }
 
     #[test]
     fn lines_show_every_setting() {
         let mut s = PluginSettings::new(None);
-        s.sandbox_off.value = vec!["1.2.3".parse().expect("arc")];
+        s.sandbox_off.value = vec!["1.3.6.1.4.1.9".parse().expect("arc")];
         s.crls.value = vec!["a.crl".into(), "b.crl".into()];
         s.max_memory_ceiling.value = Some(1 << 30);
         s.time_per_mib_ceiling.value = Some(Duration::from_secs(5));
@@ -1019,7 +1171,7 @@ mod tests {
         for want in [
             "plugins: on (default)",
             "plugin-dir: none (default)",
-            "plugin-sandbox-off: 1.2.3 (default)",
+            "plugin-sandbox-off: 1.3.6.1.4.1.9 (default)",
             "plugin-crls: a.crl, b.crl",
             "plugin-max-memory-ceiling: 1GiB",
             "plugin-time-per-mib-ceiling: 5s",
