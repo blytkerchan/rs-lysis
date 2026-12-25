@@ -89,7 +89,7 @@ Feature: Plugins
     When I run lysis with "extract --no-plugins -C out p.lys"
     Then it fails with exit code 1
     And the error output mentions "needs a plugin"
-    When I run lysis with "list --no-plugins p.lys"
+    When I run lysis with "list --config home/.lysis/config.yml --plugin-dir elsewhere p.lys"
     Then the output lists "a.txt" with the codec "1.3.6.1.4.1.49974.1.0.1.2.99.1.1 format 1 (no plugin)"
 
   @plugins
@@ -99,14 +99,27 @@ Feature: Plugins
     And an archive "p.lys" holding "a.txt" made by the test plugin's codec
     When I run lysis with "extract -C out p.lys"
     Then it fails with exit code 1
-    And the error output mentions "lysis-test-plugin"
+    And the error output mentions "warning: ignored the plugin in"
+    And the error output mentions "accepts no plugin"
     And the error output mentions "needs a plugin"
 
   @plugins @unix
-  Scenario: A plugin folder others can write to isn't used
+  Scenario: A plugin folder others can write to stops only what needs a plugin
     Given the test plugin is installed and its roots are in the config file
     And other users can write to the plugin folder
-    And an archive "p.lys" holding "a.txt" made by the test plugin's codec
+    And a folder "in" holding "a.txt" with 2000 bytes of text and "b.bin" with 300 random bytes
+    When I run lysis with "create -o plain.lys in"
+    And I run lysis with "extract -C plain plain.lys"
+    Then it succeeds
+    Given an archive "p.lys" holding "a.txt" made by the test plugin's codec
     When I run lysis with "extract -C out p.lys"
-    Then it fails with exit code 2
+    Then it fails with exit code 1
     And the error output mentions "others can write"
+    And the error output mentions "no plugins can be used"
+
+  @plugins
+  Scenario: list says when plugins are off
+    Given the test plugin is installed and its roots are in the config file
+    And an archive "p.lys" holding "a.txt" made by the test plugin's codec
+    When I run lysis with "list --no-plugins p.lys"
+    Then the output lists "a.txt" with the codec "1.3.6.1.4.1.49974.1.0.1.2.99.1.1 format 1 (plugins off)"

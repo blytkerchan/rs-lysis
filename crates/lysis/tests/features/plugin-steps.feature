@@ -5,8 +5,9 @@ Feature: Plugin steps in the format
 
   The table counts across the chain of manifests: an index counts from the
   first manifest's first entry, and each manifest lists only the entries it
-  adds. This version runs no plugins yet, so it refuses every plugin step,
-  after checking that the archive names it correctly.
+  adds. A reader without plugins refuses every plugin step, after checking
+  that the archive names it correctly; a reader with plugins undoes it and
+  checks what each plugin gives back.
 
   Scenario: An archive written today names no plugin steps
     Given an archive written with "a.txt" holding 65536 bytes of repeated text
@@ -282,3 +283,32 @@ Feature: Plugin steps in the format
       | longer  | message                          |
       | longer  | add up to less than its size     |
       | shorter | add up to more than its size     |
+
+  Scenario: A plugin a content needs is missing before any other plugin runs
+    Given a crafted archive
+    And its table lists the plugin step "1.3.6.1.4.1.49974.1.0.1.2.2.1.1" in format 1 by "lysis-openzl 0.1.0"
+    And its table lists the plugin step "1.3.6.1.4.1.49974.1.0.1.2.1.2.1" in format 1 by "lysis-preflate 0.1.0"
+    And its "a.txt" is a blob made by plugin step 0
+    And that content is also prepped by plugin step 1
+    And the reader has plugins for codecs only
+    Then extracting "a.txt" fails, saying "no plugin reads 1.3.6.1.4.1.49974.1.0.1.2.1.2.1"
+    And the plugins were asked nothing
+
+  Scenario: A content of several parts mixes plugin and built-in parts
+    Given a crafted archive
+    And its table lists the plugin step "1.3.6.1.4.1.49974.1.0.1.2.2.1.1" in format 1 by "lysis-openzl 0.1.0"
+    And its "a.txt" is a blob made by plugin step 0
+    And that content goes on with a stored part holding "plain"
+    And that content uses its first part again
+    And the reader has plugins that undo every step faithfully
+    Then extracting "a.txt" gives "the bytes of a.txtplainthe bytes of a.txt"
+    And the plugins were asked 2 times
+    And verifying the archive with the plugins succeeds
+
+  Scenario: An empty file can have a plugin prep step
+    Given a crafted archive
+    And its table lists the plugin step "1.3.6.1.4.1.49974.1.0.1.2.1.2.1" in format 1 by "lysis-preflate 0.1.0"
+    And its "empty" is an empty stored blob prepped by plugin step 0
+    And the reader has plugins that undo every step faithfully
+    Then extracting "empty" gives ""
+    And the plugins were asked to undo "1.3.6.1.4.1.49974.1.0.1.2.1.2.1" format 1 as "a prep step" into 0 octets

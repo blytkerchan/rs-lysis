@@ -44,6 +44,8 @@ enum Fake {
     Faithful,
     Wrong,
     Short,
+    /// Undoes nothing that is a prep step: no plugin for it.
+    NoPrep,
     Fail(String),
 }
 
@@ -80,7 +82,18 @@ impl lysis::archive::PluginSteps for FakePlugins {
                 Ok(v)
             }
             Fake::Short => Ok(input[..input.len() - 1].to_vec()),
+            Fake::NoPrep => Ok(input.to_vec()),
             Fake::Fail(m) => Err(lysis::Error::Plugin(m.clone())),
+        }
+    }
+
+    fn check(&mut self, step: &TransformUse, role: lysis::steps::Role) -> lysis::Result<()> {
+        match (&self.fake, role) {
+            (Fake::NoPrep, lysis::steps::Role::Prep) => Err(lysis::Error::NeedsPlugin(format!(
+                "no plugin reads {}",
+                step.id
+            ))),
+            _ => Ok(()),
         }
     }
 }
@@ -106,6 +119,19 @@ struct CraftedFile {
     prepped_size: Option<u64>,
     /// How much more (or less) the content says it holds than it does.
     size_off: i64,
+    /// Parts after the first: each one's bytes and codec.
+    extra: Vec<(Vec<u8>, CodecInfo)>,
+}
+
+impl CraftedFile {
+    /// What the file holds: its first part's bytes and the rest's.
+    fn whole(&self) -> Vec<u8> {
+        let mut v = self.data.clone();
+        for (d, _) in &self.extra {
+            v.extend(d);
+        }
+        v
+    }
 }
 
 /// A reader that counts the bytes it hands out.
@@ -895,6 +921,11 @@ fn plugins_wrong(world: &mut LibWorld) {
     fake(world, Fake::Wrong);
 }
 
+#[given("the reader has plugins for codecs only")]
+fn plugins_no_prep(world: &mut LibWorld) {
+    fake(world, Fake::NoPrep);
+}
+
 #[given("the reader has plugins that drop the last octet of what they undo")]
 fn plugins_short(world: &mut LibWorld) {
     fake(world, Fake::Short);
@@ -1312,27 +1343,39 @@ fn craft(world: &mut LibWorld) {
             }
             Some(a) => ContainerWriter::append(Cursor::new(a)).expect("append"),
         };
+        let mut written: Vec<Digest> = Vec::new();
         for f in &g.files {
-            let key = Digest::of(w.hash(), &f.data);
-            w.write_blob(
-                key.clone(),
-                f.codec.clone(),
-                f.data.len() as u64,
-                &mut Cursor::new(&f.data),
-            )
-            .expect("blob");
+            let whole = f.whole();
+            let original = Digest::of(w.hash(), &whole);
+            let mut keys = Vec::new();
+            for (data, codec) in
+                std::iter::once((&f.data, &f.codec)).chain(f.extra.iter().map(|(d, c)| (d, c)))
+            {
+                let key = Digest::of(w.hash(), data);
+                if !written.contains(&key) {
+                    w.write_blob(
+                        key.clone(),
+                        codec.clone(),
+                        data.len() as u64,
+                        &mut Cursor::new(data),
+                    )
+                    .expect("blob");
+                    written.push(key.clone());
+                }
+                keys.push(key);
+            }
             w.add_content(Content {
-                original_digest: key.clone(),
-                original_size: f.data.len() as u64,
+                original_digest: original.clone(),
+                original_size: whole.len() as u64,
                 prep: vec![],
-                parts: vec![key.clone()],
+                parts: keys,
                 restored_digest: None,
                 prepped_size: None,
             })
             .expect("content");
             w.add_file(FileEntry {
                 path: f.path.clone(),
-                content: key,
+                content: original,
                 modified: None,
                 mode: None,
             })
@@ -1352,7 +1395,7 @@ fn craft(world: &mut LibWorld) {
         let mut m: Manifest = r.manifest().clone();
         m.transforms_used.clone_from(&g.table);
         for f in &g.files {
-            let key = Digest::of(hash, &f.data);
+            let key = Digest::of(hash, &f.whole());
             let c = m
                 .contents
                 .iter_mut()
@@ -1387,6 +1430,7 @@ fn add_crafted(world: &mut LibWorld, path: String, data: &[u8], codec: CodecInfo
         prep: vec![],
         prepped_size: None,
         size_off: 0,
+        extra: vec![],
     });
     craft(world);
 }
@@ -1622,6 +1666,42 @@ fn content_also_builtin(world: &mut LibWorld, value: u32) {
     }];
     f.prepped_size = Some(size);
     craft(world);
+}
+
+#[given(expr = "that content goes on with a stored part holding {string}")]
+fn content_more_parts(world: &mut LibWorld, data: String) {
+    crafted_file(world)
+        .extra
+        .push((data.into_bytes(), stored()));
+    craft(world);
+}
+
+#[given("that content uses its first part again")]
+fn content_part_again(world: &mut LibWorld) {
+    let f = crafted_file(world);
+    f.extra.push((f.data.clone(), f.codec.clone()));
+    craft(world);
+}
+
+#[given(expr = "that content is also prepped by plugin step {int}")]
+fn content_also_plugin_prep(world: &mut LibWorld, index: u64) {
+    let f = crafted_file(world);
+    let size = f.data.len() as u64;
+    f.prep = vec![PrepStep {
+        kind: StepId::Plugin(index),
+        implementation: None,
+        reversible: true,
+        output_size: size,
+        params: None,
+    }];
+    f.prepped_size = Some(size);
+    craft(world);
+}
+
+#[given(expr = "its {string} is an empty stored blob prepped by plugin step {int}")]
+fn crafted_empty_prepped(world: &mut LibWorld, path: String, index: u64) {
+    add_crafted(world, path, &[], stored());
+    content_also_plugin_prep(world, index);
 }
 
 #[given(expr = "that content is prepped again by plugin step {int}")]

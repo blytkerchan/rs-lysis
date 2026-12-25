@@ -82,3 +82,40 @@ fn with_landlock_a_plugin_runs_no_other_program() {
         expect("exec-path", true, "denied EACCES");
     }
 }
+
+/// Whether the process `pid` is gone (or only a zombie waiting for init).
+fn gone(pid: &str) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat")).map_or(true, |s| {
+        s.rsplit(')')
+            .next()
+            .is_some_and(|r| r.trim_start().starts_with('Z'))
+    })
+}
+
+#[test]
+fn a_plugin_dies_with_the_lysis_that_started_it() {
+    // The probe, as a stand-in for lysis, starts a sandboxed copy of itself
+    // that would sleep forever, prints its process id and exits without
+    // stopping it, as a lysis that is killed would.
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_lysis-sandbox-probe"))
+        .arg("orphan-parent")
+        .output()
+        .expect("run");
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    if text == "skipped" {
+        eprintln!("skipped: build for x86_64-unknown-linux-musl to run this test");
+        return;
+    }
+    let pid = text
+        .strip_prefix("child ")
+        .expect("the child's id")
+        .to_owned();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !gone(&pid) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "plugin {pid} outlived its host"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
