@@ -19,9 +19,10 @@ use std::io::{BufReader, Write};
 use std::path::{Path, PathBuf};
 
 use clap::{Parser, Subcommand};
-use lysis::archive::{ArchiveReader, ArchiveWriter, Outcome};
-use lysis::format::StepId;
+use lysis::archive::{ArchiveReader, ArchiveWriter, Outcome, PrepOutcome};
+use lysis::format::{StepId, TransformUse};
 use lysis::steps::Role;
+use lysis_plugin::error::escape;
 
 use lysis::files::{self, ExtractOptions};
 
@@ -205,6 +206,93 @@ fn create(
             "nothing to archive: no regular files under those paths",
         ));
     }
+    // A plugin named for writing must be there before anything is written.
+    let mut prep = (s.plugins.enabled.value && !s.plugins.write_with.value.is_empty())
+        .then(|| Plugins::new(&s.plugins));
+    let notes = prep.as_ref().map(Plugins::notes);
+    if let Some(p) = prep.as_mut()
+        && let Err(e) = p.check_writing()
+    {
+        say_notes(&notes, err)?;
+        return Err(failed(e));
+    }
+    let prepping = prep.is_some();
+    let written = write_archive(s, output, &found.files, prep);
+    say_notes(&notes, err)?;
+    let (size, report) = written?;
+    let mut needs: Vec<TransformUse> = Vec::new();
+    let mut prepped = 0usize;
+    for f in &report.files {
+        let Outcome::Written { prep: Some(p), .. } = &f.outcome else {
+            continue;
+        };
+        match &p.outcome {
+            PrepOutcome::Won { .. } => {
+                prepped += 1;
+                if let Some(step) = &p.step
+                    && !needs.contains(step)
+                {
+                    needs.push(step.clone());
+                }
+            }
+            PrepOutcome::NotUsed(why) => {
+                writeln!(
+                    err,
+                    "lysis: note: {}: not prepped: {}",
+                    f.path,
+                    escape(why.as_bytes())
+                )
+                .map_err(failed)?;
+            }
+            PrepOutcome::Lost { .. } => {}
+        }
+    }
+    let written = report
+        .files
+        .iter()
+        .filter(|f| matches!(f.outcome, Outcome::Written { .. }))
+        .count();
+    let bytes: u64 = report.files.iter().map(|f| f.size).sum();
+    let prepped = if prepping {
+        format!(", {prepped} prepped by a plugin")
+    } else {
+        String::new()
+    };
+    writeln!(
+        out,
+        "{}: {} files, {written} compressed{prepped}, {} already in the archive; {bytes} bytes in, {size} bytes written",
+        output.display(),
+        report.files.len(),
+        report.files.len() - written,
+    )
+    .map_err(failed)?;
+    for step in &needs {
+        writeln!(out, "reading this archive needs {}", need_line(step)).map_err(failed)?;
+    }
+    if !found.skipped.is_empty() {
+        writeln!(out, "skipped {} paths (see above)", found.skipped.len()).map_err(failed)?;
+    }
+    Ok(())
+}
+
+/// A plugin step an archive needs, as create and list name it.
+fn need_line(step: &TransformUse) -> String {
+    format!(
+        "the plugin step {} format {} ({})",
+        step.id,
+        step.format_version,
+        escape(step.implementation.as_bytes())
+    )
+}
+
+/// Write the archive at `output` from `files`, prepping them with `prep`
+/// when it is given, and return its size and the writer's report.
+fn write_archive(
+    s: &Settings,
+    output: &Path,
+    files: &[files::SourceFile],
+    prep: Option<Plugins>,
+) -> Result<(u64, lysis::archive::Report), Stop> {
     let folder = match output.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
@@ -212,7 +300,10 @@ fn create(
     let tmp = tempfile::NamedTempFile::new_in(folder)
         .map_err(|e| failed(format!("{}: {e}", folder.display())))?;
     let mut writer = ArchiveWriter::create(tmp, s.options()).map_err(failed)?;
-    for f in &found.files {
+    if let Some(p) = prep {
+        writer.set_prep_plugins(Box::new(p));
+    }
+    for f in files {
         writer
             .add_file(&f.archive_path, &f.path, f.meta)
             .map_err(|e| failed(format!("{}: {e}", f.path.display())))?;
@@ -222,24 +313,7 @@ fn create(
     let size = tmp.as_file().metadata().map_err(failed)?.len();
     tmp.persist_noclobber(output)
         .map_err(|e| failed(format!("{}: {}", output.display(), e.error)))?;
-    let written = report
-        .files
-        .iter()
-        .filter(|f| matches!(f.outcome, Outcome::Written { .. }))
-        .count();
-    let bytes: u64 = report.files.iter().map(|f| f.size).sum();
-    writeln!(
-        out,
-        "{}: {} files, {written} compressed, {} already in the archive; {bytes} bytes in, {size} bytes written",
-        output.display(),
-        report.files.len(),
-        report.files.len() - written,
-    )
-    .map_err(failed)?;
-    if !found.skipped.is_empty() {
-        writeln!(out, "skipped {} paths (see above)", found.skipped.len()).map_err(failed)?;
-    }
-    Ok(())
+    Ok((size, report))
 }
 
 fn open(s: &Settings, archive: &Path) -> Result<ArchiveReader<BufReader<File>>, Stop> {
@@ -333,7 +407,18 @@ fn list(s: &Settings, archive: &Path, out: &mut dyn Write, err: &mut dyn Write) 
     let notes = installed.as_ref().map(Plugins::notes);
     let listed = list_entries(&mut r, &mut installed, out);
     say_notes(&notes, err)?;
-    listed
+    listed?;
+    // An archive a plugin helped write says so, since a reader without
+    // that plugin can't read those files.
+    for step in r.plugin_steps().map_err(failed)? {
+        writeln!(
+            err,
+            "lysis: note: reading this archive needs {}",
+            need_line(&step)
+        )
+        .map_err(failed)?;
+    }
+    Ok(())
 }
 
 fn list_entries(

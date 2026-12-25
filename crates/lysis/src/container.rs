@@ -1125,6 +1125,8 @@ struct WriterState {
     /// For an append, what the reader knew of the archive (its lists moved
     /// into the maps above), to resolve the plugin steps of what it reuses.
     prior: Option<Box<ReaderState>>,
+    /// The plugin steps this manifest adds to the chain's table.
+    new_steps: Vec<TransformUse>,
 }
 
 impl WriterState {
@@ -1160,6 +1162,7 @@ impl WriterState {
             failed: false,
             max_manifest: MAX_MANIFEST_RECORD,
             prior: None,
+            new_steps: Vec::new(),
         })
     }
 
@@ -1299,8 +1302,9 @@ impl WriterState {
             blobs: self.blobs.into_values().collect(),
             contents: self.contents.into_values().collect(),
             files: self.files.into_values().collect(),
-            // This version writes no plugin steps, so an append adds none.
-            transforms_used: None,
+            // Only the steps this manifest adds: an index counts across the
+            // chain.
+            transforms_used: (!self.new_steps.is_empty()).then_some(self.new_steps),
             previous_digest: self.previous_digest,
         };
         let rec = encode_record(RecordKind::Manifest, &manifest)?;
@@ -1339,6 +1343,7 @@ impl WriterState {
             failed: false,
             max_manifest: MAX_MANIFEST_RECORD,
             prior: Some(Box::new(reader)),
+            new_steps: Vec::new(),
         }
     }
 
@@ -1351,6 +1356,36 @@ impl WriterState {
         let r = self.resolve_reuse(inner, key, content);
         inner.seek(SeekFrom::Start(pos))?;
         r
+    }
+
+    /// The index of `step` in the chain's table: its entry if the chain or
+    /// this manifest lists it already, otherwise a new entry in this
+    /// manifest. Leaves `inner` where it was.
+    fn step_index(&mut self, inner: &mut dyn ReadSeek, step: &TransformUse) -> Result<u64> {
+        self.usable()?;
+        crate::steps::check_table(Some(std::slice::from_ref(step)))
+            .map_err(|e| Error::Usage(format!("a plugin step a writer can't record: {e}")))?;
+        let pos = inner.stream_position()?;
+        let old = match self.prior.as_mut() {
+            Some(prior) => prior.chain_table(inner).map(<[TransformUse]>::to_vec),
+            None => Ok(Vec::new()),
+        };
+        inner.seek(SeekFrom::Start(pos))?;
+        let old = old?;
+        if let Some(i) = old.iter().position(|t| t == step) {
+            return Ok(i as u64);
+        }
+        let before = old.len() as u64;
+        if let Some(i) = self.new_steps.iter().position(|t| t == step) {
+            return Ok(before + i as u64);
+        }
+        let count = before + self.new_steps.len() as u64 + 1;
+        crate::steps::check_count(
+            count,
+            crate::limits::ReaderLimits::default().max_plugin_steps,
+        )?;
+        self.new_steps.push(step.clone());
+        Ok(count - 1)
     }
 
     fn resolve_reuse(
@@ -1377,15 +1412,20 @@ impl WriterState {
         } else {
             (Vec::new(), vec![key.clone()])
         };
+        // The chain's table, then the steps this manifest adds: a content
+        // written earlier in this run may use those.
         let Some(prior) = self.prior.as_mut() else {
-            // A new archive has no table, so every index it holds dangles.
-            return match prep.first() {
-                Some(&i) => resolve(&[], i, Role::Prep).map(|_| ()),
-                None => Ok(()),
-            };
+            for i in prep {
+                resolve(&self.new_steps, i, Role::Prep)?;
+            }
+            return Ok(());
         };
-        for i in prep {
-            resolve(prior.chain_table(inner)?, i, Role::Prep)?;
+        if !prep.is_empty() {
+            let mut table = prior.chain_table(inner)?.to_vec();
+            table.extend(self.new_steps.iter().cloned());
+            for i in prep {
+                resolve(&table, i, Role::Prep)?;
+            }
         }
         for part in &parts {
             if prior.blob_index.contains_key(&part.der_key())
@@ -1511,6 +1551,16 @@ impl<F: Read + Write + Seek> ContainerWriter<F> {
     /// match, or if the archive can't be read.
     pub fn check_reuse(&mut self, key: &Digest, content: bool) -> Result<()> {
         self.state.check_reuse(&mut self.out, key, content)
+    }
+
+    /// The index a blob or content uses for the plugin step `step`: its
+    /// entry in the chain's table, or a new entry in this manifest's.
+    ///
+    /// # Errors
+    /// [`Error::Usage`] for a step a reader would refuse, [`Error::Limit`]
+    /// past the default `max-plugin-steps`, or if the archive can't be read.
+    pub fn step_index(&mut self, step: &TransformUse) -> Result<u64> {
+        self.state.step_index(&mut self.out, step)
     }
 }
 
