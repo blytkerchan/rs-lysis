@@ -56,9 +56,10 @@ pub use winproc::{Child, Command, PROFILE, command};
 /// Remove what Lysis's sandbox left on the system, if anything: on
 /// Windows, the shared AppContainer profile (`Vlinder.Lysis.Plugin`) an
 /// earlier build made, and every per-start profile whose run of Lysis is
-/// gone (killed before it could remove its own; each start's first also
-/// sweeps them). A profile whose run still goes on, or can't be told, is
-/// kept. Elsewhere there is nothing.
+/// gone (killed before it could remove its own; each run's first
+/// sandboxed start also sweeps them, once, so a long-lived host calls this
+/// to sweep again). A profile whose run still goes on, or can't be told,
+/// is kept. Elsewhere there is nothing.
 ///
 /// # Errors
 /// When there is something and it can't be removed.

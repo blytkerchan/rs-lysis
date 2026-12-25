@@ -36,9 +36,9 @@ use std::process::ExitStatus;
 use std::ptr;
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_FILE_NOT_FOUND,
-    ERROR_INVALID_PARAMETER, ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, FILETIME, GENERIC_EXECUTE,
-    GENERIC_READ, GetLastError, HANDLE, LocalFree, STILL_ACTIVE, WAIT_FAILED, WAIT_OBJECT_0,
+    DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA,
+    ERROR_NO_MORE_ITEMS, FILETIME, GENERIC_EXECUTE, GENERIC_READ, GetLastError, HANDLE, LocalFree,
+    WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::Authorization::{
     EXPLICIT_ACCESS_W, GRANT_ACCESS, GetNamedSecurityInfoW, NO_MULTIPLE_TRUSTEE, SE_FILE_OBJECT,
@@ -63,8 +63,8 @@ use windows_sys::Win32::System::JobObjects::{
     TerminateJobObject,
 };
 use windows_sys::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, KEY_READ, RRF_RT_REG_SZ, RegCloseKey, RegEnumKeyExW, RegGetValueW,
-    RegOpenKeyExW,
+    HKEY, HKEY_CURRENT_USER_LOCAL_SETTINGS, KEY_READ, RRF_RT_REG_SZ, RegCloseKey, RegEnumKeyExW,
+    RegGetValueW, RegOpenKeyExW,
 };
 use windows_sys::Win32::System::Threading::{
     CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DETACHED_PROCESS, DeleteProcThreadAttributeList,
@@ -75,7 +75,7 @@ use windows_sys::Win32::System::Threading::{
     UpdateProcThreadAttribute, WaitForSingleObject,
 };
 
-use crate::profile_name::{Owner, ProfileName};
+use crate::profile_name::{Look, Owner, ProfileName};
 use crate::{Program, Sandbox};
 
 /// The name every plugin's AppContainer starts with, and the shared
@@ -150,35 +150,32 @@ fn created_of(process: HANDLE) -> io::Result<u64> {
 /// Whether the run of Lysis with process id `pid`, created at `created`,
 /// still runs.
 fn owner(pid: u32, created: u64) -> Owner {
-    // SAFETY: no pointers; the handle, if any, is closed below.
-    let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
-    if h.is_null() {
+    // SAFETY: no pointers.
+    let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, 0, pid) };
+    let look = if h.is_null() {
         // SAFETY: no arguments.
-        return if unsafe { GetLastError() } == ERROR_INVALID_PARAMETER {
-            Owner::Gone
-        } else {
-            Owner::Unknown
+        Look::OpenFailed(unsafe { GetLastError() })
+    } else {
+        // SAFETY: a handle OpenProcess just gave us, closed once, by this.
+        let h = unsafe { OwnedHandle::from_raw_handle(h) };
+        // SAFETY: our open handle; a zero wait only looks.
+        let ended = match unsafe { WaitForSingleObject(h.as_raw_handle(), 0) } {
+            WAIT_OBJECT_0 => Some(true),
+            WAIT_TIMEOUT => Some(false),
+            _ => None,
         };
-    }
-    let mut code = 0u32;
-    let state = match created_of(h) {
-        Err(_) => Owner::Unknown,
-        Ok(t) if t != created => Owner::Gone,
-        // SAFETY: our handle and an out pointer of ours.
-        Ok(_) if unsafe { GetExitCodeProcess(h, &raw mut code) } == 0 => Owner::Unknown,
-        // An exit code of 259 (STILL_ACTIVE) can't be told from running:
-        // kept.
-        Ok(_) if code == STILL_ACTIVE.cast_unsigned() => Owner::Running,
-        Ok(_) => Owner::Gone,
+        Look::Opened {
+            created: created_of(h.as_raw_handle()).ok(),
+            ended,
+        }
     };
-    // SAFETY: our handle, closed once.
-    unsafe { CloseHandle(h) };
-    state
+    Owner::of(look, created)
 }
 
 /// Where Windows maps each AppContainer profile of the current user to its
-/// name (its moniker).
-const MAPPINGS: &str = r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppContainer\Mappings";
+/// name (its moniker), under the user's local settings
+/// (`HKEY_CURRENT_USER\Software\Classes\Local Settings` is the same key).
+const MAPPINGS: &str = r"Software\Microsoft\Windows\CurrentVersion\AppContainer\Mappings";
 
 /// A registry key of ours, closed when dropped.
 struct Key(HKEY);
@@ -195,7 +192,15 @@ fn monikers() -> io::Result<Vec<String>> {
     let path = wide(OsStr::new(MAPPINGS));
     let mut raw: HKEY = ptr::null_mut();
     // SAFETY: a NUL-terminated path and an out pointer of ours.
-    let e = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, path.as_ptr(), 0, KEY_READ, &raw mut raw) };
+    let e = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER_LOCAL_SETTINGS,
+            path.as_ptr(),
+            0,
+            KEY_READ,
+            &raw mut raw,
+        )
+    };
     if e == ERROR_FILE_NOT_FOUND {
         return Ok(Vec::new());
     } else if e != 0 {
@@ -1051,8 +1056,37 @@ mod tests {
         )
     }
 
-    fn profiles() -> Vec<String> {
-        monikers().expect("list profiles")
+    /// The tests that make, sweep or remove profiles run one at a time:
+    /// they share the user's profiles, and a listing misses an entry that
+    /// another test removes meanwhile.
+    static PROFILES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn serial() -> std::sync::MutexGuard<'static, ()> {
+        PROFILES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Whether a profile of this name is listed. Windows may keep names
+    /// in lower case.
+    fn listed(name: &str) -> bool {
+        monikers()
+            .expect("list profiles")
+            .iter()
+            .any(|m| m.eq_ignore_ascii_case(name))
+    }
+
+    /// What the listing holds, for a failed assertion.
+    fn listing() -> String {
+        let all = monikers().expect("list profiles");
+        let ours: Vec<&String> = all
+            .iter()
+            .filter(|m| m.to_ascii_lowercase().contains("lysis"))
+            .collect();
+        format!(
+            "{} profiles listed; those naming lysis: {ours:?}",
+            all.len()
+        )
     }
 
     /// Make a profile named `name`, as a start would.
@@ -1075,6 +1109,7 @@ mod tests {
         drop(Sid(sid));
     }
 
+    /// Best effort: it may be gone already.
     fn delete(name: &str) {
         let name = wide(OsStr::new(name));
         // SAFETY: a NUL-terminated string of ours.
@@ -1083,6 +1118,7 @@ mod tests {
 
     #[test]
     fn each_start_gets_a_profile_of_its_own_named_for_its_run_and_removed_after() {
+        let _serial = serial();
         let (a, b) = (container().expect("a"), container().expect("b"));
         let name = |p: &Profile| String::from_utf16(&p.name[..p.name.len() - 1]).expect("utf-16");
         let (na, nb) = (name(&a), name(&b));
@@ -1091,14 +1127,14 @@ mod tests {
         for n in [&na, &nb] {
             let parsed = ProfileName::parse(n).expect("ours");
             assert_eq!((parsed.pid, parsed.created), (pid, created), "{n}");
-            assert!(profiles().contains(n), "{n} isn't listed");
+            assert!(listed(n), "{n} isn't listed: {}", listing());
         }
         drop(a);
         drop(b);
-        let left = profiles();
         assert!(
-            !left.contains(&na) && !left.contains(&nb),
-            "a profile was left"
+            !listed(&na) && !listed(&nb),
+            "a profile was left: {}",
+            listing()
         );
     }
 
@@ -1112,14 +1148,18 @@ mod tests {
         let created = created_of(child.as_raw_handle()).expect("times");
         let (pid, mine) = me();
         assert_eq!(owner(pid, mine), Owner::Running);
-        assert_eq!(owner(child.id(), created), Owner::Gone, "an exited run");
         assert_eq!(owner(pid, mine - 1), Owner::Gone, "a process id used again");
-        // System Idle Process: no access to it, so it can't be told.
-        assert_eq!(owner(0, 0), Owner::Unknown);
+        // While a handle holds the ended process its id stays taken; once
+        // that is closed, the id is free (or someone else's).
+        assert_eq!(owner(child.id(), created), Owner::Gone, "an ended run");
+        let id = child.id();
+        drop(child);
+        assert_eq!(owner(id, created), Owner::Gone, "a run whose id is free");
     }
 
     #[test]
     fn only_profiles_whose_run_is_gone_are_swept() {
+        let _serial = serial();
         let mut child = std::process::Command::new("cmd.exe")
             .args(["/D", "/C", "exit 0"])
             .spawn()
@@ -1131,6 +1171,7 @@ mod tests {
             unique: 0x7e57_0000_0000_0001,
         }
         .to_string();
+        drop(child);
         let (pid, created) = me();
         let live = ProfileName {
             pid,
@@ -1140,23 +1181,16 @@ mod tests {
         .to_string();
         let other = format!("{PROFILE}.test-not-ours");
         for n in [&dead, &live, &other] {
+            // One that a failed earlier run left would make `make` fail.
+            delete(n);
             make(n);
+            assert!(listed(n), "{n} isn't listed: {}", listing());
         }
         let removed = sweep_profiles().expect("sweep");
-        let left = profiles();
-        assert!(removed >= 1);
-        assert!(
-            !left.contains(&dead),
-            "a profile whose run is gone was kept"
-        );
-        assert!(
-            left.contains(&live),
-            "a profile whose run is running was removed"
-        );
-        assert!(
-            left.contains(&other),
-            "a name Lysis doesn't make was removed"
-        );
+        assert!(removed >= 1, "{removed}");
+        assert!(!listed(&dead), "a profile whose run is gone was kept");
+        assert!(listed(&live), "a profile whose run is running was removed");
+        assert!(listed(&other), "a name Lysis doesn't make was removed");
         for n in [&live, &other] {
             delete(n);
         }
@@ -1164,6 +1198,7 @@ mod tests {
 
     #[test]
     fn removing_a_missing_profile_is_no_error() {
+        let _serial = serial();
         // Whether or not an earlier build left one: the second call
         // certainly finds none.
         remove_profile().expect("remove");

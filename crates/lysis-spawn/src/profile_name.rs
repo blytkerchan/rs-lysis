@@ -48,17 +48,28 @@ fn hex(s: &str, min: usize, max: usize) -> Option<u64> {
 }
 
 impl ProfileName {
-    /// The name `s` if it is exactly one this module makes, else `None`:
-    /// nothing else is ever swept.
+    /// The name `s` if it is one this module makes, else `None`: nothing
+    /// else is ever swept. Windows compares profile names without regard to
+    /// case and may store them in lower case, so the prefix is matched so
+    /// too; the rest is lower-case hex, as made.
     #[must_use]
     pub fn parse(s: &str) -> Option<Self> {
-        let mut parts = s.strip_prefix(PREFIX)?.split('.');
+        let n = PREFIX.len();
+        if !s.get(..n)?.eq_ignore_ascii_case(PREFIX) {
+            return None;
+        }
+        let mut parts = s[n..].split('.');
         let (pid, created, unique) = (parts.next()?, parts.next()?, parts.next()?);
         if parts.next().is_some() || (pid.len() > 1 && pid.starts_with('0')) {
             return None;
         }
+        let pid = u32::try_from(hex(pid, 1, 8)?).ok()?;
+        // The System Idle Process and System: never a run of Lysis.
+        if pid == 0 || pid == 4 {
+            return None;
+        }
         Some(Self {
-            pid: u32::try_from(hex(pid, 1, 8)?).ok()?,
+            pid,
             created: hex(created, 16, 16)?,
             unique: hex(unique, 16, 16)?,
         })
@@ -77,7 +88,48 @@ pub enum Owner {
     Unknown,
 }
 
+/// What looking at a profile's owner found, for [`Owner::of`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Look {
+    /// Opening the process failed with this Win32 error.
+    OpenFailed(u32),
+    /// It opened; its creation time, if it could be read, and whether it
+    /// has ended (signalled), if the wait could tell.
+    Opened {
+        /// Its creation time.
+        created: Option<u64>,
+        /// Whether it has ended.
+        ended: Option<bool>,
+    },
+}
+
+/// `ERROR_INVALID_PARAMETER`: no process has that id.
+const NO_SUCH_PROCESS: u32 = 87;
+
 impl Owner {
+    /// The owner a look found, for a profile made by the run created at
+    /// `created`. A process id that is free, or now belongs to a process
+    /// created at another time, or a process that has ended (by then its
+    /// handles, the job's among them, are closed, so its plugin is being
+    /// killed), is gone; anything that can't be told is kept.
+    #[must_use]
+    pub const fn of(look: Look, created: u64) -> Self {
+        match look {
+            Look::OpenFailed(NO_SUCH_PROCESS) => Self::Gone,
+            Look::OpenFailed(_) => Self::Unknown,
+            Look::Opened {
+                created: Some(t), ..
+            } if t != created => Self::Gone,
+            Look::Opened { created: None, .. } | Look::Opened { ended: None, .. } => Self::Unknown,
+            Look::Opened {
+                ended: Some(true), ..
+            } => Self::Gone,
+            Look::Opened {
+                ended: Some(false), ..
+            } => Self::Running,
+        }
+    }
+
     /// Whether the profile may be removed.
     #[must_use]
     pub const fn orphans(self) -> bool {
