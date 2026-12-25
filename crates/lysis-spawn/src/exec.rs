@@ -52,8 +52,10 @@ fn cloexec_each() {
         rlim_max: 0,
     };
     // SAFETY: `getrlimit` writes the limit to `lim`, which is ours.
+    // The hard limit: a descriptor opened before the soft limit was lowered
+    // can sit above it.
     let max = if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut lim) } == 0 {
-        lim.rlim_cur
+        lim.rlim_max
     } else {
         1 << 16
     };
@@ -143,7 +145,7 @@ mod linux {
     }
 
     /// The system calls a sandboxed plugin may make whatever their
-    /// arguments: memory, threads' waiting, signals to itself, time,
+    /// arguments: memory, threads' waiting, its own signal handling, time,
     /// randomness, and reading and writing the descriptors it has.
     const ALLOWED: &[libc::c_long] = &[
         libc::SYS_read,
@@ -152,7 +154,6 @@ mod linux {
         libc::SYS_writev,
         libc::SYS_close,
         libc::SYS_fstat,
-        libc::SYS_fcntl,
         libc::SYS_ppoll,
         libc::SYS_brk,
         libc::SYS_mmap,
@@ -160,7 +161,6 @@ mod linux {
         libc::SYS_mremap,
         libc::SYS_mprotect,
         libc::SYS_madvise,
-        libc::SYS_membarrier,
         libc::SYS_futex,
         libc::SYS_rt_sigaction,
         libc::SYS_rt_sigprocmask,
@@ -173,7 +173,6 @@ mod linux {
         libc::SYS_nanosleep,
         libc::SYS_gettimeofday,
         libc::SYS_sched_yield,
-        libc::SYS_sched_getaffinity,
         libc::SYS_getpid,
         libc::SYS_gettid,
         libc::SYS_set_tid_address,
@@ -196,10 +195,17 @@ mod linux {
     }
 
     /// The seccomp filter: [`ALLOWED`], and with conditions a thread (never
-    /// a process), reading its own limits (never setting them), naming a
-    /// thread, and running the sealed copy at `memfd`. Everything else
-    /// fails with `ENOSYS`, so a program that can do without a call falls
-    /// back as it would on an older kernel.
+    /// a process), reading its own limits and CPUs (never another
+    /// process's, never setting them), naming a thread, a few `fcntl`
+    /// commands (never one that makes the kernel signal a process, such as
+    /// `F_SETOWN` with `O_ASYNC`), and running the sealed copy at `memfd`.
+    /// Everything else fails with `ENOSYS`, so a program that can do
+    /// without a call falls back as it would on an older kernel.
+    ///
+    /// The filter can't read the path `execveat` is given, and an absolute
+    /// path ignores the descriptor: so where Landlock is missing, a plugin
+    /// could start another program on the system by its path (still under
+    /// this filter, its limits and `no_new_privs`). Landlock refuses that.
     fn filter(memfd: RawFd) -> io::Result<BpfProgram> {
         let arch = ARCH.ok_or_else(no_sandbox)?;
         let mut rules: BTreeMap<i64, Vec<SeccompRule>> =
@@ -209,9 +215,34 @@ mod linux {
             libc::SYS_clone,
             rule(vec![cond(0, Len::Qword, Op::MaskedEq(thread), thread)?])?,
         );
+        // Its own limits only (pid 0), and only reading them.
         rules.insert(
             libc::SYS_prlimit64,
-            rule(vec![cond(2, Len::Qword, Op::Eq, 0)?])?,
+            rule(vec![
+                cond(0, Len::Dword, Op::Eq, 0)?,
+                cond(2, Len::Qword, Op::Eq, 0)?,
+            ])?,
+        );
+        rules.insert(
+            libc::SYS_sched_getaffinity,
+            rule(vec![cond(0, Len::Dword, Op::Eq, 0)?])?,
+        );
+        let fcntl = |c: libc::c_int| u64::try_from(c).unwrap_or(u64::MAX);
+        let is = |c: libc::c_int| cond(1, Len::Dword, Op::Eq, fcntl(c));
+        let no_async = u64::try_from(libc::O_ASYNC).unwrap_or(0);
+        rules.insert(
+            libc::SYS_fcntl,
+            vec![
+                SeccompRule::new(vec![is(libc::F_GETFD)?]).map_err(io::Error::other)?,
+                SeccompRule::new(vec![is(libc::F_SETFD)?]).map_err(io::Error::other)?,
+                SeccompRule::new(vec![is(libc::F_GETFL)?]).map_err(io::Error::other)?,
+                SeccompRule::new(vec![is(libc::F_DUPFD_CLOEXEC)?]).map_err(io::Error::other)?,
+                SeccompRule::new(vec![
+                    is(libc::F_SETFL)?,
+                    cond(2, Len::Dword, Op::MaskedEq(no_async), 0)?,
+                ])
+                .map_err(io::Error::other)?,
+            ],
         );
         rules.insert(
             libc::SYS_prctl,
@@ -260,7 +291,16 @@ mod linux {
             .and_then(|r| r.scope(Scope::from_all(abi)))
             .and_then(Ruleset::create)
             .map_err(io::Error::other)?;
-        Ok(r.into())
+        let fd: Option<OwnedFd> = r.into();
+        // Never on standard input, output or error (see `Program::copy`).
+        fd.map(|fd| {
+            if fd.as_raw_fd() < 3 {
+                rustix::io::fcntl_dupfd_cloexec(&fd, 3).map_err(io::Error::from)
+            } else {
+                Ok(fd)
+            }
+        })
+        .transpose()
     }
 
     fn c_string(s: &OsStr) -> io::Result<CString> {
@@ -394,9 +434,22 @@ mod linux {
                 .collect::<Vec<_>>()
         };
         let (ruleset, filter) = if sandbox.enabled {
-            (ruleset()?, Some(filter(memfd)?))
+            let ruleset = if sandbox.landlock { ruleset()? } else { None };
+            (ruleset, Some(filter(memfd)?))
         } else {
             (None, None)
+        };
+        // Never above the hard limit Lysis itself runs under, which the
+        // child couldn't raise.
+        let mut lim = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: `getrlimit` writes the limit to `lim`, which is ours.
+        let hard = if unsafe { libc::getrlimit(libc::RLIMIT_AS, &raw mut lim) } == 0 {
+            lim.rlim_max
+        } else {
+            libc::RLIM_INFINITY
         };
         let prepared = Prepared {
             memfd,
@@ -404,7 +457,7 @@ mod linux {
             _argv: argv,
             envp: pointers(&envp),
             _envp: envp,
-            max_memory: sandbox.max_memory,
+            max_memory: sandbox.max_memory.min(hard),
             sandboxed: sandbox.enabled,
             ruleset,
             filter,

@@ -51,6 +51,10 @@ pub struct Sandbox {
     /// Its address-space limit, in octets, from its first instruction (on
     /// Linux; on Windows the job object's memory limit).
     pub max_memory: u64,
+    /// Whether the sandbox adds Landlock where the kernel has it: always,
+    /// in Lysis. Off only to test the seccomp filter on its own, as on a
+    /// kernel without Landlock.
+    pub landlock: bool,
 }
 
 /// Whether Lysis has a plugin sandbox on this system.

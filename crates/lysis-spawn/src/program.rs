@@ -139,7 +139,21 @@ impl Program {
         // is unknown and every memfd may be run.
         let fd = match memfd_create(name, flags | MemfdFlags::EXEC) {
             Err(rustix::io::Errno::INVAL) => memfd_create(name, flags)?,
+            Err(rustix::io::Errno::ACCESS) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "this system allows no memfd to be run (vm.memfd_noexec is 2), and Lysis runs a plugin only from a sealed copy",
+                ));
+            }
             r => r?,
+        };
+        // Never on standard input, output or error, which the child's pipes
+        // replace before it runs the copy (when Lysis started with one of
+        // them closed).
+        let fd = if std::os::fd::AsRawFd::as_raw_fd(&fd) < 3 {
+            rustix::io::fcntl_dupfd_cloexec(&fd, 3)?
+        } else {
+            fd
         };
         let mut f = File::from(fd);
         copy_limited(&mut src, &mut f, max)?;

@@ -309,6 +309,7 @@ impl Plugin {
         let sandbox = lysis_spawn::Sandbox {
             enabled: limits.sandbox,
             max_memory: limits.max_memory,
+            landlock: true,
         };
         let mut cmd = lysis_spawn::command(&program, args, &env, sandbox)?;
         cmd.current_dir(path.parent().unwrap_or(path));

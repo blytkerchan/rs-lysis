@@ -102,6 +102,8 @@ jobs:
         run: cargo test --workspace --target ${{ matrix.target }} --lib --bins
       - name: Acceptance tests (BDD)
         run: cargo test --workspace --target ${{ matrix.target }} --test bdd
+      - name: Sandbox tests (system call probes)
+        run: cargo test -p lysis-spawn --target ${{ matrix.target }} --test sandbox
       - name: Property tests (proptest)
         run: >-
           cargo test -p lysis --target ${{ matrix.target }}
