@@ -18,6 +18,16 @@ The workspace forbids `unsafe`, except in these named crates:
 Keep it there, small, with a `// SAFETY:` comment on every block, and don't
 add `unsafe` anywhere else.
 
+## Developer roots
+
+`lysis-trust`'s `dev-roots` feature (forwarded by `lysis-plugin`) lets a
+`TrustStore` trust plugin and timestamp roots a developer supplies. Only
+tests (through `lysis-testkit`) and development builds turn it on. Never put
+it in a crate's default features. A release-profile build, or one with
+`--cfg lysis_release`, refuses to compile with it, so build the release
+binary alone (`cargo build --release -p lysis-cli`): the test kit is a
+workspace member, and `cargo build --release --workspace` fails by design.
+
 ## Every change
 
 1. **Scenarios first.** Write the Gherkin scenario (`tests/features/*.feature`)

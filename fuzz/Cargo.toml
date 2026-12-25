@@ -13,7 +13,7 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4.10"
 lysis = { path = "../crates/lysis" }
 lysis-plugin = { path = "../crates/lysis-plugin" }
-lysis-trust = { path = "../crates/lysis-trust" }
+lysis-trust = { path = "../crates/lysis-trust", features = ["dev-roots"] }
 # Test roots for the plugin_manifest target, made from fixed seeds.
 lysis-testkit = { path = "../crates/lysis-testkit" }
 

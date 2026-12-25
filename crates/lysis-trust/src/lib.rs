@@ -49,4 +49,12 @@ pub use accept::{
 };
 pub use error::{Error, ErrorKind, Result};
 pub use manifest::good_name;
-pub use policy::{Roots, TrustLimits, TrustPolicy, TrustStore};
+pub use policy::{DEV_ROOTS, Roots, TrustLimits, TrustPolicy, TrustStore};
+
+// Fail-safe: a release-profile build refuses developer roots even if its
+// workflow forgets `--cfg lysis_release`. (`cargo fuzz -O -a` and tests keep
+// debug assertions on.)
+#[cfg(all(feature = "dev-roots", any(lysis_release, not(debug_assertions))))]
+compile_error!(
+    "a release build (release profile or --cfg lysis_release) can't have the dev-roots feature: it would let a config trust any root"
+);

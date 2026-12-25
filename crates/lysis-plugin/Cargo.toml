@@ -8,6 +8,11 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[features]
+# Development builds only: trust plugin and timestamp roots a developer
+# supplies (see lysis-trust's feature of the same name).
+dev-roots = ["lysis-trust/dev-roots"]
+
 [dependencies]
 der.workspace = true
 # Whether a plugin may run: its signed manifest and certificate chain.
