@@ -271,6 +271,16 @@ pub fn check_folder(dir: &Path, file: &Path) -> Result<(), String> {
     check_descriptor(&descriptor(&Target::Path(dir), &shown)?, &shown)
 }
 
+/// Check a folder as [`check_folder`] does, naming it as `what` (such as
+/// "the plugin folder") in a message.
+///
+/// # Errors
+/// A message naming the folder and what to change.
+pub fn check_named_folder(dir: &Path, what: &str) -> Result<(), String> {
+    let shown = format!("{} ({what})", dir.display());
+    check_descriptor(&descriptor(&Target::Path(dir), &shown)?, &shown)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -283,6 +293,7 @@ mod tests {
         let file = File::open(&f).expect("open");
         check_file(&file, &f).expect("private");
         check_folder(d.path(), &f).expect("private folder");
+        check_named_folder(d.path(), "the plugin folder").expect("private folder");
     }
 
     #[test]
@@ -290,5 +301,8 @@ mod tests {
         let e = check_folder(Path::new("C:\\nonexistent\\lysis"), Path::new("lysis.yml"))
             .expect_err("missing");
         assert!(e.contains("lysis.yml"), "{e}");
+        let e = check_named_folder(Path::new("C:\\nonexistent\\lysis"), "the plugin folder")
+            .expect_err("missing");
+        assert!(e.contains("the plugin folder"), "{e}");
     }
 }

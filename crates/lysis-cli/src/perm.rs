@@ -20,6 +20,17 @@ use std::path::Path;
 /// because it guards reading the file that holds the settings.
 pub const MAX_CONFIG_SIZE: u64 = 1 << 20;
 
+/// Check that only the current user (on Windows, also SYSTEM and
+/// Administrators) can change the folder `dir`, called `what` in messages,
+/// or any folder above it, as for the config file; and, on Unix, that
+/// nobody else can add to it.
+///
+/// # Errors
+/// A message naming the folder and what to change.
+pub fn folder_checked(dir: &Path, what: &str) -> Result<(), String> {
+    imp::folder_checked(dir, what)
+}
+
 /// The text of the config file at `path`, or `None` when it doesn't exist
 /// and `named` is false.
 ///
@@ -99,25 +110,54 @@ mod imp {
 
     /// `dir` and every folder above it.
     pub fn folders_safe(dir: &Path, file: &Path, uid: u32) -> Result<(), String> {
+        let above = format!("a folder above the config file {}", file.display());
         let dir = dir
             .canonicalize()
             .map_err(|e| format!("{}: {e}", dir.display()))?;
         for d in dir.ancestors() {
             let meta = std::fs::metadata(d).map_err(|e| format!("{}: {e}", d.display()))?;
-            folder_safe(d, &meta, file, uid)?;
+            folder_safe(d, &meta, &above, uid)?;
         }
         Ok(())
     }
 
-    fn folder_safe(d: &Path, meta: &Metadata, file: &Path, uid: u32) -> Result<(), String> {
-        let what = format!(
-            "{} (a folder above the config file {})",
-            d.display(),
-            file.display()
-        );
+    pub fn folder_checked(dir: &Path, what: &str) -> Result<(), String> {
+        folder_checked_as(dir, what, rustix::process::geteuid().as_raw())
+    }
+
+    /// [`folder_checked`] for the user `uid`, so a test can be someone
+    /// else. The folder itself may not be open to others even with the
+    /// sticky bit, since anyone could then add to it.
+    pub fn folder_checked_as(dir: &Path, what: &str, uid: u32) -> Result<(), String> {
+        let shown = dir.display();
+        let real = dir.canonicalize().map_err(|e| format!("{shown}: {e}"))?;
+        let meta = std::fs::metadata(&real).map_err(|e| format!("{shown}: {e}"))?;
+        if !meta.is_dir() {
+            return Err(format!("{shown}: it isn't a folder"));
+        }
+        if meta.mode() & 0o022 != 0 {
+            return Err(format!(
+                "{shown} ({what}): others can write to it; run chmod go-w {shown}"
+            ));
+        }
+        let above = format!("a folder above {what} {shown}");
+        for d in real.ancestors() {
+            let meta = std::fs::metadata(d).map_err(|e| format!("{}: {e}", d.display()))?;
+            let label = if d == real {
+                what.to_owned()
+            } else {
+                above.clone()
+            };
+            folder_safe(d, &meta, &label, uid)?;
+        }
+        Ok(())
+    }
+
+    fn folder_safe(d: &Path, meta: &Metadata, label: &str, uid: u32) -> Result<(), String> {
+        let what = format!("{} ({label})", d.display());
         if meta.uid() != uid && meta.uid() != 0 {
             return Err(format!(
-                "{what}: it belongs to user {}, so they could replace the config file",
+                "{what}: it belongs to user {}, so they could replace what is in it",
                 meta.uid()
             ));
         }
@@ -225,6 +265,36 @@ mod imp {
         }
 
         #[test]
+        fn a_folder_of_plugins_must_be_private_and_so_must_those_above() {
+            let (d, _f) = private_file();
+            let plugins = d.path().join("plugins");
+            fs::create_dir(&plugins).expect("mkdir");
+            fs::set_permissions(&plugins, fs::Permissions::from_mode(0o700)).expect("chmod");
+            folder_checked(&plugins, "the plugin folder").expect("private");
+            fs::set_permissions(&plugins, fs::Permissions::from_mode(0o1777)).expect("chmod");
+            let e = folder_checked(&plugins, "the plugin folder").expect_err("open");
+            assert!(
+                e.contains("others can write") && e.contains("plugin folder"),
+                "{e}"
+            );
+            fs::set_permissions(&plugins, fs::Permissions::from_mode(0o700)).expect("chmod");
+            fs::set_permissions(d.path(), fs::Permissions::from_mode(0o777)).expect("chmod");
+            let e = folder_checked(&plugins, "the plugin folder").expect_err("above");
+            assert!(e.contains("a folder above the plugin folder"), "{e}");
+            fs::set_permissions(d.path(), fs::Permissions::from_mode(0o700)).expect("chmod");
+            if me() != 0 {
+                let e = folder_checked_as(&plugins, "the plugin folder", me() + 1)
+                    .expect_err("not mine");
+                assert!(e.contains("could replace"), "{e}");
+            }
+            let file = d.path().join("config.yml");
+            let e = folder_checked(&file, "the plugin folder").expect_err("a file");
+            assert!(e.contains("isn't a folder"), "{e}");
+            let e = folder_checked(&d.path().join("none"), "the plugin folder").expect_err("gone");
+            assert!(e.contains("none"), "{e}");
+        }
+
+        #[test]
         fn a_relative_path_checks_the_current_folder() {
             let e = open_checked(Path::new("no-such-lysis-config.yml"), true).expect_err("named");
             assert!(e.contains("no-such-lysis-config"), "{e}");
@@ -236,6 +306,16 @@ mod imp {
 mod imp {
     use std::fs::File;
     use std::path::Path;
+
+    pub fn folder_checked(dir: &Path, what: &str) -> Result<(), String> {
+        let real = dir
+            .canonicalize()
+            .map_err(|e| format!("{}: {e}", dir.display()))?;
+        if !real.is_dir() {
+            return Err(format!("{}: it isn't a folder", dir.display()));
+        }
+        lysis_winacl::check_named_folder(&real, what)
+    }
 
     pub fn open_checked(path: &Path, named: bool) -> Result<Option<File>, String> {
         let shown = path.display();

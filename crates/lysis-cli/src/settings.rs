@@ -10,6 +10,7 @@
 use std::ffi::OsString;
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use clap::Args;
 use lysis::HashAlgorithm;
@@ -19,9 +20,10 @@ use lysis::format::Codec;
 use lysis::limits::{self, LimitSpec, ReaderLimits};
 use serde::{Deserialize, Deserializer};
 
+use crate::plugins::{DEV_BUILD, PluginArgs, PluginFile, PluginSettings, SandboxOff};
 use crate::values::{
-    parse_codec, parse_count, parse_hash, parse_percent, parse_preset, parse_size, show_codecs,
-    show_preset, show_size,
+    parse_codec, parse_count, parse_duration, parse_hash, parse_percent, parse_preset, parse_size,
+    show_codecs, show_preset, show_size,
 };
 
 /// What the program needs from its environment, so tests can supply it.
@@ -76,14 +78,14 @@ pub struct Setting<T> {
 }
 
 impl<T> Setting<T> {
-    const fn default(value: T) -> Self {
+    pub(crate) const fn default(value: T) -> Self {
         Self {
             value,
             source: Source::Default,
         }
     }
 
-    fn set(&mut self, value: Option<T>, source: &Source) {
+    pub(crate) fn set(&mut self, value: Option<T>, source: &Source) {
         if let Some(v) = value {
             self.value = v;
             self.source = source.clone();
@@ -152,6 +154,28 @@ pub struct SettingArgs {
     /// Reader limit: most entries in the table of plugin steps.
     #[arg(long, value_name = "N", value_parser = parse_count)]
     pub max_plugin_steps: Option<u64>,
+    /// Reader limit: most a plugin step is given or gives back at once.
+    #[arg(long, value_name = "SIZE", value_parser = parse_size)]
+    pub max_plugin_stream: Option<u64>,
+    /// Use no plugins, even installed ones.
+    #[arg(long)]
+    pub no_plugins: bool,
+    /// Where installed plugins are.
+    #[arg(long, value_name = "DIR")]
+    pub plugin_dir: Option<PathBuf>,
+    /// The most memory a plugin may use.
+    #[arg(long, value_name = "SIZE", value_parser = parse_size)]
+    pub plugin_max_memory: Option<u64>,
+    /// How long a plugin may take for each MiB it is given or gives back.
+    #[arg(long, value_name = "TIME", value_parser = parse_duration)]
+    pub plugin_time_per_mib: Option<Duration>,
+    /// How much of a plugin's error output is kept.
+    #[arg(long, value_name = "SIZE", value_parser = parse_size)]
+    pub plugin_max_stderr: Option<u64>,
+    /// How long, once a plugin is stopped, to wait for the rest of its
+    /// error output.
+    #[arg(long, value_name = "TIME", value_parser = parse_duration)]
+    pub plugin_exit_grace: Option<Duration>,
 }
 
 fn parse_exclude(s: &str) -> Result<Option<Codec>, String> {
@@ -163,7 +187,7 @@ fn parse_exclude(s: &str) -> Result<Option<Codec>, String> {
 }
 
 impl SettingArgs {
-    const fn limits(&self) -> [Option<u64>; 7] {
+    const fn limits(&self) -> [Option<u64>; limits::COUNT] {
         [
             self.max_header,
             self.max_blob_prefix,
@@ -172,7 +196,20 @@ impl SettingArgs {
             self.max_zstd_window_log,
             self.max_xz_memory,
             self.max_plugin_steps,
+            self.max_plugin_stream,
         ]
+    }
+
+    fn plugins(&self) -> PluginArgs {
+        PluginArgs {
+            no_plugins: self.no_plugins,
+            no_config: self.no_config,
+            dir: self.plugin_dir.clone(),
+            max_memory: self.plugin_max_memory,
+            time_per_mib: self.plugin_time_per_mib,
+            max_stderr: self.plugin_max_stderr,
+            exit_grace: self.plugin_exit_grace,
+        }
     }
 }
 
@@ -213,6 +250,9 @@ file_value!(PercentValue, u32, parse_percent);
 file_value!(PresetValue, XzPreset, parse_preset);
 file_value!(HashValue, HashAlgorithm, parse_hash);
 file_value!(CodecValue, Codec, parse_codec);
+file_value!(DurationValue, Duration, parse_duration);
+file_value!(SandboxOffValue, SandboxOff, |s: &str| s
+    .parse::<SandboxOff>());
 
 /// The config file. Keys are the long flag names; an unknown key is an
 /// error.
@@ -236,10 +276,52 @@ struct FileSettings {
     max_zstd_window_log: Option<CountValue>,
     max_xz_memory: Option<SizeValue>,
     max_plugin_steps: Option<CountValue>,
+    max_plugin_stream: Option<SizeValue>,
+    plugin_dir: Option<PathBuf>,
+    plugin_max_memory: Option<SizeValue>,
+    plugin_max_memory_ceiling: Option<SizeValue>,
+    plugin_time_per_mib: Option<DurationValue>,
+    plugin_time_per_mib_ceiling: Option<DurationValue>,
+    plugin_max_stderr: Option<SizeValue>,
+    plugin_exit_grace: Option<DurationValue>,
+    plugin_sandbox_off: Option<Vec<SandboxOffValue>>,
+    plugin_crls: Option<Vec<PathBuf>>,
+    plugin_timestamp_required: Option<bool>,
+    plugin_crl_required: Option<bool>,
+    plugin_clock_skew: Option<DurationValue>,
+    plugin_crl_grace: Option<DurationValue>,
+    dev_plugin_roots: Option<Vec<PathBuf>>,
+    dev_tsa_roots: Option<Vec<PathBuf>>,
 }
 
 impl FileSettings {
-    fn limits(&self) -> [Option<u64>; 7] {
+    /// The plugin keys, taken out.
+    fn plugins(&mut self) -> PluginFile {
+        let size = |v: Option<SizeValue>| v.map(|v| v.0);
+        let time = |v: Option<DurationValue>| v.map(|v| v.0);
+        PluginFile {
+            dir: self.plugin_dir.take(),
+            max_memory: size(self.plugin_max_memory.take()),
+            max_memory_ceiling: size(self.plugin_max_memory_ceiling.take()),
+            time_per_mib: time(self.plugin_time_per_mib.take()),
+            time_per_mib_ceiling: time(self.plugin_time_per_mib_ceiling.take()),
+            max_stderr: size(self.plugin_max_stderr.take()),
+            exit_grace: time(self.plugin_exit_grace.take()),
+            sandbox_off: self
+                .plugin_sandbox_off
+                .take()
+                .map(|l| l.into_iter().map(|v| v.0).collect()),
+            crls: self.plugin_crls.take(),
+            timestamp_required: self.plugin_timestamp_required.take(),
+            crl_required: self.plugin_crl_required.take(),
+            clock_skew: time(self.plugin_clock_skew.take()),
+            crl_grace: time(self.plugin_crl_grace.take()),
+            dev_plugin_roots: self.dev_plugin_roots.take(),
+            dev_tsa_roots: self.dev_tsa_roots.take(),
+        }
+    }
+
+    fn limits(&self) -> [Option<u64>; limits::COUNT] {
         [
             self.max_header.as_ref().map(|v| v.0),
             self.max_blob_prefix.as_ref().map(|v| v.0),
@@ -248,6 +330,7 @@ impl FileSettings {
             self.max_zstd_window_log.as_ref().map(|v| v.0),
             self.max_xz_memory.as_ref().map(|v| v.0),
             self.max_plugin_steps.as_ref().map(|v| v.0),
+            self.max_plugin_stream.as_ref().map(|v| v.0),
         ]
     }
 }
@@ -260,6 +343,10 @@ pub struct ConfigPath {
     /// Whether it was named (by `--config` or `LYSIS_CONFIG`), so must
     /// exist.
     pub named: bool,
+    /// Whether it may loosen what plugins may do: the default file
+    /// (`~/.lysis/config.yml`) or one named with `--config`, never one that
+    /// `LYSIS_CONFIG` or `LYSIS_HOME` chose.
+    pub trusted: bool,
 }
 
 /// The config file a run reads, or none: `--config`, then `LYSIS_CONFIG`,
@@ -273,20 +360,38 @@ pub fn config_path(args: &SettingArgs, env: &dyn Env) -> Option<ConfigPath> {
         Some(ConfigPath {
             path: p.clone(),
             named: true,
+            trusted: true,
         })
     } else if let Some(p) = set("LYSIS_CONFIG") {
         Some(ConfigPath {
             path: p,
             named: true,
+            trusted: false,
+        })
+    } else if let Some(dir) = set("LYSIS_HOME") {
+        Some(ConfigPath {
+            path: dir.join("config.yml"),
+            named: false,
+            trusted: false,
         })
     } else {
-        set("LYSIS_HOME")
-            .or_else(|| env.home().map(|h| h.join(".lysis")))
-            .map(|dir| ConfigPath {
-                path: dir.join("config.yml"),
-                named: false,
-            })
+        env.home().map(|h| ConfigPath {
+            path: h.join(".lysis").join("config.yml"),
+            named: false,
+            trusted: true,
+        })
     }
+}
+
+/// Where installed plugins are by default: `LYSIS_HOME/plugins`, then
+/// `~/.lysis/plugins`.
+#[must_use]
+pub fn default_plugin_dir(env: &dyn Env) -> Option<PathBuf> {
+    env.var("LYSIS_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| env.home().map(|h| h.join(".lysis")))
+        .map(|d| d.join("plugins"))
 }
 
 /// Every setting a run uses, with where each came from.
@@ -315,7 +420,9 @@ pub struct Settings {
     /// `temp-dir`.
     pub temp_dir: Setting<Option<PathBuf>>,
     /// The reader limits, in the order of [`limits::ALL`].
-    pub limits: [Setting<u64>; 7],
+    pub limits: [Setting<u64>; limits::COUNT],
+    /// The plugin settings.
+    pub plugins: PluginSettings,
 }
 
 impl Default for Settings {
@@ -335,6 +442,7 @@ impl Default for Settings {
             jobs: Setting::default(o.jobs),
             temp_dir: Setting::default(None),
             limits: limits::ALL.map(|spec| Setting::default(spec.default)),
+            plugins: PluginSettings::new(None),
         }
     }
 }
@@ -348,14 +456,20 @@ impl Settings {
     /// others, or is invalid; for a reader limit the file raises; and for
     /// any setting out of range.
     pub fn resolve(args: &SettingArgs, env: &dyn Env) -> Result<Self, String> {
-        let mut s = Self::default();
+        let mut s = Self {
+            plugins: PluginSettings::new(default_plugin_dir(env)),
+            ..Self::default()
+        };
         if let Some(cp) = config_path(args, env)
-            && let Some(file) = read_file(&cp)?
+            && let Some(mut file) = read_file(&cp)?
         {
+            s.plugins
+                .apply_file(file.plugins(), &cp.path, cp.trusted, DEV_BUILD)?;
             s.apply_file(file, &cp.path)?;
             s.file = Some(cp.path);
         }
         s.apply_args(args);
+        s.plugins.apply_args(args.plugins())?;
         s.options().check().map_err(|e| e.to_string())?;
         s.limits().check().map_err(|e| e.to_string())?;
         Ok(s)
@@ -488,6 +602,7 @@ impl Settings {
         for (spec, s) in limits::ALL.iter().zip(&self.limits) {
             out.push(line(spec.name, show_limit(spec, s.value), &s.source));
         }
+        out.extend(self.plugins.lines());
         out
     }
 }
@@ -582,25 +697,29 @@ mod tests {
         env.home = Some(PathBuf::from("/h"));
         let p = config_path(&args, &env).expect("home");
         assert_eq!(p.path, Path::new("/h/.lysis/config.yml"));
-        assert!(!p.named);
-        env.vars.insert("LYSIS_HOME", "/lh".into());
+        assert!(!p.named && p.trusted);
         assert_eq!(
-            config_path(&args, &env).expect("lysis home").path,
-            Path::new("/lh/config.yml")
+            default_plugin_dir(&env),
+            Some(PathBuf::from("/h/.lysis/plugins"))
         );
+        env.vars.insert("LYSIS_HOME", "/lh".into());
+        let p = config_path(&args, &env).expect("lysis home");
+        assert_eq!(p.path, Path::new("/lh/config.yml"));
+        assert!(!p.trusted, "LYSIS_HOME chose it");
+        assert_eq!(default_plugin_dir(&env), Some(PathBuf::from("/lh/plugins")));
         env.vars.insert("LYSIS_CONFIG", "".into());
         assert!(!config_path(&args, &env).expect("empty is unset").named);
         env.vars.insert("LYSIS_CONFIG", "/c.yml".into());
         let p = config_path(&args, &env).expect("env");
         assert_eq!((p.path.as_path(), p.named), (Path::new("/c.yml"), true));
+        assert!(!p.trusted, "LYSIS_CONFIG chose it");
         let named = SettingArgs {
             config: Some("/flag.yml".into()),
             ..SettingArgs::default()
         };
-        assert_eq!(
-            config_path(&named, &env).expect("flag").path,
-            Path::new("/flag.yml")
-        );
+        let p = config_path(&named, &env).expect("flag");
+        assert_eq!(p.path, Path::new("/flag.yml"));
+        assert!(p.trusted, "--config named it");
         let none = SettingArgs {
             no_config: true,
             ..SettingArgs::default()
@@ -613,7 +732,13 @@ mod tests {
         let home = tempfile::tempdir().expect("home");
         let s = Settings::resolve(&SettingArgs::default(), &env_with_home(home.path()))
             .expect("defaults");
-        assert_eq!(s, Settings::default());
+        assert_eq!(
+            s,
+            Settings {
+                plugins: PluginSettings::new(Some(home.path().join(".lysis").join("plugins"))),
+                ..Settings::default()
+            }
+        );
         assert_eq!(s.limits(), ReaderLimits::default());
         assert_eq!(s.options(), Options::default());
         let lines = s.lines();

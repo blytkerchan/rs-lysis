@@ -1026,7 +1026,11 @@ version = "0.0.0"
 dependencies = [
  "clap",
  "cucumber",
+ "der",
  "lysis",
+ "lysis-plugin",
+ "lysis-spawn",
+ "lysis-testkit",
  "lysis-winacl",
  "rustix",
  "serde",

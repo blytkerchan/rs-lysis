@@ -856,12 +856,11 @@ fn restore_with_plugins(
     // Every step's table entry, and the damage checks, first.
     let mut prep = Vec::with_capacity(content.prep.len());
     for step in &content.prep {
+        // Opening the archive checked that a plugin prep step names no
+        // implementation, and that the last step's size is the prepped size.
         let StepId::Plugin(i) = step.kind else {
             return Err(refuse_step(src, &step.kind, Role::Prep));
         };
-        if step.implementation.is_some() {
-            return format_err("a plugin prep step names an implementation");
-        }
         prep.push(steps::resolve(src.transforms()?, i, Role::Prep)?.clone());
     }
     let mut parts = Vec::with_capacity(content.parts.len());
@@ -926,10 +925,10 @@ fn restore_with_plugins(
         data.extend_from_slice(&decoded);
     }
     // The prep steps, undone from the last.
+    // Each step's input is the size it records: the last's is the prepped
+    // size, checked above, and each other's was checked as the output of
+    // the step after it.
     for (i, (step, entry)) in content.prep.iter().zip(&prep).enumerate().rev() {
-        if data.len() as u64 != step.output_size {
-            return format_err("a prep step's input isn't the size the archive records");
-        }
         let want = if i == 0 {
             content.original_size
         } else {
@@ -1075,6 +1074,16 @@ impl<R: Read + Seek> ArchiveReader<R> {
     /// is damaged.
     pub fn codec_name(&mut self, codec: &StepId) -> Result<String> {
         describe_codec(&mut self.inner, codec)
+    }
+
+    /// The plugin step at `index` in the chain's table, for a step in
+    /// `role`: its id, format version and `impl`, to name the plugin it
+    /// needs.
+    ///
+    /// # Errors
+    /// If the table can't be read, or the index or role is damaged.
+    pub fn plugin_step(&mut self, index: u64, role: Role) -> Result<TransformUse> {
+        steps::resolve(self.inner.transforms()?, index, role).cloned()
     }
 
     /// The underlying container reader, for record-level access.
