@@ -1379,6 +1379,24 @@ impl WriterState {
         if let Some(i) = self.new_steps.iter().position(|t| t == step) {
             return Ok(before + i as u64);
         }
+        // An append carries every content of the chain over. Before the
+        // table first grows, none may name an index past it, or that index
+        // would come to mean the new step.
+        if self.new_steps.is_empty()
+            && let Some(i) = self
+                .contents
+                .values()
+                .flat_map(|c| &c.prep)
+                .filter_map(|p| match p.kind {
+                    StepId::Plugin(i) => Some(i),
+                    _ => None,
+                })
+                .find(|i| *i >= before)
+        {
+            return format_err(format!(
+                "a content already in the archive refers to plugin step {i}, but the archive lists {before}"
+            ));
+        }
         let count = before + self.new_steps.len() as u64 + 1;
         crate::steps::check_count(
             count,

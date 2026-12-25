@@ -106,15 +106,42 @@ Feature: Writing with plugins
       | does                       | start     | why                                                     |
       | fails on                   | PKfail    | the prep step failed: a plugin failed: lysis-test-plugin 1.0.0: |
       | declines                   | PKdecline | the prep step declined it                               |
-      | grows past its own bound   | PKgrow    | the prep step failed: a plugin failed: lysis-test-plugin 1.0.0: |
+      | grows past its own bound   | PKhuge    | the prep step failed: a plugin failed: lysis-test-plugin 1.0.0: |
 
   @plugins
   Scenario: An expansion cap below what a step gives leaves the file unprepped
     Given the test plugin is installed and its roots are in the config file
     And a folder "in" holding "a.pk" that starts with "PKgrow"
-    When I run lysis with "create --plugin lysis-test-plugin --max-expansion default=1 -o p.lys in"
+    When I run lysis with "create --plugin lysis-test-plugin -o p.lys in"
     Then it succeeds
-    And the error output mentions "note: in/a.pk: not prepped"
+    And the error output doesn't mention "not prepped"
+    When I run lysis with "create --plugin lysis-test-plugin --max-expansion default=1 -o q.lys in"
+    Then it succeeds
+    And the error output mentions "note: in/a.pk: not prepped: the prep step failed: a plugin failed: lysis-test-plugin 1.0.0: the plugin failed: the transform's output is past the host's limit"
+    When I run lysis with "create --plugin lysis-test-plugin --max-expansion default=1 --max-expansion 1.3.6.1.4.1.49974.1.0.1.2.99.2.1=2 -o r.lys in"
+    Then it succeeds
+    And the error output doesn't mention "not prepped"
+
+  @plugins
+  Scenario: A prepped stream the round trip can't undo leaves the file unprepped, with a note
+    Given the test plugin is installed and its roots are in the config file
+    And a folder "in" holding "a.pk" with 20000 octets the test plugin's prep step can shrink, but needs 2 GiB to undo
+    When I run lysis with "create --plugin lysis-test-plugin --plugin-max-memory 4GiB -o p.lys in"
+    Then it succeeds
+    And the output mentions "0 prepped by a plugin"
+    And the error output mentions "note: in/a.pk: not prepped: prepped: a plugin failed: undoing it: a plugin failed: lysis-test-plugin 1.0.0: it needs 2GiB of memory for this step, more than plugin-max-memory (1GiB)"
+
+  Scenario: --plugin is refused on a command that only reads
+    When I run lysis with "list --no-config --plugin lysis-preflate p.lys"
+    Then it fails with exit code 2
+    And the error output mentions "only create and config take it"
+
+  @unix
+  Scenario: A config file that LYSIS_CONFIG names can't name a plugin to write with
+    Given a config file holding "plugin: [lysis-preflate]"
+    When I run lysis with "config" and LYSIS_CONFIG naming the config file
+    Then it fails with exit code 2
+    And the error output mentions "plugin is read only from the default config file"
 
   @plugins
   Scenario: Naming a plugin that isn't installed stops create

@@ -477,9 +477,24 @@ fn write_in(world: &mut CliWorld, folder: &str, name: &str, data: &[u8]) {
     expr = "a folder {string} holding {string} with {int} octets the test plugin's prep step can shrink"
 )]
 fn a_folder_to_prep(world: &mut CliWorld, folder: String, name: String, n: usize) {
+    let data = hidden(b"", n);
+    write_in(world, &folder, &name, &data);
+}
+
+/// "PK", then `start` and text, hidden by the test plugin's keystream.
+fn hidden(start: &[u8], n: usize) -> Vec<u8> {
+    let mut rest = start.to_vec();
+    rest.extend(text(n - 2 - start.len()));
     let mut data = b"PK".to_vec();
-    let rest = text(n - 2);
     data.extend(rest.iter().zip(keystream(rest.len())).map(|(a, b)| a ^ b));
+    data
+}
+
+#[given(
+    expr = "a folder {string} holding {string} with {int} octets the test plugin's prep step can shrink, but needs 2 GiB to undo"
+)]
+fn a_folder_to_prep_big(world: &mut CliWorld, folder: String, name: String, n: usize) {
+    let data = hidden(b"big", n);
     write_in(world, &folder, &name, &data);
 }
 

@@ -579,8 +579,26 @@ impl WriterCore {
 
     /// Offer the file to the prep steps, and prep it with the one that
     /// takes it. `None` when there are no plugins, the file is empty or
-    /// larger than `max-plugin-stream`, or no step takes it.
+    /// larger than `max-plugin-stream`, or no step takes it. The plugins
+    /// let go of the file afterwards, whatever came of it.
     fn prep(
+        &mut self,
+        sink: &dyn Sink,
+        path: &str,
+        size: u64,
+        open: &Opener<'_>,
+    ) -> Result<Option<std::result::Result<PrepStream, PrepReport>>> {
+        let r = self.prep_file(sink, path, size, open);
+        // Ok(None): no step took the file, or none was asked.
+        if !matches!(r, Ok(None))
+            && let Some(p) = self.plugins.as_mut()
+        {
+            p.release();
+        }
+        r
+    }
+
+    fn prep_file(
         &mut self,
         sink: &dyn Sink,
         path: &str,
@@ -617,7 +635,10 @@ impl WriterCore {
         if let Err(why) = check_prep_step(&step) {
             return not_used(Some(&step), why);
         }
-        let mut input = buffer(size, "a file to prep")?;
+        let mut input = match buffer(size, "a file to prep") {
+            Ok(b) => b,
+            Err(e) => return not_used(Some(&step), e.to_string()),
+        };
         open()?.take(size).read_to_end(&mut input)?;
         let prepped = match plugins.prep(&step, &input, limit) {
             Ok(Some(p)) => p,
@@ -648,12 +669,24 @@ impl WriterCore {
                 "its prepped stream is already a blob in the archive".into(),
             );
         }
-        let mut spool = match &temp_dir {
-            Some(d) => tempfile::NamedTempFile::new_in(d)?,
-            None => tempfile::NamedTempFile::new()?,
+        let spooled = (|| {
+            let mut spool = match &temp_dir {
+                Some(d) => tempfile::NamedTempFile::new_in(d)?,
+                None => tempfile::NamedTempFile::new()?,
+            };
+            spool.write_all(&prepped.data)?;
+            spool.flush()?;
+            io::Result::Ok(spool)
+        })();
+        let spool = match spooled {
+            Ok(s) => s,
+            Err(e) => {
+                return not_used(
+                    Some(&step),
+                    format!("no room for the prepped stream in the temp folder: {e}"),
+                );
+            }
         };
-        spool.write_all(&prepped.data)?;
-        spool.flush()?;
         Ok(Some(Ok(PrepStream {
             step,
             params: prepped.params,
@@ -686,32 +719,37 @@ impl WriterCore {
                 experimental: false,
             })
             .collect();
+        // The file's own winner first, round trip and all; only it is kept
+        // while the prepped stream races, so the losers' temp files go.
+        let (i, failed) = choose(
+            &mut encoded,
+            &sizes,
+            self.opts.experimental_margin,
+            digest,
+            size,
+        )?;
+        fallbacks.extend(failed);
+        let plain = encoded.swap_remove(i);
+        drop(encoded);
         let mut stream = match self.prep(&*sink, path, size, open)? {
             None => None,
             Some(Err(report)) => {
-                let plain = Plain {
-                    encoded,
-                    sizes,
-                    fallbacks,
-                };
-                return self.write_plain(sink, path, (digest, size), open, plain, Some(report));
+                let w = (plain, sizes, fallbacks);
+                return self.write_plain(sink, path, (digest, size), open, w, Some(report));
             }
             Some(Ok(s)) => Some(s),
         };
         let Some(s) = stream.as_mut() else {
-            let plain = Plain {
-                encoded,
-                sizes,
-                fallbacks,
-            };
-            return self.write_plain(sink, path, (digest, size), open, plain, None);
+            let w = (plain, sizes, fallbacks);
+            return self.write_plain(sink, path, (digest, size), open, w, None);
         };
         // The same plans on the prepped stream, each counted with its
-        // params, after the file's own: a tie keeps the file unprepped.
+        // params. One wins only when it is smaller than the file's own
+        // winner: any gain is enough, and a tie keeps the file unprepped.
         let prepped_size = s.data.len() as u64;
         let spool = &s.spool;
         let reopen = move || Ok(spool.reopen()?);
-        let (prepped, failed) = self.encode_all(&plans, prepped_size, &reopen);
+        let (mut prepped, failed) = self.encode_all(&plans, prepped_size, &reopen);
         fallbacks.extend(
             failed
                 .into_iter()
@@ -726,55 +764,49 @@ impl WriterCore {
                 experimental: false,
             })
             .collect();
-        let all: Vec<CandidateSize> = sizes.iter().chain(&prepped_sizes).copied().collect();
-        let n = encoded.len();
-        let mut prepped = prepped;
         let mut winner = None;
-        for i in codec::rank(&all, self.opts.experimental_margin) {
-            let r = if i < n {
-                round_trip(&mut encoded[i], digest, size)
-            } else {
-                let plugins = self.plugins.as_deref_mut().expect("prepped with plugins");
-                round_trip_prepped(&mut prepped[i - n], s, plugins, digest, size)
-            };
-            match r {
+        for i in codec::rank(&prepped_sizes, self.opts.experimental_margin) {
+            if prepped_sizes[i].size >= plain.size {
+                break;
+            }
+            let plugins = self.plugins.as_deref_mut().expect("prepped with plugins");
+            match round_trip_prepped(&mut prepped[i], s, plugins, digest, size) {
                 Ok(()) => {
                     winner = Some(i);
                     break;
                 }
-                Err(e) if i < n => fallbacks.push((all[i].codec, e.to_string())),
-                Err(e) => fallbacks.push((all[i].codec, format!("prepped: {e}"))),
+                Err(e) => fallbacks.push((prepped_sizes[i].codec, format!("prepped: {e}"))),
             }
         }
-        let Some(i) = winner else {
-            return Err(Error::Io(io::Error::other(format!(
-                "no candidate restored the file: {fallbacks:?}"
-            ))));
+        let lost = |prepped_sizes| PrepReport {
+            step: Some(s.step.clone()),
+            outcome: PrepOutcome::Lost {
+                prepped_size,
+                candidates: prepped_sizes,
+            },
         };
-        if i < n {
-            let report = PrepReport {
-                step: Some(s.step.clone()),
-                outcome: PrepOutcome::Lost {
-                    prepped_size,
-                    candidates: prepped_sizes,
-                },
-            };
-            let plain = Plain {
-                encoded,
-                sizes,
-                fallbacks,
-            };
-            return self.write_plain_winner(
-                sink,
-                path,
-                (digest, size),
-                open,
-                (plain, i),
-                Some(report),
-            );
-        }
-        let won = prepped.swap_remove(i - n);
-        let index = sink.step_index(&s.step)?;
+        let Some(i) = winner else {
+            let report = lost(prepped_sizes);
+            let w = (plain, sizes, fallbacks);
+            return self.write_plain(sink, path, (digest, size), open, w, Some(report));
+        };
+        // A table that can't take the step keeps the file unprepped.
+        let index = match sink.step_index(&s.step) {
+            Ok(i) => i,
+            Err(e @ (Error::Limit(_) | Error::Usage(_) | Error::Format(_))) => {
+                let report = PrepReport {
+                    step: Some(s.step.clone()),
+                    outcome: PrepOutcome::NotUsed(format!(
+                        "the archive's table can't take its step: {e}"
+                    )),
+                };
+                let w = (plain, sizes, fallbacks);
+                return self.write_plain(sink, path, (digest, size), open, w, Some(report));
+            }
+            Err(e) => return Err(e),
+        };
+        drop(plain);
+        let won = prepped.swap_remove(i);
         let mut payload = match won.file {
             Some(f) => f,
             None => s.spool.reopen()?,
@@ -814,43 +846,16 @@ impl WriterCore {
         })
     }
 
-    /// Pick a winner among the candidates on the file itself, and write it.
+    /// Write the file's own winner, which passed its round trip.
     fn write_plain(
-        &mut self,
-        sink: &mut dyn Sink,
-        path: &str,
-        file: (&Digest, u64),
-        open: &Opener<'_>,
-        mut plain: Plain,
-        prep: Option<PrepReport>,
-    ) -> Result<Outcome> {
-        let (i, failed) = choose(
-            &mut plain.encoded,
-            &plain.sizes,
-            self.opts.experimental_margin,
-            file.0,
-            file.1,
-        )?;
-        plain.fallbacks.extend(failed);
-        self.write_plain_winner(sink, path, file, open, (plain, i), prep)
-    }
-
-    /// Write candidate `i` on the file itself, which passed its round trip.
-    fn write_plain_winner(
         &mut self,
         sink: &mut dyn Sink,
         path: &str,
         (digest, size): (&Digest, u64),
         open: &Opener<'_>,
-        (plain, i): (Plain, usize),
+        (winner, sizes, fallbacks): (Encoded, Vec<CandidateSize>, Vec<(Codec, String)>),
         prep: Option<PrepReport>,
     ) -> Result<Outcome> {
-        let Plain {
-            mut encoded,
-            sizes,
-            fallbacks,
-        } = plain;
-        let winner = encoded.swap_remove(i);
         if winner.codec == Codec::Stored && fallbacks.iter().any(|(_, w)| !w.starts_with("prepped"))
         {
             // Every compressed candidate failed: more likely the file
@@ -919,14 +924,6 @@ fn check_prep_step(step: &TransformUse) -> std::result::Result<(), String> {
     steps::check_impl(&step.implementation, "a plugin step's implementation").map_err(inner)
 }
 
-/// The candidates on a file itself: what encoded, their sizes, and what
-/// failed with why.
-struct Plain {
-    encoded: Vec<Encoded>,
-    sizes: Vec<CandidateSize>,
-    fallbacks: Vec<(Codec, String)>,
-}
-
 /// A prepped stream ready to race: its step, params and octets, its blob
 /// key, a copy in a temp file for the encoders, and whether undoing it was
 /// checked.
@@ -936,7 +933,7 @@ struct PrepStream {
     data: Vec<u8>,
     key: Digest,
     spool: tempfile::NamedTempFile,
-    undone: Option<std::result::Result<(), String>>,
+    undone: Option<Result<()>>,
 }
 
 /// Runs prep steps for a writer: the CLI gives one backed by the plugins
@@ -965,6 +962,11 @@ pub trait PrepPlugins: PluginSteps {
         input: &[u8],
         output_limit: u64,
     ) -> Result<Option<Prepped>>;
+
+    /// Let go of whatever [`PrepPlugins::takes`] kept for the file, such as
+    /// a running plugin: the writer is done prepping it, whether or not it
+    /// asked for [`PrepPlugins::prep`]. The default does nothing.
+    fn release(&mut self) {}
 }
 
 /// What a prep step made of a file: its params and the prepped stream.
@@ -1006,18 +1008,21 @@ fn round_trip_prepped(
         }
     }
     let undone = s.undone.get_or_insert_with(|| {
-        let hash = digest
-            .check_plain("the content digest")
-            .map_err(|e| e.to_string())?;
+        let hash = digest.check_plain("the content digest")?;
         let back = plugins
             .undo(&s.step, Role::Prep, &s.params, &s.data, size)
-            .map_err(|e| format!("undoing it: {e}"))?;
+            .map_err(|e| Error::Plugin(format!("undoing it: {e}")))?;
         if back.len() as u64 != size || hash.digest(&back) != digest.bytes() {
-            return Err("the prepped stream doesn't undo to the file".into());
+            return Err(Error::DigestMismatch(
+                "the prepped stream doesn't undo to the file".into(),
+            ));
         }
         Ok(())
     });
-    undone.clone().map_err(Error::DigestMismatch)
+    match undone {
+        Ok(()) => Ok(()),
+        Err(e) => Err(e.again()),
+    }
 }
 
 /// Try the candidates from best to worst by the winner rule, and keep the
@@ -1572,15 +1577,6 @@ impl<R: Read + Seek> ArchiveReader<R> {
     /// If the table can't be read, or the index or role is damaged.
     pub fn plugin_step(&mut self, index: u64, role: Role) -> Result<TransformUse> {
         steps::resolve(self.inner.transforms()?, index, role).cloned()
-    }
-
-    /// Every plugin step the chain's table lists: what reading the
-    /// archive needs plugins for.
-    ///
-    /// # Errors
-    /// If the table can't be read.
-    pub fn plugin_steps(&mut self) -> Result<Vec<TransformUse>> {
-        Ok(self.inner.transforms()?.to_vec())
     }
 
     /// The underlying container reader, for record-level access.
