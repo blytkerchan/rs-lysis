@@ -1358,6 +1358,32 @@ impl WriterState {
         r
     }
 
+    /// The plugin codec the blob with key `key` was made with, when the
+    /// chain wrote it with one: blobs this writer writes are built-ins.
+    /// Leaves `inner` where it was.
+    fn blob_plugin_codec(
+        &mut self,
+        inner: &mut dyn ReadSeek,
+        key: &Digest,
+    ) -> Result<Option<TransformUse>> {
+        let Some(prior) = self.prior.as_mut() else {
+            return Ok(None);
+        };
+        if !prior.blob_index.contains_key(&key.der_key()) {
+            return Ok(None);
+        }
+        let pos = inner.stream_position()?;
+        let r = (|| {
+            let StepId::Plugin(i) = prior.blob_info(inner, key)?.codec.codec else {
+                return Ok(None);
+            };
+            crate::steps::resolve(prior.chain_table(inner)?, i, crate::steps::Role::Codec)
+                .map(|t| Some(t.clone()))
+        })();
+        inner.seek(SeekFrom::Start(pos))?;
+        r
+    }
+
     /// The index of `step` in the chain's table: its entry if the chain or
     /// this manifest lists it already, otherwise a new entry in this
     /// manifest. Leaves `inner` where it was.
@@ -1569,6 +1595,16 @@ impl<F: Read + Write + Seek> ContainerWriter<F> {
     /// match, or if the archive can't be read.
     pub fn check_reuse(&mut self, key: &Digest, content: bool) -> Result<()> {
         self.state.check_reuse(&mut self.out, key, content)
+    }
+
+    /// The plugin codec the blob with key `key` was made with, if it was
+    /// made with one: so an append that reuses it knows what reading it
+    /// back needs.
+    ///
+    /// # Errors
+    /// If the archive can't be read, or the blob's index or role is damaged.
+    pub fn blob_plugin_codec(&mut self, key: &Digest) -> Result<Option<TransformUse>> {
+        self.state.blob_plugin_codec(&mut self.out, key)
     }
 
     /// The index a blob or content uses for the plugin step `step`: its

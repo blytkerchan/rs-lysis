@@ -1776,12 +1776,101 @@ fn append_crafted_bytes(world: &mut LibWorld, path: String, other: String) {
         .expect("append");
     match w.add_reader(&path, &mut &data[..], FileMeta::default()) {
         Ok(()) => {
-            let (c, _) = w.finish().expect("finish");
+            let (c, report) = w.finish().expect("finish");
             world.archive = c.into_inner();
+            world.report = Some(report);
             world.error = None;
         }
         Err(e) => world.error = Some(e.to_string()),
     }
+}
+
+#[given(expr = "an archive whose prepped content keeps {string} in a blob a plugin codec made")]
+fn archive_plugin_blob(world: &mut LibWorld, bytes: String) {
+    let header = ArchiveHeader {
+        version: VERSION_V1,
+        digest_algorithm: HashAlgorithm::default(),
+        created: GeneralizedTime::from_system_time(std::time::SystemTime::now()).expect("time"),
+        tool: Some(lysis::version_line()),
+    };
+    let mut w = ContainerWriter::create(Cursor::new(Vec::new()), &header).expect("create");
+    let step = |id: &str| TransformUse {
+        id: id.parse().expect("oid"),
+        format_version: 1,
+        implementation: "someone 1.0".into(),
+    };
+    let prep = w.step_index(&step(FAKE_PREP)).expect("prep");
+    let codec = w
+        .step_index(&step("1.3.6.1.4.1.49974.1.0.1.2.2.1.1"))
+        .expect("codec");
+    let data = bytes.into_bytes();
+    let key = Digest::of(w.hash(), &data);
+    let info = CodecInfo {
+        codec: StepId::Plugin(codec),
+        implementation: None,
+        params: None,
+    };
+    w.write_blob(
+        key.clone(),
+        info,
+        data.len() as u64,
+        &mut Cursor::new(data.clone()),
+    )
+    .expect("blob");
+    let original = Digest::of(w.hash(), b"the file before it was prepped");
+    w.add_content(Content {
+        original_digest: original.clone(),
+        original_size: 30,
+        prep: vec![PrepStep {
+            kind: StepId::Plugin(prep),
+            implementation: None,
+            reversible: true,
+            output_size: data.len() as u64,
+            params: None,
+        }],
+        parts: vec![key],
+        restored_digest: None,
+        prepped_size: Some(data.len() as u64),
+    })
+    .expect("content");
+    w.add_file(FileEntry {
+        path: "orig.bin".into(),
+        content: original,
+        modified: None,
+        mode: None,
+    })
+    .expect("file");
+    world.archive = w.finish().expect("finish").into_inner();
+}
+
+#[when(expr = "I append {string} holding {string}")]
+fn append_holding(world: &mut LibWorld, path: String, data: String) {
+    let mut w = ArchiveWriter::append(Cursor::new(world.archive.clone()), Options::default())
+        .expect("append");
+    w.add_reader(&path, &mut data.as_bytes(), FileMeta::default())
+        .expect("add");
+    let (c, report) = w.finish().expect("finish");
+    world.archive = c.into_inner();
+    world.report = Some(report);
+}
+
+#[then(expr = "the report says {string} reuses a blob that wasn't read back: {string}")]
+fn report_not_read_back(world: &mut LibWorld, path: String, want: String) {
+    let Outcome::BlobFound {
+        not_read_back: Some(why),
+    } = written_of(world, &path)
+    else {
+        panic!("{path} didn't reuse a blob unread");
+    };
+    contains(&why, &want);
+    assert_eq!(world.report.as_ref().expect("report").checked, 0);
+}
+
+#[then(expr = "extracting {string} gives the bytes of the crafted {string}")]
+fn extract_crafted_as(world: &mut LibWorld, path: String, other: String) {
+    let mut out = Vec::new();
+    reader(world).extract(&path, &mut out).expect("extract");
+    assert_eq!(out, payload(&other));
 }
 
 #[then("the append succeeds")]
@@ -1829,6 +1918,12 @@ enum PrepMode {
     WrongUndo,
     /// Undo it once (the writer's round trip), then fail (the read-back).
     FailReadBack,
+    /// Give back nothing.
+    Empty,
+    /// Give params past the limit.
+    LongParams,
+    /// Name format version 0.
+    FormatZero,
 }
 
 /// Prep plugins for a writer, and the reader of what they wrote, in this
@@ -1936,13 +2031,14 @@ impl lysis::archive::PrepPlugins for FakePrep {
             PrepMode::Codec => "1.3.6.1.4.1.49974.1.0.1.2.99.1.1",
             _ => FAKE_PREP,
         };
+        let format_version = u64::from(!matches!(self.mode, PrepMode::FormatZero));
         let implementation = match self.mode {
             PrepMode::NoImpl => String::new(),
             _ => self.implementation.clone(),
         };
         Ok(Some(TransformUse {
             id: id.parse().expect("oid"),
-            format_version: 1,
+            format_version,
             implementation,
         }))
     }
@@ -1962,6 +2058,8 @@ impl lysis::archive::PrepPlugins for FakePrep {
         };
         match &self.mode {
             PrepMode::Decline => Ok(None),
+            PrepMode::Empty => prepped(b"ks", Vec::new()),
+            PrepMode::LongParams => prepped(&[0; 1025], input.to_vec()),
             PrepMode::Fail(m) => Err(lysis::Error::Plugin(m.clone())),
             PrepMode::Overflow => prepped(
                 b"",
@@ -2040,6 +2138,29 @@ fn prep_no_impl(world: &mut LibWorld) {
 )]
 fn prep_overflow(world: &mut LibWorld, n: u64) {
     new_with_prep(world, PrepMode::Overflow, Some(n));
+}
+
+#[given("a new archive with prep plugins that give an empty stream")]
+fn prep_empty(world: &mut LibWorld) {
+    new_with_prep(world, PrepMode::Empty, None);
+}
+
+#[given("a new archive with prep plugins that give params longer than 1 KiB")]
+fn prep_long_params(world: &mut LibWorld) {
+    new_with_prep(world, PrepMode::LongParams, None);
+}
+
+#[given("a new archive with prep plugins that name format version 0")]
+fn prep_format_zero(world: &mut LibWorld) {
+    new_with_prep(world, PrepMode::FormatZero, None);
+}
+
+#[when(expr = "I add {string} holding the prepped stream of {string} at {int} octets")]
+fn add_prepped_stream(world: &mut LibWorld, path: String, of: String, n: usize) {
+    let file = prep_file(&of, n);
+    let mut v = b"PREP".to_vec();
+    v.extend(xor_keystream(&file[4..]));
+    add_bytes(world, &path, v);
 }
 
 #[given("a new archive with prep plugins that undo wrongly")]
