@@ -36,8 +36,9 @@ const EXIT_POLL: Duration = Duration::from_millis(5);
 /// limits" in `docs/design.md`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PluginLimits {
-    /// `plugin-max-memory`: the plugin's address space, in octets, from its
-    /// first instruction. Set on Linux only, so far.
+    /// `plugin-max-memory`: the plugin's memory, in octets, from its first
+    /// instruction: its address space on Linux, its job's memory on
+    /// Windows; none elsewhere, so far.
     pub max_memory: u64,
     /// `plugin-time-per-mib`: the time a request may take for each MiB, or
     /// part, of its input and the output received so far.
@@ -49,8 +50,8 @@ pub struct PluginLimits {
     pub exit_grace: Duration,
     /// Whether the plugin runs in the sandbox (no files, no network, no
     /// processes): on unless the config file's `plugin-sandbox-off` names
-    /// it. Where Lysis has no sandbox (so far, every system but Linux), a
-    /// plugin runs only with this off.
+    /// it. Where Lysis has no sandbox (so far, every system but Linux and
+    /// Windows), a plugin runs only with this off.
     pub sandbox: bool,
 }
 

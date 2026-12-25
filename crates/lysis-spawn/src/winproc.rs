@@ -10,9 +10,19 @@
 //! - sandboxed, an AppContainer with no capabilities
 //!   (`PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES`): no access to the
 //!   user's files, the registry beyond what every AppContainer may read, or
-//!   the network. The profile, `Vlinder.Lysis.Plugin`, is made for the user
-//!   the first time a sandboxed plugin starts; [`remove_profile`] removes
-//!   it. The copy it runs and its folder are opened to that AppContainer.
+//!   the network. Each start gets an AppContainer of its own, named
+//!   `Vlinder.Lysis.Plugin.` and a random suffix, with no profile, so no
+//!   two plugins, nor two runs of one, share a SID, a folder they can write
+//!   or named objects. The copy it runs, and its folder, are opened to that
+//!   AppContainer alone.
+//! - no console (`DETACHED_PROCESS`), and a job that keeps it from the
+//!   desktop, the clipboard, global atoms and system settings.
+//!
+//! The pipe handles are made inheritable only for the `CreateProcessW` call
+//! itself, but another thread's process start that inherits handles
+//! without a handle list (as the standard library's does) could still pick
+//! them up in that moment: on Windows, every process Lysis starts goes
+//! through this crate.
 
 #![deny(unsafe_op_in_unsafe_fn, clippy::undocumented_unsafe_blocks)]
 
@@ -27,26 +37,32 @@ use std::ptr;
 
 use windows_sys::Win32::Foundation::{
     DUPLICATE_SAME_ACCESS, DuplicateHandle, GENERIC_EXECUTE, GENERIC_READ, GetLastError, HANDLE,
-    LocalFree, WAIT_OBJECT_0,
+    LocalFree, WAIT_FAILED, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Security::Authorization::{
     EXPLICIT_ACCESS_W, GRANT_ACCESS, GetNamedSecurityInfoW, NO_MULTIPLE_TRUSTEE, SE_FILE_OBJECT,
     SetEntriesInAclW, SetNamedSecurityInfoW, TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
 };
 use windows_sys::Win32::Security::Isolation::{
-    CreateAppContainerProfile, DeleteAppContainerProfile, DeriveAppContainerSidFromAppContainerName,
+    DeleteAppContainerProfile, DeriveAppContainerSidFromAppContainerName,
 };
 use windows_sys::Win32::Security::{
     ACL, DACL_SECURITY_INFORMATION, FreeSid, NO_INHERITANCE, PSID, SECURITY_CAPABILITIES,
 };
+use windows_sys::Win32::Storage::FileSystem::{FILE_TRAVERSE, SYNCHRONIZE};
 use windows_sys::Win32::System::JobObjects::{
     CreateJobObjectW, JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION,
-    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_PROCESS_MEMORY,
-    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-    SetInformationJobObject, TerminateJobObject,
+    JOB_OBJECT_LIMIT_JOB_MEMORY, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    JOB_OBJECT_LIMIT_PROCESS_MEMORY, JOB_OBJECT_UILIMIT_DESKTOP,
+    JOB_OBJECT_UILIMIT_DISPLAYSETTINGS, JOB_OBJECT_UILIMIT_EXITWINDOWS,
+    JOB_OBJECT_UILIMIT_GLOBALATOMS, JOB_OBJECT_UILIMIT_HANDLES, JOB_OBJECT_UILIMIT_READCLIPBOARD,
+    JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS, JOB_OBJECT_UILIMIT_WRITECLIPBOARD,
+    JOBOBJECT_BASIC_UI_RESTRICTIONS, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JobObjectBasicUIRestrictions, JobObjectExtendedLimitInformation, SetInformationJobObject,
+    TerminateJobObject,
 };
 use windows_sys::Win32::System::Threading::{
-    CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DeleteProcThreadAttributeList,
+    CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DETACHED_PROCESS, DeleteProcThreadAttributeList,
     EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess, GetExitCodeProcess, INFINITE,
     InitializeProcThreadAttributeList, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
     PROC_THREAD_ATTRIBUTE_JOB_LIST, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
@@ -56,11 +72,10 @@ use windows_sys::Win32::System::Threading::{
 
 use crate::{Program, Sandbox};
 
-/// The AppContainer profile every sandboxed plugin runs in.
+/// The name every plugin's AppContainer starts with, and the shared
+/// profile earlier builds made, which [`remove_profile`] removes.
 pub const PROFILE: &str = "Vlinder.Lysis.Plugin";
 
-/// `HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS)`.
-const ALREADY_EXISTS: i32 = 0x8007_00B7_u32.cast_signed();
 /// `HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND)` and `ERROR_PATH_NOT_FOUND`.
 const NOT_FOUND: [i32; 2] = [0x8007_0002_u32.cast_signed(), 0x8007_0003_u32.cast_signed()];
 
@@ -72,11 +87,18 @@ fn last_error() -> io::Error {
     io::Error::last_os_error()
 }
 
+/// An `HRESULT` as an error: a Win32 one as its Win32 code.
 fn hresult(hr: i32) -> io::Error {
-    io::Error::from_raw_os_error(hr)
+    let u = hr.cast_unsigned();
+    if u & 0xFFFF_0000 == 0x8007_0000 {
+        io::Error::from_raw_os_error((u & 0xFFFF).cast_signed())
+    } else {
+        io::Error::from_raw_os_error(hr)
+    }
 }
 
 /// A SID the system allocated, freed with `FreeSid`.
+#[derive(Debug)]
 struct Sid(PSID);
 
 impl Drop for Sid {
@@ -88,40 +110,34 @@ impl Drop for Sid {
     }
 }
 
-/// The AppContainer's SID, making its profile the first time.
+/// A new AppContainer SID of its own for one start: derived from a name
+/// no other start uses, with no profile behind it.
 fn container() -> io::Result<Sid> {
-    let name = wide(OsStr::new(PROFILE));
-    let display = wide(OsStr::new("Lysis plugin"));
-    let about = wide(OsStr::new(
-        "Lysis runs its codec plugins here, with no capabilities.",
-    ));
+    use std::hash::{BuildHasher, Hasher};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    // Unique, not secret: the process id, a counter, the time and the
+    // standard library's random hash keys.
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u32(std::process::id());
+    h.write_u64(NEXT.fetch_add(1, Ordering::Relaxed));
+    h.write_u128(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos()),
+    );
+    let name = wide(OsStr::new(&format!("{PROFILE}.{:016x}", h.finish())));
     let mut sid: PSID = ptr::null_mut();
-    // SAFETY: NUL-terminated strings and an out pointer, all ours; no
-    // capabilities.
-    let hr = unsafe {
-        CreateAppContainerProfile(
-            name.as_ptr(),
-            display.as_ptr(),
-            about.as_ptr(),
-            ptr::null(),
-            0,
-            &raw mut sid,
-        )
-    };
-    if hr == ALREADY_EXISTS {
-        // SAFETY: as above.
-        let hr = unsafe { DeriveAppContainerSidFromAppContainerName(name.as_ptr(), &raw mut sid) };
-        if hr < 0 {
-            return Err(hresult(hr));
-        }
-    } else if hr < 0 {
+    // SAFETY: a NUL-terminated string and an out pointer, both ours.
+    let hr = unsafe { DeriveAppContainerSidFromAppContainerName(name.as_ptr(), &raw mut sid) };
+    if hr < 0 {
         return Err(hresult(hr));
     }
     Ok(Sid(sid))
 }
 
-/// Remove the AppContainer profile sandboxed plugins run in, if there is
-/// one (for an uninstall command).
+/// Remove the shared AppContainer profile an earlier build made, if there
+/// is one (for an uninstall command). Plugins no longer use a profile.
 ///
 /// # Errors
 /// When the profile exists and can't be removed.
@@ -135,8 +151,8 @@ pub fn remove_profile() -> io::Result<()> {
     Ok(())
 }
 
-/// Give `sid` read and execute access to `path`, on top of its access list.
-fn grant(path: &Path, sid: &Sid) -> io::Result<()> {
+/// Give `sid` `rights` to `path`, on top of its access list.
+fn grant(path: &Path, sid: &Sid, rights: u32) -> io::Result<()> {
     let name = wide(path.as_os_str());
     let mut old: *mut ACL = ptr::null_mut();
     let mut sd = ptr::null_mut();
@@ -158,7 +174,7 @@ fn grant(path: &Path, sid: &Sid) -> io::Result<()> {
         return Err(io::Error::from_raw_os_error(e.cast_signed()));
     }
     let access = EXPLICIT_ACCESS_W {
-        grfAccessPermissions: GENERIC_READ | GENERIC_EXECUTE,
+        grfAccessPermissions: rights,
         grfAccessMode: GRANT_ACCESS,
         grfInheritance: NO_INHERITANCE,
         Trustee: TRUSTEE_W {
@@ -215,6 +231,8 @@ pub struct Command {
     cwd: Option<PathBuf>,
     max_memory: Option<usize>,
     sandboxed: bool,
+    /// The AppContainer it runs in, sandboxed.
+    sandboxed_as: Option<Sid>,
 }
 
 impl Command {
@@ -230,6 +248,7 @@ impl Command {
             cwd: None,
             max_memory: None,
             sandboxed: false,
+            sandboxed_as: None,
         }
     }
 
@@ -256,6 +275,14 @@ impl Command {
         self
     }
 
+    /// The program to start, when its path is absolute: then
+    /// `CreateProcessW` runs exactly that file and searches nowhere.
+    fn application(&self) -> Option<Vec<u16>> {
+        self.program
+            .is_absolute()
+            .then(|| wide(self.program.as_os_str()))
+    }
+
     /// The command line: the program and the arguments, quoted.
     fn command_line(&self) -> io::Result<Vec<u16>> {
         let mut line = Vec::new();
@@ -278,28 +305,49 @@ impl Command {
         Ok(line)
     }
 
-    /// The environment block: sorted `name=value` strings, each ending in
-    /// NUL, then one more NUL; `None` for Lysis's own.
-    fn environment(&self) -> Option<Vec<u16>> {
-        let mut vars: Vec<Vec<u16>> = self
-            .env
-            .as_ref()?
-            .iter()
-            .map(|(k, v)| {
-                let mut s: Vec<u16> = k.encode_wide().collect();
-                s.push(u16::from(b'='));
-                s.extend(v.encode_wide());
-                s.push(0);
-                s
-            })
-            .collect();
-        vars.sort();
-        let mut block: Vec<u16> = vars.concat();
+    /// The environment block: `name=value` strings sorted by name, case
+    /// ignored, each ending in NUL, then one more NUL; `None` for Lysis's
+    /// own.
+    ///
+    /// # Errors
+    /// When a name is empty or holds `=` or NUL, or a value holds NUL.
+    fn environment(&self) -> io::Result<Option<Vec<u16>>> {
+        let Some(env) = self.env.as_ref() else {
+            return Ok(None);
+        };
+        let bad = || io::Error::new(io::ErrorKind::InvalidInput, "a bad environment variable");
+        let mut vars = Vec::with_capacity(env.len());
+        for (k, v) in env {
+            let k: Vec<u16> = k.encode_wide().collect();
+            let v: Vec<u16> = v.encode_wide().collect();
+            if k.is_empty() || k.contains(&0) || k.contains(&u16::from(b'=')) || v.contains(&0) {
+                return Err(bad());
+            }
+            let upper: Vec<u16> = k
+                .iter()
+                .map(|&c| {
+                    if (0x61..=0x7a).contains(&c) {
+                        c - 0x20
+                    } else {
+                        c
+                    }
+                })
+                .collect();
+            vars.push((upper, k, v));
+        }
+        vars.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut block = Vec::new();
+        for (_, k, v) in vars {
+            block.extend(k);
+            block.push(u16::from(b'='));
+            block.extend(v);
+            block.push(0);
+        }
         if block.is_empty() {
             block.push(0);
         }
         block.push(0);
-        Some(block)
+        Ok(Some(block))
     }
 }
 
@@ -392,10 +440,10 @@ impl Child {
     /// When the system can't say.
     pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
         // SAFETY: the process handle is ours and open.
-        if unsafe { WaitForSingleObject(self.process.as_raw_handle(), 0) } == WAIT_OBJECT_0 {
-            self.status().map(Some)
-        } else {
-            Ok(None)
+        match unsafe { WaitForSingleObject(self.process.as_raw_handle(), 0) } {
+            WAIT_OBJECT_0 => self.status().map(Some),
+            WAIT_FAILED => Err(last_error()),
+            _ => Ok(None),
         }
     }
 }
@@ -436,7 +484,10 @@ fn inheritable(h: &OwnedHandle) -> io::Result<OwnedHandle> {
     Ok(unsafe { OwnedHandle::from_raw_handle(dup) })
 }
 
-/// The job a plugin runs in.
+/// The job a plugin runs in: its memory (per process and for the whole
+/// job), killed with everything in it when the job's last handle closes,
+/// never the desktop, the clipboard, global atoms or system settings, and,
+/// sandboxed, one process only.
 fn job(max_memory: Option<usize>, sandboxed: bool) -> io::Result<OwnedHandle> {
     // SAFETY: an unnamed job with default security.
     let h = unsafe { CreateJobObjectW(ptr::null(), ptr::null()) };
@@ -450,8 +501,9 @@ fn job(max_memory: Option<usize>, sandboxed: bool) -> io::Result<OwnedHandle> {
     let mut flags =
         JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
     if let Some(m) = max_memory {
-        flags |= JOB_OBJECT_LIMIT_PROCESS_MEMORY;
+        flags |= JOB_OBJECT_LIMIT_PROCESS_MEMORY | JOB_OBJECT_LIMIT_JOB_MEMORY;
         info.ProcessMemoryLimit = m;
+        info.JobMemoryLimit = m;
     }
     if sandboxed {
         flags |= JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
@@ -465,6 +517,28 @@ fn job(max_memory: Option<usize>, sandboxed: bool) -> io::Result<OwnedHandle> {
             JobObjectExtendedLimitInformation,
             (&raw const info).cast(),
             u32::try_from(size_of_val(&info)).unwrap_or(u32::MAX),
+        )
+    };
+    if ok == 0 {
+        return Err(last_error());
+    }
+    let ui = JOBOBJECT_BASIC_UI_RESTRICTIONS {
+        UIRestrictionsClass: JOB_OBJECT_UILIMIT_HANDLES
+            | JOB_OBJECT_UILIMIT_READCLIPBOARD
+            | JOB_OBJECT_UILIMIT_WRITECLIPBOARD
+            | JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS
+            | JOB_OBJECT_UILIMIT_DISPLAYSETTINGS
+            | JOB_OBJECT_UILIMIT_GLOBALATOMS
+            | JOB_OBJECT_UILIMIT_DESKTOP
+            | JOB_OBJECT_UILIMIT_EXITWINDOWS,
+    };
+    // SAFETY: the job is ours; `ui` is the struct the class names.
+    let ok = unsafe {
+        SetInformationJobObject(
+            job.as_raw_handle(),
+            JobObjectBasicUIRestrictions,
+            (&raw const ui).cast(),
+            u32::try_from(size_of_val(&ui)).unwrap_or(u32::MAX),
         )
     };
     if ok == 0 {
@@ -542,6 +616,21 @@ impl Drop for Attributes {
 pub(crate) fn start(cmd: &Command, stdio: [&OwnedHandle; 3]) -> io::Result<Child> {
     let ctx =
         |what: &'static str| move |e: io::Error| io::Error::new(e.kind(), format!("{what}: {e}"));
+    let app = cmd.application();
+    let mut line = cmd.command_line()?;
+    let env = cmd.environment()?;
+    let cwd = cmd.cwd.as_ref().map(|d| wide(d.as_os_str()));
+    let job = job(cmd.max_memory, cmd.sandboxed).map_err(ctx("making its job object"))?;
+    let jobs: [HANDLE; 1] = [job.as_raw_handle()];
+    let sid = cmd.sandboxed_as.as_ref().map(|sid| sid.0);
+    let caps = SECURITY_CAPABILITIES {
+        AppContainerSid: sid.unwrap_or(ptr::null_mut()),
+        Capabilities: ptr::null_mut(),
+        CapabilityCount: 0,
+        Reserved: 0,
+    };
+    // Last before the start, so the inheritable duplicates live as briefly
+    // as they can.
     let pipes = [
         inheritable(stdio[0]).map_err(ctx("handing on its pipes"))?,
         inheritable(stdio[1]).map_err(ctx("handing on its pipes"))?,
@@ -552,43 +641,32 @@ pub(crate) fn start(cmd: &Command, stdio: [&OwnedHandle; 3]) -> io::Result<Child
         pipes[1].as_raw_handle(),
         pipes[2].as_raw_handle(),
     ];
-    let job = job(cmd.max_memory, cmd.sandboxed).map_err(ctx("making its job object"))?;
-    let jobs: [HANDLE; 1] = [job.as_raw_handle()];
-    let sid = if cmd.sandboxed {
-        Some(container().map_err(ctx("finding its AppContainer"))?)
-    } else {
-        None
-    };
-    let caps = SECURITY_CAPABILITIES {
-        AppContainerSid: sid.as_ref().map_or(ptr::null_mut(), |s| s.0),
-        Capabilities: ptr::null_mut(),
-        CapabilityCount: 0,
-        Reserved: 0,
-    };
-    let mut attrs = Attributes::new(if cmd.sandboxed { 3 } else { 2 })
+    let mut attrs = Attributes::new(if sid.is_some() { 3 } else { 2 })
         .map_err(ctx("listing its attributes"))?;
-    // SAFETY: each value is the type its attribute takes and lives until
-    // the end of this function, after CreateProcessW.
-    let set = unsafe {
-        attrs.set(
-            PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-            handles.as_ptr().cast(),
-            size_of_val(&handles),
-        )?;
-        attrs.set(
-            PROC_THREAD_ATTRIBUTE_JOB_LIST,
-            jobs.as_ptr().cast(),
-            size_of_val(&jobs),
-        )?;
-        if cmd.sandboxed {
+    let set = (|| {
+        // SAFETY: each value is the type its attribute takes and lives
+        // until the end of this function, after CreateProcessW.
+        unsafe {
             attrs.set(
-                PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
-                (&raw const caps).cast(),
-                size_of_val(&caps),
+                PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                handles.as_ptr().cast(),
+                size_of_val(&handles),
             )?;
+            attrs.set(
+                PROC_THREAD_ATTRIBUTE_JOB_LIST,
+                jobs.as_ptr().cast(),
+                size_of_val(&jobs),
+            )?;
+            if sid.is_some() {
+                attrs.set(
+                    PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
+                    (&raw const caps).cast(),
+                    size_of_val(&caps),
+                )?;
+            }
         }
         Ok::<(), io::Error>(())
-    };
+    })();
     set.map_err(ctx("setting its attributes"))?;
     let mut si = STARTUPINFOEXW::default();
     si.StartupInfo.cb = u32::try_from(size_of::<STARTUPINFOEXW>()).unwrap_or(u32::MAX);
@@ -597,22 +675,19 @@ pub(crate) fn start(cmd: &Command, stdio: [&OwnedHandle; 3]) -> io::Result<Child
     si.StartupInfo.hStdOutput = handles[1];
     si.StartupInfo.hStdError = handles[2];
     si.lpAttributeList = attrs.list();
-    let mut line = cmd.command_line()?;
-    let env = cmd.environment();
-    let cwd = cmd.cwd.as_ref().map(|d| wide(d.as_os_str()));
     let mut pi = PROCESS_INFORMATION::default();
     // SAFETY: every pointer is to a value of ours alive for the call: the
-    // writable command line, the environment block, the working folder,
-    // the startup information with its attribute list, and `pi`. Handles
-    // are inherited, but only the three the list names.
+    // program's path, the writable command line, the environment block,
+    // the working folder, the startup information with its attribute list,
+    // and `pi`. Handles are inherited, but only the three the list names.
     let ok = unsafe {
         CreateProcessW(
-            ptr::null(),
+            app.as_ref().map_or(ptr::null(), |a| a.as_ptr()),
             line.as_mut_ptr(),
             ptr::null(),
             ptr::null(),
             1,
-            EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT,
+            EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | DETACHED_PROCESS,
             env.as_ref().map_or(ptr::null(), |e| e.as_ptr().cast()),
             cwd.as_ref().map_or(ptr::null(), |c| c.as_ptr()),
             &raw const si.StartupInfo,
@@ -626,6 +701,8 @@ pub(crate) fn start(cmd: &Command, stdio: [&OwnedHandle; 3]) -> io::Result<Child
             code.cast_signed(),
         )));
     }
+    drop(attrs);
+    drop(pipes);
     // SAFETY: CreateProcessW gave us both handles, owned by nothing else.
     let (process, thread) = unsafe {
         (
@@ -656,27 +733,35 @@ pub fn command(
 ) -> io::Result<Command> {
     let mut cmd = Command::new(program.path());
     cmd.args(args);
-    cmd.env = Some(
-        env.iter()
-            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
-            .collect(),
-    );
+    let mut vars: Vec<(OsString, OsString)> = env
+        .iter()
+        .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+        .collect();
     cmd.max_memory = Some(usize::try_from(sandbox.max_memory).unwrap_or(usize::MAX));
     cmd.sandboxed = sandbox.enabled;
     if sandbox.enabled {
-        // CreateProcessW sets an AppContainer's own LOCALAPPDATA from the
-        // one it is given, and fails without it (ERROR_ENVVAR_NOT_FOUND).
-        if let (Some(vars), Some(v)) = (cmd.env.as_mut(), std::env::var_os("LOCALAPPDATA")) {
-            vars.push(("LOCALAPPDATA".into(), v));
-        }
+        // CreateProcessW gives an AppContainer its own LOCALAPPDATA, TEMP
+        // and TMP from the LOCALAPPDATA it is given, and fails without it
+        // (ERROR_ENVVAR_NOT_FOUND).
+        let local = std::env::var_os("LOCALAPPDATA").ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "LOCALAPPDATA isn't set, and a plugin's AppContainer needs it",
+            )
+        })?;
+        vars.retain(|(k, _)| !k.eq_ignore_ascii_case("LOCALAPPDATA"));
+        vars.push(("LOCALAPPDATA".into(), local));
         let sid = container()?;
-        let folder = program.path().parent().unwrap_or(program.path());
-        grant(folder, &sid)?;
-        grant(program.path(), &sid)?;
+        let folder = program.folder();
+        // Its working folder: passing through, nothing more.
+        grant(folder, &sid, FILE_TRAVERSE | SYNCHRONIZE)?;
+        grant(program.path(), &sid, GENERIC_READ | GENERIC_EXECUTE)?;
         cmd.current_dir(folder);
+        cmd.sandboxed_as = Some(sid);
     } else {
         cmd.current_dir(cwd);
     }
+    cmd.env = Some(vars);
     Ok(cmd)
 }
 
@@ -712,17 +797,31 @@ mod tests {
     #[test]
     fn the_environment_block_is_sorted_and_ends_in_two_nuls() {
         let mut c = Command::new("p.exe");
-        assert_eq!(c.environment(), None);
+        assert_eq!(c.environment().expect("env"), None);
         c.env = Some(Vec::new());
-        assert_eq!(c.environment(), Some(vec![0, 0]));
-        c.env = Some(vec![("B".into(), "2".into()), ("A".into(), "1".into())]);
-        let want: Vec<u16> = "A=1\0B=2\0\0".encode_utf16().collect();
-        assert_eq!(c.environment(), Some(want));
+        assert_eq!(c.environment().expect("env"), Some(vec![0, 0]));
+        c.env = Some(vec![
+            ("b".into(), "2".into()),
+            ("A0".into(), "3".into()),
+            ("A".into(), "1".into()),
+        ]);
+        let want: Vec<u16> = "A=1\0A0=3\0b=2\0\0".encode_utf16().collect();
+        assert_eq!(c.environment().expect("env"), Some(want));
+        for bad in [
+            ("".into(), "v".into()),
+            ("a=b".into(), "v".into()),
+            ("a".into(), "v\0".into()),
+        ] {
+            c.env = Some(vec![bad]);
+            assert!(c.environment().is_err());
+        }
     }
 
     #[test]
     fn removing_a_missing_profile_is_no_error() {
-        // Whether or not a sandboxed plugin ran on this machine before.
+        // Whether or not an earlier build left one: the second call
+        // certainly finds none.
         remove_profile().expect("remove");
+        remove_profile().expect("remove again");
     }
 }

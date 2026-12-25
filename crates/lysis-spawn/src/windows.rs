@@ -138,7 +138,7 @@ fn nt(status: NTSTATUS) -> io::Result<()> {
 
 /// Make a pipe for a child: the host's end, going `direction`, with a
 /// buffer of `size` octets for each read or write, and the child's end, for
-/// `std::process::Stdio::from` (which makes an inheritable copy of it).
+/// `winproc::start` (which makes an inheritable copy of it for the start).
 ///
 /// # Errors
 /// When the system can't make the pipe or its event.
@@ -210,7 +210,7 @@ pub(crate) fn pipe(direction: Direction, size: usize) -> io::Result<(AsyncPipe, 
     })?;
     let ours = owned(raw)?;
     // The child's end, opened from the host's handle; synchronous, not
-    // inheritable (`Stdio::from` makes the inheritable copy).
+    // inheritable (`winproc::start` makes the inheritable copy).
     attrs.RootDirectory = ours.as_raw_handle() as HANDLE;
     let mut raw = ptr::null_mut();
     // SAFETY: as above.

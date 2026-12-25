@@ -192,8 +192,9 @@ fn misbehave(mode: &str, i: &mut dyn Read, o: &mut dyn Write) {
 /// Try what a sandbox forbids, as `mode` names it, before the hello:
 /// "allowed" or "denied" ("refused" or not for memory; "none" or a count
 /// for descriptors). The files it tries are in `folder`, one of the user's
-/// own that the test made, holding `secret.txt`.
-fn probe(mode: &str, folder: &std::path::Path) -> String {
+/// own that the test made, holding `secret.txt`; `listener` is where the
+/// test listens on loopback.
+fn probe(mode: &str, folder: &std::path::Path, listener: &str) -> String {
     use std::fs;
     let ok = |r: bool| if r { "allowed" } else { "denied" };
     let result = match mode {
@@ -201,6 +202,19 @@ fn probe(mode: &str, folder: &std::path::Path) -> String {
         "probe-list" => ok(fs::read_dir(folder).is_ok()).to_owned(),
         "probe-write" => ok(fs::File::create(folder.join("probe.txt")).is_ok()).to_owned(),
         "probe-socket" => ok(std::net::UdpSocket::bind("127.0.0.1:0").is_ok()).to_owned(),
+        "probe-connect" => ok(std::net::TcpStream::connect_timeout(
+            &listener.parse().expect("address"),
+            Duration::from_secs(2),
+        )
+        .is_ok())
+        .to_owned(),
+        // Its own temporary folder (on Windows, its AppContainer's).
+        "probe-temp" => {
+            let path = std::env::temp_dir().join(format!("lysis-probe-{}", std::process::id()));
+            let made = fs::File::create(&path).is_ok();
+            let _ = fs::remove_file(&path);
+            ok(made).to_owned()
+        }
         "probe-spawn" => ok(if cfg!(windows) {
             std::process::Command::new("cmd.exe")
                 .args(["/D", "/C", "exit 0"])
@@ -292,10 +306,12 @@ fn main() {
     let h = good_hello();
     match mode.as_str() {
         "good" | "env" | "stay" | "bad-exit" | "fork" | "probe-read" | "probe-list"
-        | "probe-write" | "probe-socket" | "probe-spawn" | "probe-fds" | "probe-alloc" => {
+        | "probe-write" | "probe-socket" | "probe-spawn" | "probe-fds" | "probe-alloc"
+        | "probe-connect" | "probe-temp" => {
             let implementation = if mode.starts_with("probe-") {
                 let folder = std::env::args_os().nth(2).unwrap_or_default();
-                probe(&mode, std::path::Path::new(&folder))
+                let listener = std::env::args().nth(3).unwrap_or_default();
+                probe(&mode, std::path::Path::new(&folder), &listener)
             } else if mode == "fork" {
                 format!("child {}", spawn_self("sleep", false, false))
             } else if mode == "env" {

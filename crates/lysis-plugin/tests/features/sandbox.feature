@@ -5,8 +5,8 @@ Feature: The plugin sandbox
   whose digest was checked when it started, never the file in its folder.
   The config file can turn the sandbox off for a plugin it trusts; the
   memory, time and output limits apply either way. Lysis has a sandbox on
-  Linux (seccomp, Landlock and namespaces) and on Windows (an AppContainer
-  and a job object).
+  Linux (seccomp and Landlock) and on Windows (an AppContainer of its own
+  for each start, and a job object).
 
   @sandbox
   Scenario Outline: A sandboxed plugin can't reach outside its pipes
@@ -14,11 +14,13 @@ Feature: The plugin sandbox
     Then the plugin's impl is "<probe> denied"
 
     Examples:
-      | probe       |
-      | probe-read  |
-      | probe-list  |
-      | probe-write |
-      | probe-spawn |
+      | probe         |
+      | probe-read    |
+      | probe-list    |
+      | probe-write   |
+      | probe-spawn   |
+      | probe-connect |
+      | probe-temp    |
 
   @linux
   Scenario: A sandboxed plugin can't open a socket
@@ -37,10 +39,11 @@ Feature: The plugin sandbox
     Then the plugin's impl is "<probe> allowed"
 
     Examples:
-      | probe       |
-      | probe-read  |
-      | probe-list  |
-      | probe-spawn |
+      | probe         |
+      | probe-read    |
+      | probe-list    |
+      | probe-spawn   |
+      | probe-connect |
 
   @linux
   Scenario: With the sandbox off, a plugin can open a socket

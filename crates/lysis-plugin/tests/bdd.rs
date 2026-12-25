@@ -132,10 +132,22 @@ fn probe_folder() -> &'static Path {
         .path()
 }
 
+/// Where the test listens on loopback for the probes, for the whole run.
+fn listener() -> &'static str {
+    static LISTENER: OnceLock<(std::net::TcpListener, String)> = OnceLock::new();
+    &LISTENER
+        .get_or_init(|| {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").expect("listen");
+            let at = l.local_addr().expect("address").to_string();
+            (l, at)
+        })
+        .1
+}
+
 fn start(w: &HostWorld, mode: &str) -> lysis_plugin::Result<Plugin> {
     let folder = probe_folder().as_os_str();
     let args: &[&OsStr] = if mode.starts_with("probe-") {
-        &[OsStr::new(mode), folder]
+        &[OsStr::new(mode), folder, OsStr::new(listener())]
     } else {
         &[OsStr::new(mode)]
     };
