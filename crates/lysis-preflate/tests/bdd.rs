@@ -18,7 +18,7 @@ use lysis_plugin::proto::Forwarded;
 use lysis_plugin::serve::Transform;
 use lysis_plugin::set::{EXE_SUFFIX, InstalledPlugin, PLATFORM, PluginSet, Trust};
 use lysis_preflate::format::{Header, Params, Segment};
-use lysis_preflate::{FORMAT, MAX_EXPANSION, PLUGIN_ID, PREP, Preflate};
+use lysis_preflate::{FORMAT, MAX_EXPANSION, PDF, PLUGIN_ID, PREP, Preflate};
 use lysis_trust::asn1::TransformOffer;
 
 #[derive(Debug, Default, World)]
@@ -35,6 +35,8 @@ struct PrepWorld {
     output_size: Option<u64>,
     folder: Option<tempfile::TempDir>,
     installed: Option<InstalledPlugin>,
+    /// The step the file was prepped with, when it wasn't the deflate one.
+    step: Option<der::asn1::ObjectIdentifier>,
 }
 
 impl PrepWorld {
@@ -49,7 +51,7 @@ impl PrepWorld {
     fn undo(&self) -> Result<Vec<u8>, String> {
         let (params, data) = self.prepped();
         let size = self.output_size.unwrap_or(self.file.len() as u64);
-        Preflate.inverse(&PREP, FORMAT, params, data.clone(), size)
+        Preflate.inverse(&self.step.unwrap_or(PREP), FORMAT, params, data.clone(), size)
     }
 }
 
@@ -510,7 +512,7 @@ fn impl_names(_w: &mut PrepWorld, what: String) {
 )]
 fn offers(_w: &mut PrepWorld, writes: u64, reads: u64) {
     let (_, offers) = Preflate.hello();
-    assert_eq!(offers.len(), 1);
+    assert_eq!(offers.len(), 2);
     assert_eq!(offers[0].id, PREP);
     assert_eq!(offers[0].writes, writes);
     assert_eq!(offers[0].reads, vec![reads]);
@@ -573,12 +575,15 @@ fn install(w: &mut PrepWorld) {
         EXE_SUFFIX,
         |m| {
             m.plugin_id = PLUGIN_ID;
-            m.transforms = vec![TransformOffer {
-                id: PREP,
-                writes: FORMAT,
-                max_expansion: Some(MAX_EXPANSION),
-                reads: vec![FORMAT],
-            }];
+            m.transforms = [PREP, PDF]
+                .into_iter()
+                .map(|id| TransformOffer {
+                    id,
+                    writes: FORMAT,
+                    max_expansion: Some(MAX_EXPANSION),
+                    reads: vec![FORMAT],
+                })
+                .collect();
             lysis_testkit::signed_der_wide(m, &PLUGIN_ID.to_string())
         },
     );
@@ -642,6 +647,260 @@ fn host_undo(w: &mut PrepWorld) {
         got == w.file,
         "undoing through the host didn't give the file"
     );
+}
+
+
+// PDF files.
+
+/// How one PDF stream object is written.
+#[derive(Clone, Copy, Debug, Default)]
+struct PdfStream {
+    indirect_length: bool,
+    filter_array: bool,
+    decode_params: bool,
+    crlf: bool,
+    object_stream: bool,
+    /// Not FlateDecode: random octets under DCTDecode.
+    dct: bool,
+}
+
+/// Octets no codec can shrink, the same every run.
+fn noise(len: usize) -> Vec<u8> {
+    let mut s = 11u64;
+    (0..len)
+        .map(|_| {
+            s = s
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (s >> 56) as u8
+        })
+        .collect()
+}
+
+/// A PDF of `streams`, each `len` octets of text (or random octets under
+/// DCTDecode), compressed at `level`, with a cross-reference table and a
+/// trailer; `encrypted` adds an `/Encrypt` entry to the trailer.
+fn pdf(streams: &[PdfStream], len: usize, level: u32, encrypted: bool) -> (Vec<u8>, Vec<Vec<u8>>) {
+    let mut out = b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n".to_vec();
+    let mut offsets = Vec::new();
+    let mut texts = Vec::new();
+    let mut n = 1;
+    for (i, s) in streams.iter().enumerate() {
+        let (data, filter) = if s.dct {
+            (noise(len), "/DCTDecode")
+        } else {
+            let t = text(len, u32::try_from(i).expect("small") + 1);
+            let z = zlib(&t, level);
+            texts.push(t);
+            (z, "/FlateDecode")
+        };
+        let filter = if s.filter_array {
+            format!("[{filter}]")
+        } else {
+            filter.to_owned()
+        };
+        let length = if s.indirect_length {
+            format!("{} 0 R", n + 1)
+        } else {
+            data.len().to_string()
+        };
+        let mut dict = format!("/Length {length} /Filter {filter}");
+        if s.decode_params {
+            dict.push_str(" /DecodeParms << /Predictor 12 /Columns 4 >>");
+        }
+        if s.object_stream {
+            dict.push_str(" /Type /ObjStm /N 2 /First 10");
+        }
+        offsets.push(out.len());
+        out.extend_from_slice(format!("{n} 0 obj\n<< {dict} >>\nstream").as_bytes());
+        out.extend_from_slice(if s.crlf { b"\r\n" } else { b"\n" });
+        out.extend_from_slice(&data);
+        out.extend_from_slice(b"\nendstream\nendobj\n");
+        n += 1;
+        if s.indirect_length {
+            offsets.push(out.len());
+            out.extend_from_slice(format!("{n} 0 obj\n{}\nendobj\n", data.len()).as_bytes());
+            n += 1;
+        }
+    }
+    let xref = out.len();
+    out.extend_from_slice(format!("xref\n0 {n}\n0000000000 65535 f \n").as_bytes());
+    for o in &offsets {
+        out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+    }
+    let encrypt = if encrypted { " /Encrypt 99 0 R" } else { "" };
+    out.extend_from_slice(
+        format!("trailer\n<< /Size {n} /Root 1 0 R{encrypt} >>\nstartxref\n{xref}\n%%EOF\n")
+            .as_bytes(),
+    );
+    (out, texts)
+}
+
+fn set_pdf(w: &mut PrepWorld, streams: &[PdfStream], len: usize, level: u32, encrypted: bool) {
+    let (file, texts) = pdf(streams, len, level, encrypted);
+    w.file = file;
+    w.texts = texts;
+}
+
+#[given(expr = "a PDF with {int} FlateDecode streams of {int} octets of text")]
+fn pdf_streams(w: &mut PrepWorld, n: usize, len: usize) {
+    set_pdf(w, &vec![PdfStream::default(); n], len, 6, false);
+}
+
+#[given(expr = "an encrypted PDF with {int} FlateDecode streams of {int} octets of text")]
+fn pdf_encrypted(w: &mut PrepWorld, n: usize, len: usize) {
+    set_pdf(w, &vec![PdfStream::default(); n], len, 6, true);
+}
+
+#[given(expr = "a PDF with a FlateDecode stream of {int} octets of text {}")]
+fn pdf_written(w: &mut PrepWorld, len: usize, how: String) {
+    let mut s = PdfStream::default();
+    let mut level = 6;
+    match how.as_str() {
+        "with an indirect length" => s.indirect_length = true,
+        "with its filter in an array" => s.filter_array = true,
+        "with decode params in a nested dictionary" => s.decode_params = true,
+        "with CRLF after the stream keyword" => s.crlf = true,
+        "as an object stream" => s.object_stream = true,
+        "at compression level 1" => level = 1,
+        "at compression level 9" => level = 9,
+        other => panic!("no such stream: {other}"),
+    }
+    set_pdf(w, &[s], len, level, false);
+}
+
+#[given(expr = "a PDF with a DCTDecode stream and a FlateDecode stream of {int} octets of text")]
+fn pdf_dct_and_flate(w: &mut PrepWorld, len: usize) {
+    let dct = PdfStream {
+        dct: true,
+        ..PdfStream::default()
+    };
+    set_pdf(w, &[dct, PdfStream::default()], len, 6, false);
+}
+
+#[given("a PDF with a DCTDecode stream only")]
+fn pdf_dct_only(w: &mut PrepWorld) {
+    let dct = PdfStream {
+        dct: true,
+        ..PdfStream::default()
+    };
+    set_pdf(w, &[dct], 30000, 6, false);
+}
+
+#[given(
+    expr = "a PDF with {int} FlateDecode streams of {int} octets of text, cut short in the second"
+)]
+fn pdf_cut(w: &mut PrepWorld, n: usize, len: usize) {
+    set_pdf(w, &vec![PdfStream::default(); n], len, 6, false);
+    // Cut in the middle of the second stream's data.
+    let at = w
+        .file
+        .windows(7)
+        .enumerate()
+        .filter(|(_, x)| x == b"stream\n")
+        .map(|(i, _)| i)
+        .filter(|&i| !w.file[..i].ends_with(b"end"))
+        .nth(1)
+        .expect("second stream");
+    w.file.truncate(at + 7 + 100);
+    w.texts.truncate(1);
+}
+
+#[when("the file is prepped by the PDF step")]
+fn prep_pdf(w: &mut PrepWorld) {
+    w.step = Some(PDF);
+    let limit = w.limit.unwrap_or(1 << 30);
+    let got = Preflate.forward(&PDF, w.file.clone(), limit).expect("forward");
+    w.prepped = Some(match got {
+        Forwarded::Output { params, data } => {
+            assert!(data.len() as u64 <= limit, "past the output limit");
+            Some((params, data))
+        }
+        Forwarded::Declined => None,
+    });
+}
+
+#[then("undoing it with the PDF step gives the original file")]
+fn undone_pdf(w: &mut PrepWorld) {
+    let (params, data) = w.prepped();
+    let got = Preflate
+        .inverse(&PDF, FORMAT, params, data.clone(), w.file.len() as u64)
+        .expect("undo");
+    assert!(got == w.file, "undoing didn't give the original file");
+}
+
+#[then(
+    expr = "the plugin offers the PDF prep step writing format {int} and reading format {int}"
+)]
+fn offers_pdf(_w: &mut PrepWorld, writes: u64, reads: u64) {
+    let (_, offers) = Preflate.hello();
+    let o = offers.iter().find(|o| o.id == PDF).expect("the PDF step");
+    assert_eq!(o.writes, writes);
+    assert_eq!(o.reads, vec![reads]);
+}
+
+#[then(expr = "the PDF prep step's expansion bound is {int}")]
+fn expansion_pdf(_w: &mut PrepWorld, n: u64) {
+    let (_, offers) = Preflate.hello();
+    let o = offers.iter().find(|o| o.id == PDF).expect("the PDF step");
+    assert_eq!(o.max_expansion, Some(n));
+}
+
+/// A head written as text, with `\xNN` for an octet.
+fn head_text(s: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'\\' && b.get(i + 1) == Some(&b'x') {
+            let hexs = std::str::from_utf8(&b[i + 2..i + 4]).expect("hex");
+            out.push(u8::from_str_radix(hexs, 16).expect("hex"));
+            i += 4;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+#[then(expr = "the PDF step takes a stream named {string} starting with {string}")]
+fn pdf_takes(_w: &mut PrepWorld, name: String, head: String) {
+    assert!(Preflate.takes(&PDF, &name, &head_text(&head)));
+}
+
+#[then(expr = "the PDF step doesn't take a stream named {string} starting with {string}")]
+fn pdf_not_takes(_w: &mut PrepWorld, name: String, head: String) {
+    assert!(!Preflate.takes(&PDF, &name, &head_text(&head)));
+}
+
+#[then(expr = "the deflate step doesn't take a stream named {string} starting with {string}")]
+fn deflate_not_takes(_w: &mut PrepWorld, name: String, head: String) {
+    assert!(!Preflate.takes(&PREP, &name, &head_text(&head)));
+}
+
+#[when("the host preps the file with the PDF step through the installed plugin")]
+fn host_prep_pdf(w: &mut PrepWorld) {
+    let mut p =
+        Plugin::start(w.installed.as_ref().expect("installed"), &[], limits()).expect("start");
+    let got = p.forward(&PDF, &w.file, 1 << 30).expect("forward");
+    p.finish().expect("finish");
+    w.prepped = Some(match got {
+        Forwarded::Output { params, data } => Some((params, data)),
+        Forwarded::Declined => None,
+    });
+}
+
+#[then("undoing it with the PDF step through the installed plugin gives the original file")]
+fn host_undo_pdf(w: &mut PrepWorld) {
+    let (params, data) = w.prepped().clone();
+    let mut p =
+        Plugin::start(w.installed.as_ref().expect("installed"), &[], limits()).expect("start");
+    let got = p
+        .inverse(&PDF, FORMAT, &params, &data, w.file.len() as u64)
+        .expect("inverse");
+    p.finish().expect("finish");
+    assert!(got == w.file, "undoing through the host didn't give the file");
 }
 
 #[tokio::main]
