@@ -669,6 +669,45 @@ struct PdfStream {
     dct: bool,
 }
 
+/// The objects of an object stream of about `len` octets: page
+/// dictionaries, numbered from 100.
+fn objects(len: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut size = 0;
+    while size < len {
+        let o = format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents {} 0 R >>\n",
+            out.len() + 1000
+        );
+        size += o.len();
+        out.push(o);
+    }
+    out
+}
+
+/// An object stream's header, the object numbers and offsets, then its
+/// objects.
+fn object_stream(len: usize) -> Vec<u8> {
+    let objs = objects(len);
+    let mut header = String::new();
+    let mut at = 0;
+    for (i, o) in objs.iter().enumerate() {
+        header.push_str(&format!("{} {at} ", i + 100));
+        at += o.len();
+    }
+    let mut out = header.into_bytes();
+    out.extend(objs.concat().into_bytes());
+    out
+}
+
+/// The object count and the offset of the first object, for the stream
+/// [`object_stream`] makes.
+fn object_stream_header(len: usize) -> (usize, usize) {
+    let objs = objects(len);
+    let first = object_stream(len).len() - objs.concat().len();
+    (objs.len(), first)
+}
+
 /// Octets no codec can shrink, the same every run.
 fn noise(len: usize) -> Vec<u8> {
     let mut s = 11u64;
@@ -694,7 +733,11 @@ fn pdf(streams: &[PdfStream], len: usize, level: u32, encrypted: bool) -> (Vec<u
         let (data, filter) = if s.dct {
             (noise(len), "/DCTDecode")
         } else {
-            let t = text(len, u32::try_from(i).expect("small") + 1);
+            let t = if s.object_stream {
+                object_stream(len)
+            } else {
+                text(len, u32::try_from(i).expect("small") + 1)
+            };
             let z = zlib(&t, level);
             texts.push(t);
             (z, "/FlateDecode")
@@ -714,7 +757,8 @@ fn pdf(streams: &[PdfStream], len: usize, level: u32, encrypted: bool) -> (Vec<u
             dict.push_str(" /DecodeParms << /Predictor 12 /Columns 4 >>");
         }
         if s.object_stream {
-            dict.push_str(" /Type /ObjStm /N 2 /First 10");
+            let (n, first) = object_stream_header(len);
+            dict.push_str(&format!(" /Type /ObjStm /N {n} /First {first}"));
         }
         offsets.push(out.len());
         out.extend_from_slice(format!("{n} 0 obj\n<< {dict} >>\nstream").as_bytes());

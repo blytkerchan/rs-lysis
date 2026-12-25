@@ -71,6 +71,18 @@ fn step_takes(step: &ObjectIdentifier, kind: scan::Kind) -> bool {
     }
 }
 
+/// Refuses a step or format version this plugin doesn't write: both steps
+/// share format 1's layout, so the check is the only thing that tells them
+/// apart when undoing.
+fn check_step(step: &ObjectIdentifier, format: u64) -> Result<(), String> {
+    if (*step != PREP && *step != PDF) || format != FORMAT {
+        return Err(format!(
+            "this plugin doesn't read format {format} of {step}"
+        ));
+    }
+    Ok(())
+}
+
 /// The plugin: the preflate prep step and the preflate PDF prep step, each
 /// format 1.
 #[derive(Debug, Default)]
@@ -106,7 +118,13 @@ impl Transform for Preflate {
     /// [`OVERHEAD`]. Undoing 30 MB of text that is all literals measured
     /// about two thirds of it. A crafted stream can need more, and the
     /// host's memory limit stops it.
-    fn memory(&mut self, _: &ObjectIdentifier, _: u64, params: &[u8]) -> Result<u64, String> {
+    fn memory(
+        &mut self,
+        step: &ObjectIdentifier,
+        format: u64,
+        params: &[u8],
+    ) -> Result<u64, String> {
+        check_step(step, format)?;
         let p = prep::params(params)?;
         let part = std::mem::size_of::<format::Segment>() as u64;
         [
@@ -152,12 +170,13 @@ impl Transform for Preflate {
 
     fn inverse(
         &mut self,
-        _: &ObjectIdentifier,
-        _: u64,
+        step: &ObjectIdentifier,
+        format: u64,
         params: &[u8],
         input: Vec<u8>,
         output_size: u64,
     ) -> Result<Vec<u8>, String> {
+        check_step(step, format)?;
         prep::undo(params, &input, output_size)
     }
 }
@@ -176,6 +195,23 @@ mod tests {
         assert!(matches!(got, Forwarded::Declined));
         let got = Preflate.forward(&PREP, f, 1 << 20).expect("forward");
         assert!(matches!(got, Forwarded::Output { .. }));
+    }
+
+    #[test]
+    fn other_steps_and_formats_are_refused() {
+        let other = ObjectIdentifier::new_unwrap("1.3.6.1.4.1.49974.1.0.1.2.1.2.3");
+        for (step, format) in [(other, FORMAT), (PREP, 2), (PDF, 0)] {
+            assert!(Preflate.memory(&step, format, &[]).is_err());
+            let e = Preflate
+                .inverse(&step, format, &[], vec![], 0)
+                .expect_err("another step");
+            assert!(e.contains("doesn't read format"), "{e}");
+        }
+        assert!(matches!(
+            Preflate.forward(&other, b"%PDF-1.7".to_vec(), 1 << 20),
+            Ok(Forwarded::Declined)
+        ));
+        assert!(!Preflate.takes(&other, "a.gz", b"\x1f\x8b\x08"));
     }
 
     #[test]
