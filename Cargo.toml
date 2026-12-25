@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/lysis", "crates/lysis-plugin", "crates/lysis-trust", "crates/lysis-testkit", "crates/lysis-cli", "crates/lysis-winacl", "crates/lysis-spawn", "crates/coverage-gate"]
+members = ["crates/lysis", "crates/lysis-plugin", "crates/lysis-trust", "crates/lysis-testkit", "crates/lysis-cli", "crates/lysis-winacl", "crates/lysis-spawn", "crates/lysis-preflate", "crates/coverage-gate"]
 exclude = ["fuzz"]
 
 [workspace.package]
@@ -72,3 +72,11 @@ opt-level = 3
 [profile.release]
 lto = true
 codegen-units = 1
+
+# preflate is about a hundred times slower unoptimised; the preflate
+# plugin's scenarios take real streams apart and rebuild them.
+[profile.dev.package.preflate-rs]
+opt-level = 3
+
+[profile.dev.package.cabac]
+opt-level = 3

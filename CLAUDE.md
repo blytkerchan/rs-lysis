@@ -24,6 +24,15 @@ The workspace forbids `unsafe`, except in these named crates:
 Keep it there, small, with a `// SAFETY:` comment on every block, and don't
 add `unsafe` anywhere else.
 
+## The preflate plugin
+
+`crates/lysis-preflate` is a plugin program, released on its own. It
+depends on preflate-rs, whose `cabac` dependency is LGPL-3.0-or-later, so no
+other crate may depend on it: the Lysis library and CLI must stay free of
+LGPL code. Its prepped stream is an archive format (format 1, described in
+its `format` module and in `docs/design.md`); changing what it writes, or
+the preflate-rs version, is a new format version, never an edit to format 1.
+
 ## Developer roots
 
 `lysis-trust`'s `dev-roots` feature (forwarded by `lysis-plugin`) lets a

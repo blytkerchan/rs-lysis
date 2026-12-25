@@ -20,6 +20,14 @@ updates:
     labels:
       - dependencies
       - rust
+    # The preflate plugin's format 1 is the corrections preflate-rs 0.7.6
+    # writes, read back through bitcode and cabac as they are now: a bump of
+    # any of the three is a new format version, made by hand, never an
+    # update.
+    ignore:
+      - dependency-name: preflate-rs
+      - dependency-name: cabac
+      - dependency-name: bitcode
     groups:
       # Crates that are released together and must move together, so one is
       # never bumped alone and breaks the build.
@@ -33,7 +41,7 @@ updates:
       rustcrypto-hashes:
         patterns: ["sha2", "sha3", "digest"]
       preflate:
-        patterns: ["preflate-rs", "preflate-container*"]
+        patterns: ["preflate-container*"]
       openzl:
         patterns: ["openzl-sys", "rust-openzl*"]
       cucumber:
