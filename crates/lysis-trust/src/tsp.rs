@@ -50,7 +50,8 @@ struct Parts<'a> {
 }
 
 /// Check `token` as a timestamp over `signature`, its authority chained to
-/// `tsa_roots` and not revoked per `crls`, at `now`.
+/// `tsa_roots` and not revoked per `crls`, at `now`. Returns the time it
+/// gives and any warning about its authority's CRLs.
 pub(crate) fn check(
     token: &[u8],
     signature: &[u8],
@@ -59,7 +60,7 @@ pub(crate) fn check(
     policy: &TrustPolicy,
     limits: &TrustLimits,
     now: u64,
-) -> Result<Stamp> {
+) -> Result<(Stamp, Vec<String>)> {
     let parts = parts(token)?;
     if parts.certificates.len() > limits.max_token_certificates {
         return limit(format!(
@@ -84,8 +85,22 @@ pub(crate) fn check(
         return refused(format!("a timestamp's authority isn't trusted: {why}"));
     }
     path.check_tsa(policy, now, stamp.lo, stamp.hi)?;
-    crl::check(&path, crls, crl::When::Now(now), policy)?;
-    Ok(stamp)
+    // The authority's CRL need only postdate the signing time (Ronald,
+    // 2026-12-25: "what you're looking for is that the timestamp of the CRL
+    // post dates the time of signing"), so a restore long after the bundled
+    // CRLs' next update still works.
+    let warnings = crl::check(
+        &path,
+        crls,
+        crl::When::Signed {
+            at: stamp.hi,
+            grace: 0,
+        },
+        crl::Role::Authority,
+        policy,
+        now,
+    )?;
+    Ok((stamp, warnings))
 }
 
 fn oid(t: &Tlv<'_>) -> Result<ObjectIdentifier> {

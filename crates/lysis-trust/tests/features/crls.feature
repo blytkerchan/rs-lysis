@@ -147,10 +147,10 @@ Feature: Revocation of plugin signers against the signing time
     When the plugin is checked
     Then it is refused because "no CRL from a certificate's issuer"
 
-  Scenario: A plugin signed just now waits for a CRL issued after the grace period
+  Scenario: A plugin signed just now waits for CRLs issued after it
     Given the timestamp is 0 seconds after now
     When the plugin is checked
-    Then it is refused because "too soon after the signing time"
+    Then it is refused because "issued before the signing time"
 
   Scenario: A CRL issued too soon after the signing time doesn't count
     Given the issuing CA's only CRL was issued 1 day after the signing time
