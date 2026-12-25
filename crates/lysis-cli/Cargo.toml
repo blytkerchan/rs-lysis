@@ -40,9 +40,11 @@ lysis-winacl.workspace = true
 
 [dev-dependencies]
 lysis-testkit.workspace = true
+lysis-trust.workspace = true
 cucumber.workspace = true
 tokio.workspace = true
 tempfile.workspace = true
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 
 [[test]]
 name = "bdd"
