@@ -19,7 +19,14 @@ Feature: The plugin sandbox
       | probe-list    |
       | probe-write   |
       | probe-spawn   |
-      | probe-connect |
+
+  # On Windows, Winsock doesn't start in an empty environment (it needs
+  # SystemRoot), so a connection fails there whatever the sandbox allows;
+  # the network is closed by the AppContainer having no capabilities.
+  @linux
+  Scenario: A sandboxed plugin can't connect over loopback
+    Given the test plugin in mode "probe-connect"
+    Then the plugin's impl is "probe-connect denied"
 
   # On Windows a sandboxed plugin's temporary folder is its AppContainer's
   # own, made for that start and removed with its profile afterwards.
@@ -50,8 +57,6 @@ Feature: The plugin sandbox
       | probe-list    |
       | probe-spawn   |
 
-  # On Windows, Winsock doesn't start in an empty environment (it needs
-  # SystemRoot), so only Linux shows the network open with the sandbox off.
   @linux
   Scenario: With the sandbox off, a plugin can connect over loopback
     Given the sandbox is off

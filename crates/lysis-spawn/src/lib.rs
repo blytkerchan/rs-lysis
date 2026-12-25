@@ -49,9 +49,10 @@ pub use windows::{Pipes, spawn};
 #[cfg(windows)]
 pub use winproc::{Child, Command, PROFILE, command};
 
-/// Remove what the sandbox leaves on the system, if anything: on Windows,
-/// the AppContainer profile sandboxed plugins run in (`Vlinder.Lysis.Plugin`),
-/// which is made the first time one starts. Elsewhere there is nothing.
+/// Remove what an earlier build's sandbox left on the system, if anything:
+/// on Windows, the shared AppContainer profile (`Vlinder.Lysis.Plugin`)
+/// that build made. Each start now makes its own profile and removes it
+/// when the plugin is gone. Elsewhere there is nothing.
 ///
 /// # Errors
 /// When there is something and it can't be removed.

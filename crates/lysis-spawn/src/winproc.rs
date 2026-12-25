@@ -103,9 +103,8 @@ struct Sid(PSID);
 
 impl Drop for Sid {
     fn drop(&mut self) {
-        // SAFETY: the SID came from CreateAppContainerProfile or
-        // DeriveAppContainerSidFromAppContainerName, which say to free it
-        // with FreeSid, once.
+        // SAFETY: the SID came from CreateAppContainerProfile, which says to
+        // free it with FreeSid, once.
         unsafe { FreeSid(self.0) };
     }
 }
@@ -490,9 +489,13 @@ impl Drop for Child {
             // The profile goes only once nothing runs in it: end the job and
             // wait a little for the process (the host has usually reaped it).
             // SAFETY: both handles are ours and open.
-            unsafe {
+            let gone = unsafe {
                 TerminateJobObject(self.job.as_raw_handle(), 1);
-                WaitForSingleObject(self.process.as_raw_handle(), 5000);
+                WaitForSingleObject(self.process.as_raw_handle(), 5000) == WAIT_OBJECT_0
+            };
+            if !gone {
+                // Never delete a profile something may still run in: leave it.
+                std::mem::forget(self.profile.take());
             }
         }
     }
