@@ -93,6 +93,16 @@ Feature: Plugins
     Then the output lists "a.txt" with the codec "1.3.6.1.4.1.49974.1.0.1.2.99.1.1 format 1 (no plugin)"
 
   @plugins
+  Scenario: A timestamp authority's CRL past its next update still counts, with a warning
+    Given the test plugin is installed and its roots are in the config file
+    And a CRL past its next update from the test timestamp authority's CA is beside the plugin
+    And an archive "p.lys" holding "a.txt" made by the test plugin's codec
+    When I run lysis with "extract -C out p.lys"
+    Then it succeeds
+    And "out/a.txt" holds what was crafted
+    And the error output mentions "warning: the plugin lysis-test-plugin: a CRL for the timestamp authority's path is past its next update"
+
+  @plugins
   Scenario: A plugin the config doesn't trust is ignored, saying why
     Given the test plugin is installed and its roots are in the config file
     And the config file trusts no developer roots

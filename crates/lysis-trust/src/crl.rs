@@ -207,10 +207,30 @@ fn enc(v: &impl Encode) -> Result<Vec<u8>> {
 /// When the certificates on a path are checked.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum When {
-    /// At a timestamp's signing time (its `genTime` plus its accuracy).
-    Signed(u64),
+    /// At a timestamp's signing time (its `genTime` plus its accuracy):
+    /// the deciding CRL must have been issued at least `grace` seconds
+    /// after it.
+    Signed { at: u64, grace: u64 },
     /// Now, with no timestamp.
     Now(u64),
+}
+
+/// Which path a CRL is checked for, as a warning names it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Role {
+    /// The plugin signer's.
+    Signer,
+    /// The timestamp authority's.
+    Authority,
+}
+
+impl Role {
+    const fn path(self) -> &'static str {
+        match self {
+            Self::Signer => "the signer's path",
+            Self::Authority => "the timestamp authority's path",
+        }
+    }
 }
 
 /// Order CRLs by `cRLNumber`, which carries no leading zeros.
@@ -218,8 +238,21 @@ fn number_order(a: &Crl, b: &Crl) -> std::cmp::Ordering {
     (a.number.len(), &a.number).cmp(&(b.number.len(), &b.number))
 }
 
-/// Check every certificate on `path` against `crls` at `when`.
-pub(crate) fn check(path: &Path<'_>, crls: &[Crl], when: When, policy: &TrustPolicy) -> Result<()> {
+/// Check every certificate on `path` against `crls` at `when`, `now` being
+/// the time it is checked. Returns a warning for each deciding CRL past its
+/// next update: against a signing time it still counts (Ronald, 2026-12-25:
+/// "I would warn for staleness. I wouldn't put a limit on it, and I
+/// wouldn't refuse a CRL because it's stale"), but a newer one may list a
+/// revocation it doesn't.
+pub(crate) fn check(
+    path: &Path<'_>,
+    crls: &[Crl],
+    when: When,
+    role: Role,
+    policy: &TrustPolicy,
+    now: u64,
+) -> Result<Vec<String>> {
+    let mut warnings = Vec::new();
     for (i, c) in path.certs.iter().enumerate() {
         let issuer = path.certs.get(i + 1).copied().unwrap_or(path.root);
         let allowed = if i + 1 < path.certs.len() {
@@ -254,7 +287,12 @@ pub(crate) fn check(path: &Path<'_>, crls: &[Crl], when: When, policy: &TrustPol
             );
         }
         let (fresh, at) = match when {
-            When::Signed(t) => (crl.this_update >= t.saturating_add(policy.crl_grace()), t),
+            // A CRL dated past now (beyond the clock skew) can't vouch yet.
+            When::Signed { at, grace } => (
+                crl.this_update >= at.saturating_add(grace)
+                    && crl.this_update <= now.saturating_add(policy.clock_skew()),
+                at,
+            ),
             When::Now(now) => (
                 crl.this_update <= now && crl.next_update.is_some_and(|n| now <= n),
                 now,
@@ -264,11 +302,42 @@ pub(crate) fn check(path: &Path<'_>, crls: &[Crl], when: When, policy: &TrustPol
         // but a revocation it lists still counts.
         if !fresh && policy.crl_required() {
             return refused(match when {
-                When::Signed(_) => {
-                    "the newest CRL from a certificate's issuer was issued too soon after the signing time (plugin-crl-grace)"
+                When::Signed { .. }
+                    if crl.this_update > now.saturating_add(policy.clock_skew()) =>
+                {
+                    format!(
+                        "the newest CRL from an issuer on {} is dated in the future",
+                        role.path()
+                    )
                 }
-                When::Now(_) => "the newest CRL from a certificate's issuer isn't current",
+                When::Signed { grace: 0, .. } => format!(
+                    "the newest CRL from an issuer on {} was issued before the signing time",
+                    role.path()
+                ),
+                When::Signed { .. } => format!(
+                    "the newest CRL from an issuer on {} was issued too soon after the signing time (plugin-crl-grace)",
+                    role.path()
+                ),
+                When::Now(_) => {
+                    "the newest CRL from a certificate's issuer isn't current".to_owned()
+                }
             });
+        }
+        // The warning goes by the issuer's newest CRL, covering or not: a
+        // newer one's revocations count below, so an old deciding CRL for
+        // an expired certificate is no reason to warn when a current one is
+        // at hand.
+        let newest = issued.iter().copied().max_by(|a, b| number_order(a, b));
+        if matches!(when, When::Signed { .. })
+            && newest.is_some_and(|n| n.next_update.is_none_or(|u| u < now))
+        {
+            let w = format!(
+                "a CRL for {} is past its next update or gives none, so a newer one may list a revocation it doesn't",
+                role.path()
+            );
+            if !warnings.contains(&w) {
+                warnings.push(w);
+            }
         }
         // The deciding CRL, and any newer one from the issuer, even one that
         // can't vouch for an expired certificate: a revocation it lists
@@ -278,14 +347,20 @@ pub(crate) fn check(path: &Path<'_>, crls: &[Crl], when: When, policy: &TrustPol
             .filter(|o| number_order(o, crl).is_ge())
             .find_map(|o| o.entries.iter().find(|e| e.serial == c.serial));
         if let Some(e) = entry {
-            let from = match (e.invalidity, e.compromise) {
-                (Some(t), _) => t,
-                (None, true) => c.not_before,
-                (None, false) => e.revoked,
+            // On the authority's path, a compromised key refuses every
+            // timestamp it made, whatever date the entry gives: the
+            // authority sets the signing time itself, so a stolen key could
+            // stamp a time before any date (Ronald, 2026-12-25: a key
+            // compromise refuses everything the key signed, whatever the
+            // date).
+            let from = match (e.invalidity, e.compromise, role) {
+                (_, true, Role::Authority) | (None, true, Role::Signer) => c.not_before,
+                (Some(t), _, _) => t,
+                (None, false, _) => e.revoked,
             };
             if from <= at {
                 return refused(match when {
-                    When::Signed(_) => {
+                    When::Signed { .. } => {
                         "a certificate on the path was revoked before the signature was made"
                     }
                     When::Now(_) => "a certificate on the path is revoked",
@@ -293,7 +368,7 @@ pub(crate) fn check(path: &Path<'_>, crls: &[Crl], when: When, policy: &TrustPol
             }
         }
     }
-    Ok(())
+    Ok(warnings)
 }
 
 #[cfg(test)]
