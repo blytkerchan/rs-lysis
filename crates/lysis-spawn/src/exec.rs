@@ -10,8 +10,7 @@
 //! On Linux the child:
 //!
 //! 1. sets the plugin's address-space limit, and no core file;
-//! 2. when sandboxed: enters a new user and network namespace where the
-//!    system allows it, sets `no_new_privs`, and restricts itself with a
+//! 2. when sandboxed: sets `no_new_privs`, and restricts itself with a
 //!    Landlock rule set that allows no file and no network access (where
 //!    Landlock is missing, the seccomp filter still refuses every way to
 //!    open a file or a socket);
@@ -352,11 +351,12 @@ mod linux {
                 }
             }
             if self.sandboxed {
-                // SAFETY: plain system calls; a failure to unshare only
-                // leaves the namespaces as they were (the seccomp filter
-                // refuses sockets either way).
+                // No new user or network namespace: the seccomp filter
+                // refuses sockets anyway, and on Ubuntu 24.04 an
+                // unprivileged user namespace moves the process into an
+                // AppArmor profile that refuses to run the memfd.
+                // SAFETY: a plain system call.
                 unsafe {
-                    libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNET);
                     if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
                         return Err(io::Error::last_os_error());
                     }
