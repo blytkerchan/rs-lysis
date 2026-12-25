@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/lysis", "crates/lysis-plugin", "crates/lysis-trust", "crates/lysis-testkit", "crates/lysis-cli", "crates/lysis-winacl", "crates/lysis-spawn", "crates/coverage-gate"]
+members = ["crates/lysis", "crates/lysis-plugin", "crates/lysis-trust", "crates/lysis-testkit", "crates/lysis-cli", "crates/lysis-winacl", "crates/lysis-spawn", "crates/lysis-preflate", "crates/coverage-gate"]
 exclude = ["fuzz"]
 
 [workspace.package]
