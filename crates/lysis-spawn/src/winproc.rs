@@ -36,8 +36,9 @@ use std::process::ExitStatus;
 use std::ptr;
 
 use windows_sys::Win32::Foundation::{
-    DUPLICATE_SAME_ACCESS, DuplicateHandle, GENERIC_EXECUTE, GENERIC_READ, GetLastError, HANDLE,
-    LocalFree, WAIT_FAILED, WAIT_OBJECT_0,
+    CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_FILE_NOT_FOUND,
+    ERROR_INVALID_PARAMETER, ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, FILETIME, GENERIC_EXECUTE,
+    GENERIC_READ, GetLastError, HANDLE, LocalFree, STILL_ACTIVE, WAIT_FAILED, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Security::Authorization::{
     EXPLICIT_ACCESS_W, GRANT_ACCESS, GetNamedSecurityInfoW, NO_MULTIPLE_TRUSTEE, SE_FILE_OBJECT,
@@ -61,15 +62,20 @@ use windows_sys::Win32::System::JobObjects::{
     JobObjectBasicUIRestrictions, JobObjectExtendedLimitInformation, SetInformationJobObject,
     TerminateJobObject,
 };
+use windows_sys::Win32::System::Registry::{
+    HKEY, HKEY_CURRENT_USER, KEY_READ, RRF_RT_REG_SZ, RegCloseKey, RegEnumKeyExW, RegGetValueW,
+    RegOpenKeyExW,
+};
 use windows_sys::Win32::System::Threading::{
     CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DETACHED_PROCESS, DeleteProcThreadAttributeList,
-    EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess, GetExitCodeProcess, INFINITE,
-    InitializeProcThreadAttributeList, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+    EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess, GetExitCodeProcess, GetProcessTimes, INFINITE,
+    InitializeProcThreadAttributeList, OpenProcess, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
     PROC_THREAD_ATTRIBUTE_JOB_LIST, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
-    PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOEXW, UpdateProcThreadAttribute,
-    WaitForSingleObject,
+    PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOEXW,
+    UpdateProcThreadAttribute, WaitForSingleObject,
 };
 
+use crate::profile_name::{Owner, ProfileName};
 use crate::{Program, Sandbox};
 
 /// The name every plugin's AppContainer starts with, and the shared
@@ -126,8 +132,165 @@ impl Drop for Profile {
     }
 }
 
-/// Make a new profile, named from a name no other start uses.
+/// When the process behind `process` was created, as a `FILETIME`.
+fn created_of(process: HANDLE) -> io::Result<u64> {
+    let mut t = [FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    }; 4];
+    let [c, e, k, u] = &mut t;
+    // SAFETY: a process handle the caller holds, and four out pointers of
+    // ours.
+    if unsafe { GetProcessTimes(process, c, e, k, u) } == 0 {
+        return Err(last_error());
+    }
+    Ok(u64::from(t[0].dwHighDateTime) << 32 | u64::from(t[0].dwLowDateTime))
+}
+
+/// Whether the run of Lysis with process id `pid`, created at `created`,
+/// still runs.
+fn owner(pid: u32, created: u64) -> Owner {
+    // SAFETY: no pointers; the handle, if any, is closed below.
+    let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if h.is_null() {
+        // SAFETY: no arguments.
+        return if unsafe { GetLastError() } == ERROR_INVALID_PARAMETER {
+            Owner::Gone
+        } else {
+            Owner::Unknown
+        };
+    }
+    let mut code = 0u32;
+    let state = match created_of(h) {
+        Err(_) => Owner::Unknown,
+        Ok(t) if t != created => Owner::Gone,
+        // SAFETY: our handle and an out pointer of ours.
+        Ok(_) if unsafe { GetExitCodeProcess(h, &raw mut code) } == 0 => Owner::Unknown,
+        // An exit code of 259 (STILL_ACTIVE) can't be told from running:
+        // kept.
+        Ok(_) if code == STILL_ACTIVE.cast_unsigned() => Owner::Running,
+        Ok(_) => Owner::Gone,
+    };
+    // SAFETY: our handle, closed once.
+    unsafe { CloseHandle(h) };
+    state
+}
+
+/// Where Windows maps each AppContainer profile of the current user to its
+/// name (its moniker).
+const MAPPINGS: &str = r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppContainer\Mappings";
+
+/// A registry key of ours, closed when dropped.
+struct Key(HKEY);
+
+impl Drop for Key {
+    fn drop(&mut self) {
+        // SAFETY: a key we opened, closed once.
+        unsafe { RegCloseKey(self.0) };
+    }
+}
+
+/// The names of the current user's AppContainer profiles.
+fn monikers() -> io::Result<Vec<String>> {
+    let path = wide(OsStr::new(MAPPINGS));
+    let mut raw: HKEY = ptr::null_mut();
+    // SAFETY: a NUL-terminated path and an out pointer of ours.
+    let e = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, path.as_ptr(), 0, KEY_READ, &raw mut raw) };
+    if e == ERROR_FILE_NOT_FOUND {
+        return Ok(Vec::new());
+    } else if e != 0 {
+        return Err(io::Error::from_raw_os_error(e.cast_signed()));
+    }
+    let key = Key(raw);
+    let value = wide(OsStr::new("Moniker"));
+    let mut out = Vec::new();
+    for index in 0.. {
+        // A SID's text fits in 256; a longer key isn't a mapping.
+        let mut sub = [0u16; 256];
+        let mut len = sub.len() as u32;
+        // SAFETY: our key, a buffer of `len` units and its length; the
+        // rest null, as optional.
+        let e = unsafe {
+            RegEnumKeyExW(
+                key.0,
+                index,
+                sub.as_mut_ptr(),
+                &raw mut len,
+                ptr::null(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            )
+        };
+        match e {
+            0 => {}
+            ERROR_NO_MORE_ITEMS => break,
+            ERROR_MORE_DATA => continue,
+            _ => return Err(io::Error::from_raw_os_error(e.cast_signed())),
+        }
+        // `len` excludes the NUL that RegEnumKeyExW wrote after the name.
+        let mut name = [0u16; 128];
+        let mut bytes = (name.len() * 2) as u32;
+        // SAFETY: our key, the NUL-terminated subkey name and value name,
+        // and a buffer of `bytes` octets; RRF_RT_REG_SZ makes the call
+        // NUL-terminate what it returns, or fail.
+        let e = unsafe {
+            RegGetValueW(
+                key.0,
+                sub.as_ptr(),
+                value.as_ptr(),
+                RRF_RT_REG_SZ,
+                ptr::null_mut(),
+                name.as_mut_ptr().cast(),
+                &raw mut bytes,
+            )
+        };
+        if e != 0 {
+            // Too long to be ours, or no moniker: not a profile Lysis made.
+            continue;
+        }
+        let units = (bytes as usize / 2).saturating_sub(1).min(name.len());
+        if let Ok(n) = String::from_utf16(&name[..units]) {
+            out.push(n);
+        }
+    }
+    Ok(out)
+}
+
+/// Remove every plugin profile whose run of Lysis is gone; how many were
+/// removed. A profile whose owner runs, or can't be told, is kept, and so
+/// is any name this build doesn't make.
+///
+/// # Errors
+/// When the profiles can't be listed.
+pub fn sweep_profiles() -> io::Result<usize> {
+    let mut removed = 0;
+    for m in monikers()? {
+        let Some(n) = ProfileName::parse(&m) else {
+            continue;
+        };
+        if !owner(n.pid, n.created).orphans() {
+            continue;
+        }
+        let name = wide(OsStr::new(&m));
+        // SAFETY: a NUL-terminated string of ours.
+        let hr = unsafe { DeleteAppContainerProfile(name.as_ptr()) };
+        if hr >= 0 {
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
+/// Make a new profile, named for this run of Lysis and unique among its
+/// starts. The first start sweeps the profiles that runs which are gone
+/// left (killed before they could remove their own).
 fn container() -> io::Result<Profile> {
+    static SWEEP: std::sync::Once = std::sync::Once::new();
+    // Best effort: a failed sweep leaves profiles for the next run.
+    SWEEP.call_once(|| {
+        let _ = sweep_profiles();
+    });
     use std::hash::{BuildHasher, Hasher};
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -141,7 +304,14 @@ fn container() -> io::Result<Profile> {
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos()),
     );
-    let name = wide(OsStr::new(&format!("{PROFILE}.{:016x}", h.finish())));
+    // SAFETY: the pseudo-handle for this process; nothing to close.
+    let created = created_of(unsafe { GetCurrentProcess() })?;
+    let name = ProfileName {
+        pid: std::process::id(),
+        created,
+        unique: h.finish(),
+    };
+    let name = wide(OsStr::new(&name.to_string()));
     let display = wide(OsStr::new("Lysis plugin"));
     let about = wide(OsStr::new(
         "One run of a Lysis codec plugin, with no capabilities.",
@@ -169,11 +339,13 @@ fn container() -> io::Result<Profile> {
 }
 
 /// Remove the shared AppContainer profile an earlier build made, if there
-/// is one (for an uninstall command). Each start now makes its own and
-/// removes it when the plugin is gone.
+/// is one, and every per-start profile whose run of Lysis is gone (for an
+/// uninstall or clean-up command). Each start makes its own and removes it
+/// when the plugin is gone.
 ///
 /// # Errors
-/// When the profile exists and can't be removed.
+/// When the shared profile exists and can't be removed, or the profiles
+/// can't be listed.
 pub fn remove_profile() -> io::Result<()> {
     let name = wide(OsStr::new(PROFILE));
     // SAFETY: a NUL-terminated string of ours.
@@ -181,7 +353,7 @@ pub fn remove_profile() -> io::Result<()> {
     if hr < 0 && !NOT_FOUND.contains(&hr) {
         return Err(hresult(hr));
     }
-    Ok(())
+    sweep_profiles().map(|_| ())
 }
 
 /// Give `sid` `rights` to `path`, on top of its access list.
@@ -868,6 +1040,125 @@ mod tests {
         ] {
             c.env = Some(vec![bad]);
             assert!(c.environment().is_err());
+        }
+    }
+
+    fn me() -> (u32, u64) {
+        // SAFETY: the pseudo-handle for this process.
+        (
+            std::process::id(),
+            created_of(unsafe { GetCurrentProcess() }).expect("times"),
+        )
+    }
+
+    fn profiles() -> Vec<String> {
+        monikers().expect("list profiles")
+    }
+
+    /// Make a profile named `name`, as a start would.
+    fn make(name: &str) {
+        let name = wide(OsStr::new(name));
+        let text = wide(OsStr::new("Lysis test"));
+        let mut sid: PSID = ptr::null_mut();
+        // SAFETY: NUL-terminated strings and an out pointer of ours.
+        let hr = unsafe {
+            CreateAppContainerProfile(
+                name.as_ptr(),
+                text.as_ptr(),
+                text.as_ptr(),
+                ptr::null(),
+                0,
+                &raw mut sid,
+            )
+        };
+        assert!(hr >= 0, "{}", hresult(hr));
+        drop(Sid(sid));
+    }
+
+    fn delete(name: &str) {
+        let name = wide(OsStr::new(name));
+        // SAFETY: a NUL-terminated string of ours.
+        unsafe { DeleteAppContainerProfile(name.as_ptr()) };
+    }
+
+    #[test]
+    fn each_start_gets_a_profile_of_its_own_named_for_its_run_and_removed_after() {
+        let (a, b) = (container().expect("a"), container().expect("b"));
+        let name = |p: &Profile| String::from_utf16(&p.name[..p.name.len() - 1]).expect("utf-16");
+        let (na, nb) = (name(&a), name(&b));
+        assert_ne!(na, nb);
+        let (pid, created) = me();
+        for n in [&na, &nb] {
+            let parsed = ProfileName::parse(n).expect("ours");
+            assert_eq!((parsed.pid, parsed.created), (pid, created), "{n}");
+            assert!(profiles().contains(n), "{n} isn't listed");
+        }
+        drop(a);
+        drop(b);
+        let left = profiles();
+        assert!(
+            !left.contains(&na) && !left.contains(&nb),
+            "a profile was left"
+        );
+    }
+
+    #[test]
+    fn a_run_that_is_gone_is_told_from_one_that_runs() {
+        let mut child = std::process::Command::new("cmd.exe")
+            .args(["/D", "/C", "exit 0"])
+            .spawn()
+            .expect("cmd");
+        child.wait().expect("wait");
+        let created = created_of(child.as_raw_handle()).expect("times");
+        let (pid, mine) = me();
+        assert_eq!(owner(pid, mine), Owner::Running);
+        assert_eq!(owner(child.id(), created), Owner::Gone, "an exited run");
+        assert_eq!(owner(pid, mine - 1), Owner::Gone, "a process id used again");
+        // System Idle Process: no access to it, so it can't be told.
+        assert_eq!(owner(0, 0), Owner::Unknown);
+    }
+
+    #[test]
+    fn only_profiles_whose_run_is_gone_are_swept() {
+        let mut child = std::process::Command::new("cmd.exe")
+            .args(["/D", "/C", "exit 0"])
+            .spawn()
+            .expect("cmd");
+        child.wait().expect("wait");
+        let dead = ProfileName {
+            pid: child.id(),
+            created: created_of(child.as_raw_handle()).expect("times"),
+            unique: 0x7e57_0000_0000_0001,
+        }
+        .to_string();
+        let (pid, created) = me();
+        let live = ProfileName {
+            pid,
+            created,
+            unique: 0x7e57_0000_0000_0002,
+        }
+        .to_string();
+        let other = format!("{PROFILE}.test-not-ours");
+        for n in [&dead, &live, &other] {
+            make(n);
+        }
+        let removed = sweep_profiles().expect("sweep");
+        let left = profiles();
+        assert!(removed >= 1);
+        assert!(
+            !left.contains(&dead),
+            "a profile whose run is gone was kept"
+        );
+        assert!(
+            left.contains(&live),
+            "a profile whose run is running was removed"
+        );
+        assert!(
+            left.contains(&other),
+            "a name Lysis doesn't make was removed"
+        );
+        for n in [&live, &other] {
+            delete(n);
         }
     }
 

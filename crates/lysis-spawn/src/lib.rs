@@ -40,6 +40,10 @@ pub use exec::command;
 #[cfg(unix)]
 pub use std::process::{Child, Command};
 
+#[cfg(any(windows, test))]
+#[forbid(unsafe_code)]
+mod profile_name;
+
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
@@ -49,10 +53,12 @@ pub use windows::{Pipes, spawn};
 #[cfg(windows)]
 pub use winproc::{Child, Command, PROFILE, command};
 
-/// Remove what an earlier build's sandbox left on the system, if anything:
-/// on Windows, the shared AppContainer profile (`Vlinder.Lysis.Plugin`)
-/// that build made. Each start now makes its own profile and removes it
-/// when the plugin is gone. Elsewhere there is nothing.
+/// Remove what Lysis's sandbox left on the system, if anything: on
+/// Windows, the shared AppContainer profile (`Vlinder.Lysis.Plugin`) an
+/// earlier build made, and every per-start profile whose run of Lysis is
+/// gone (killed before it could remove its own; each start's first also
+/// sweeps them). A profile whose run still goes on, or can't be told, is
+/// kept. Elsewhere there is nothing.
 ///
 /// # Errors
 /// When there is something and it can't be removed.
