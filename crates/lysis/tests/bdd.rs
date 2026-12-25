@@ -34,6 +34,53 @@ struct LibWorld {
     sizes: Vec<CandidateSize>,
     winner: Option<usize>,
     crafted: Vec<Group>,
+    plugins: Option<FakePlugins>,
+    max_plugin_stream: Option<u64>,
+}
+
+/// What the fake plugins do with what they are asked to undo.
+#[derive(Clone, Debug)]
+enum Fake {
+    Faithful,
+    Wrong,
+    Fail(String),
+}
+
+/// Plugins for the reader that undo every step by giving back their input,
+/// changed or not, and note what they were asked.
+#[derive(Clone, Debug)]
+struct FakePlugins {
+    fake: Fake,
+    asked: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
+}
+
+impl lysis::archive::PluginSteps for FakePlugins {
+    fn undo(
+        &mut self,
+        step: &TransformUse,
+        role: lysis::steps::Role,
+        _params: &[u8],
+        input: &[u8],
+        output_size: u64,
+    ) -> lysis::Result<Vec<u8>> {
+        let role = match role {
+            lysis::steps::Role::Codec => "a codec",
+            lysis::steps::Role::Prep => "a prep step",
+        };
+        self.asked.borrow_mut().push(format!(
+            "{} format {} as {role} into {output_size} octets",
+            step.id, step.format_version
+        ));
+        match &self.fake {
+            Fake::Faithful => Ok(input.to_vec()),
+            Fake::Wrong => {
+                let mut v = input.to_vec();
+                v[0] ^= 1;
+                Ok(v)
+            }
+            Fake::Fail(m) => Err(lysis::Error::Plugin(m.clone())),
+        }
+    }
 }
 
 /// One manifest of a crafted archive: its own table of plugin steps and the
@@ -816,7 +863,66 @@ fn finish_new(world: &mut LibWorld) {
 }
 
 fn reader(world: &LibWorld) -> ArchiveReader<Cursor<Vec<u8>>> {
-    ArchiveReader::open(Cursor::new(world.archive.clone()), ReaderLimits::default()).expect("open")
+    let mut limits = ReaderLimits::default();
+    if let Some(n) = world.max_plugin_stream {
+        limits.max_plugin_stream = n;
+    }
+    let mut r = ArchiveReader::open(Cursor::new(world.archive.clone()), limits).expect("open");
+    if let Some(p) = &world.plugins {
+        r.set_plugins(Box::new(p.clone()));
+    }
+    r
+}
+
+fn fake(world: &mut LibWorld, fake: Fake) {
+    world.plugins = Some(FakePlugins {
+        fake,
+        asked: std::rc::Rc::default(),
+    });
+}
+
+#[given("the reader has plugins that undo every step faithfully")]
+fn plugins_faithful(world: &mut LibWorld) {
+    fake(world, Fake::Faithful);
+}
+
+#[given("the reader has plugins that change one octet of what they undo")]
+fn plugins_wrong(world: &mut LibWorld) {
+    fake(world, Fake::Wrong);
+}
+
+#[given(expr = "the reader has plugins that fail, saying {string}")]
+fn plugins_fail(world: &mut LibWorld, m: String) {
+    fake(world, Fake::Fail(m));
+}
+
+#[given(expr = "the reader's plugin stream limit is {int} octets")]
+fn plugin_stream_limit(world: &mut LibWorld, n: u64) {
+    world.max_plugin_stream = Some(n);
+}
+
+#[then(expr = "extracting {string} gives its crafted bytes")]
+fn extract_crafted(world: &mut LibWorld, path: String) {
+    let mut out = Vec::new();
+    reader(world).extract(&path, &mut out).expect("extract");
+    assert_eq!(out, payload(&path));
+}
+
+#[then(expr = "the plugins were asked to undo {string} format {int} as {string} into {int} octets")]
+fn plugins_asked(world: &mut LibWorld, id: String, format: u64, role: String, size: u64) {
+    let want = format!("{id} format {format} as {role} into {size} octets");
+    let asked = world.plugins.as_ref().expect("plugins").asked.borrow().clone();
+    assert!(asked.contains(&want), "{asked:?}");
+}
+
+#[then("the plugins were asked nothing")]
+fn plugins_asked_nothing(world: &mut LibWorld) {
+    assert!(world.plugins.as_ref().expect("plugins").asked.borrow().is_empty());
+}
+
+#[then("verifying the archive with the plugins succeeds")]
+fn verify_with_plugins(world: &mut LibWorld) {
+    reader(world).verify().expect("verify");
 }
 
 fn blob_of(world: &LibWorld, path: &str) -> lysis::container::BlobInfo {
@@ -1343,6 +1449,16 @@ fn crafted_plugin(world: &mut LibWorld, path: String, index: u64) {
         params: None,
     };
     add_crafted(world, path.clone(), &payload(&path), codec);
+}
+
+#[given(expr = "its {string} is a {int}-octet blob made by plugin step {int}")]
+fn crafted_plugin_sized(world: &mut LibWorld, path: String, size: usize, index: u64) {
+    let codec = CodecInfo {
+        codec: StepId::Plugin(index),
+        implementation: None,
+        params: None,
+    };
+    add_crafted(world, path, &vec![0x5a; size], codec);
 }
 
 #[given(

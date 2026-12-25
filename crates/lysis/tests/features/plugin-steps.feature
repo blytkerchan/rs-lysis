@@ -168,3 +168,58 @@ Feature: Plugin steps in the format
       | has no prep steps but keeps its prepped size | has a prepped size but no prep steps     |
       | has a built-in prep step with no implementation | a built-in prep step must name its implementation |
       | has a plugin prep step with an implementation | a plugin prep step must not name an implementation |
+
+  Scenario: With plugins, a blob made by a plugin codec is undone by its plugin
+    Given a crafted archive
+    And its table lists the plugin step "1.3.6.1.4.1.49974.1.0.1.2.2.1.1" in format 1 by "lysis-openzl 0.1.0"
+    And its "a.txt" is a blob made by plugin step 0
+    And the reader has plugins that undo every step faithfully
+    Then extracting "a.txt" gives its crafted bytes
+    And the plugins were asked to undo "1.3.6.1.4.1.49974.1.0.1.2.2.1.1" format 1 as "a codec" into 18 octets
+    And verifying the archive with the plugins succeeds
+
+  Scenario: With plugins, a prep step is undone after the codec
+    Given a crafted archive
+    And its table lists the plugin step "1.3.6.1.4.1.49974.1.0.1.2.1.2.1" in format 1 by "lysis-preflate 0.1.0"
+    And its "good.bin" is a stored blob prepped by plugin step 0
+    And the reader has plugins that undo every step faithfully
+    Then extracting "good.bin" gives its crafted bytes
+    And the plugins were asked to undo "1.3.6.1.4.1.49974.1.0.1.2.1.2.1" format 1 as "a prep step" into 21 octets
+
+  Scenario: A plugin's answer that isn't the blob is caught by its digest
+    Given a crafted archive
+    And its table lists the plugin step "1.3.6.1.4.1.49974.1.0.1.2.2.1.1" in format 1 by "lysis-openzl 0.1.0"
+    And its "a.txt" is a blob made by plugin step 0
+    And the reader has plugins that change one octet of what they undo
+    Then extracting "a.txt" fails, saying "digest mismatch: a blob a plugin decoded"
+
+  Scenario: A prep step's answer that isn't the file is caught by its digest
+    Given a crafted archive
+    And its table lists the plugin step "1.3.6.1.4.1.49974.1.0.1.2.1.2.1" in format 1 by "lysis-preflate 0.1.0"
+    And its "good.bin" is a stored blob prepped by plugin step 0
+    And the reader has plugins that change one octet of what they undo
+    Then extracting "good.bin" fails, saying "digest mismatch: a restored file"
+
+  Scenario: A plugin's own failure is reported
+    Given a crafted archive
+    And its table lists the plugin step "1.3.6.1.4.1.49974.1.0.1.2.2.1.1" in format 1 by "lysis-openzl 0.1.0"
+    And its "a.txt" is a blob made by plugin step 0
+    And the reader has plugins that fail, saying "it broke"
+    Then extracting "a.txt" fails, saying "a plugin failed: it broke"
+
+  Scenario: A damaged index is still damage with plugins
+    Given a crafted archive
+    And its table lists the plugin step "1.3.6.1.4.1.49974.1.0.1.2.2.1.1" in format 1 by "lysis-openzl 0.1.0"
+    And its "a.txt" is a blob made by plugin step 1
+    And the reader has plugins that undo every step faithfully
+    Then extracting "a.txt" fails, saying "plugin step 1, but the archive lists 1"
+    And the plugins were asked nothing
+
+  Scenario: What a plugin step would hold in memory is bounded by a reader limit
+    Given a crafted archive
+    And its table lists the plugin step "1.3.6.1.4.1.49974.1.0.1.2.2.1.1" in format 1 by "lysis-openzl 0.1.0"
+    And its "big.bin" is a 2000-octet blob made by plugin step 0
+    And the reader has plugins that undo every step faithfully
+    And the reader's plugin stream limit is 1024 octets
+    Then extracting "big.bin" fails, saying "max-plugin-stream"
+    And the plugins were asked nothing
