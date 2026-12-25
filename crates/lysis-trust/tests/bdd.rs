@@ -76,6 +76,7 @@ struct TrustWorld {
     no_tsa_roots: bool,
     drop_crls: bool,
     drop_issuing_crl: bool,
+    drop_tsa_crl: bool,
     extra_crls: Vec<Vec<u8>>,
     store_crls: Vec<Vec<u8>>,
     not_a_crl: bool,
@@ -133,6 +134,7 @@ impl TrustWorld {
             no_tsa_roots: false,
             drop_crls: false,
             drop_issuing_crl: false,
+            drop_tsa_crl: false,
             extra_crls: Vec::new(),
             store_crls: Vec::new(),
             not_a_crl: false,
@@ -166,6 +168,12 @@ impl TrustWorld {
     fn only_issuing_crl(&mut self, crl: &CrlSpec) {
         self.drop_issuing_crl = true;
         self.extra_crls.push(crl.issue(&issuing(self.root).key));
+    }
+
+    /// Replace the timestamp authority's CA's standard CRL with `crl`.
+    fn only_tsa_crl(&mut self, crl: &CrlSpec) {
+        self.drop_tsa_crl = true;
+        self.extra_crls.push(crl.issue(&tsa_ca(self.root).key));
     }
 
     /// The timestamp and CRL parts of the world, applied to `signed`.
@@ -215,9 +223,11 @@ impl TrustWorld {
             signed.signatures[0].timestamps = None;
         }
         let issuing_crl = &standard_crls()[2 + i];
+        let tsa_crl = &standard_crls()[5 + i];
         let mut crls: Vec<Any> = standard_crls()
             .iter()
             .filter(|c| !(self.drop_issuing_crl && *c == issuing_crl))
+            .filter(|c| !(self.drop_tsa_crl && *c == tsa_crl))
             .chain(&self.extra_crls)
             .map(|c| Any::from_der(c).unwrap())
             .collect();
@@ -1147,15 +1157,79 @@ fn crl_3(w: &mut TrustWorld) {
     w.extra_crls.push(crl.issue(&issuing(i).key));
 }
 
-#[given("the TSA CA revoked the timestamp authority's certificate 1 day after the signing time")]
-fn revoked_tsa(w: &mut TrustWorld) {
+fn revoke_tsa(w: &mut TrustWorld, at: u64, compromise: bool) {
     let i = w.root;
-    let r = Revoked::of(&tsa_spec(i), SIGNED_AT + DAY);
+    let mut r = Revoked::of(&tsa_spec(i), at);
     assert_eq!(r.serial, serial_for(&tsa(i).cn));
+    if compromise {
+        // keyCompromise.
+        r.reason = Some(1);
+    }
     let mut crl = CrlSpec::new(&tsa_ca(i).cn);
     crl.number = Some(vec![2]);
     crl.revoked = vec![r];
     w.extra_crls.push(crl.issue(&tsa_ca(i).key));
+}
+
+#[given("the TSA CA revoked the timestamp authority's certificate 1 day after the signing time")]
+fn revoked_tsa(w: &mut TrustWorld) {
+    revoke_tsa(w, SIGNED_AT + DAY, false);
+}
+
+#[given("the TSA CA revoked the timestamp authority's certificate 1 day before the signing time")]
+fn revoked_tsa_before(w: &mut TrustWorld) {
+    revoke_tsa(w, SIGNED_AT - DAY, false);
+}
+
+#[given(
+    "the TSA CA revoked the timestamp authority's key as compromised 1 day after the signing time"
+)]
+fn compromised_tsa(w: &mut TrustWorld) {
+    revoke_tsa(w, SIGNED_AT + DAY, true);
+}
+
+#[given(
+    "the issuing CA's only CRL, issued 8 days after the signing time, expired 1 day before now"
+)]
+fn stale_issuing_crl(w: &mut TrustWorld) {
+    let mut crl = CrlSpec::new(&issuing(w.root).cn);
+    crl.this_update = SIGNED_AT + 8 * DAY;
+    crl.next_update = Some(NOW - DAY);
+    w.only_issuing_crl(&crl);
+}
+
+#[given("the TSA CA's only CRL, issued 1 day after the signing time, expired 1 day before now")]
+fn stale_tsa_crl(w: &mut TrustWorld) {
+    let mut crl = CrlSpec::new(&tsa_ca(w.root).cn);
+    crl.this_update = SIGNED_AT + DAY;
+    crl.next_update = Some(NOW - DAY);
+    w.only_tsa_crl(&crl);
+}
+
+#[given(expr = "the TSA CA's only CRL was issued 1 hour {word} the signing time")]
+fn tsa_crl_at(w: &mut TrustWorld, side: String) {
+    let mut crl = CrlSpec::new(&tsa_ca(w.root).cn);
+    crl.this_update = match side.as_str() {
+        "after" => SIGNED_AT + 3600,
+        _ => SIGNED_AT - 3600,
+    };
+    w.only_tsa_crl(&crl);
+}
+
+#[then("it gives no warning")]
+fn no_warning(w: &mut TrustWorld) {
+    assert!(
+        accepted(w).warnings().is_empty(),
+        "{:?}",
+        accepted(w).warnings()
+    );
+}
+
+#[then(expr = "it warns that {string}")]
+fn warns(w: &mut TrustWorld, what: String) {
+    let warnings = accepted(w).warnings();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains(&what), "{warnings:?}");
 }
 
 #[given("the issuing CA's newest CRL keeps only certificates that expired after it was issued")]
