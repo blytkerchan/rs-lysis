@@ -45,7 +45,11 @@ struct HostWorld {
     max_plugins: Option<usize>,
     min_version: Option<u64>,
     given_crl: bool,
+    sandbox: Option<bool>,
 }
+
+/// Whether Lysis has a plugin sandbox on this system.
+const HAS_SANDBOX: bool = cfg!(target_os = "linux");
 
 fn oid(s: &str) -> ObjectIdentifier {
     ObjectIdentifier::new(s).expect("oid")
@@ -55,6 +59,10 @@ fn limits(w: &HostWorld) -> PluginLimits {
     PluginLimits {
         max_memory: w.memory.unwrap_or(1 << 30),
         time_per_mib: w.time.unwrap_or(Duration::from_secs(3)),
+        // On by default where Lysis has a sandbox, so the protocol's
+        // scenarios run there sandboxed; elsewhere a plugin runs only with
+        // it off.
+        sandbox: w.sandbox.unwrap_or(HAS_SANDBOX),
         ..PluginLimits::default()
     }
 }
@@ -145,6 +153,33 @@ fn given_plugin(w: &mut HostWorld, mode: String) {
 #[given(expr = "the plugin memory limit is {int} MiB")]
 fn memory_limit(w: &mut HostWorld, mib: u64) {
     w.memory = Some(mib << 20);
+}
+
+#[given("the sandbox is off")]
+fn sandbox_off(w: &mut HostWorld) {
+    w.sandbox = Some(false);
+}
+
+#[given("the sandbox is on")]
+fn sandbox_on(w: &mut HostWorld) {
+    w.sandbox = Some(true);
+}
+
+/// A file the test process holds open with close-on-exec cleared, for the
+/// rest of the run: every child the run starts would get it, unless the
+/// host closes it.
+#[cfg(unix)]
+#[given("the host holds a descriptor that stays open across exec")]
+fn inherited_fd(_: &mut HostWorld) {
+    static HELD: OnceLock<std::fs::File> = OnceLock::new();
+    let f = HELD.get_or_init(|| tempfile::tempfile().expect("temp file"));
+    rustix::io::fcntl_setfd(f, rustix::io::FdFlags::empty()).expect("clear close-on-exec");
+}
+
+#[then(expr = "the plugin's folder holds no file {string}")]
+fn no_file(_: &mut HostWorld, name: String) {
+    let folder = installed().program().parent().expect("folder");
+    assert!(!folder.join(name).exists());
 }
 
 #[given("the plugin time limit is too large to count")]
@@ -527,6 +562,17 @@ fn program_changed(w: &mut HostWorld, name: String) {
     std::fs::write(&program, bytes).expect("write");
 }
 
+#[when(expr = "the program of {string} is changed after it was signed")]
+fn program_changed_later(w: &mut HostWorld, name: String) {
+    program_changed(w, name);
+}
+
+#[when(expr = "the program of {string} is removed")]
+fn program_removed(w: &mut HostWorld, name: String) {
+    let program = folder(w).join(&name).join(format!("{name}{EXE_SUFFIX}"));
+    std::fs::remove_file(program).expect("remove");
+}
+
 #[given(expr = "the manifest of {string} is changed after it was signed")]
 fn manifest_changed(w: &mut HostWorld, name: String) {
     let path = folder(w).join(&name).join(format!("{name}.lysplugin"));
@@ -678,6 +724,7 @@ async fn main() {
         .filter_run_and_exit("tests/features", |_, _, sc| {
             (cfg!(target_os = "linux") || !sc.tags.iter().any(|t| t == "linux"))
                 && (cfg!(unix) || !sc.tags.iter().any(|t| t == "unix"))
+                && (!HAS_SANDBOX || !sc.tags.iter().any(|t| t == "no-sandbox"))
         })
         .await;
 }

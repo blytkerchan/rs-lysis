@@ -130,14 +130,16 @@ Feature: Running a plugin as a separate program
     And the plugin is no longer running
 
   Scenario: A process the plugin started that holds its pipes can't hold the host
-    Given the test plugin in mode "escape"
+    Given the sandbox is off
+    And the test plugin in mode "escape"
     When the host undoes "abcdefgh" through "1.3.6.1.4.1.49974.1.0.1.2.99.1.1" format 1 to 8 octets
     Then the request fails with "timed out"
     And the request took at most 6 seconds
 
   @unix
   Scenario: What the plugin leaves in its process group is killed when it exits
-    Given the test plugin in mode "fork"
+    Given the sandbox is off
+    And the test plugin in mode "fork"
     Then the plugin exits cleanly after bye
     And the plugin's child is gone
 
