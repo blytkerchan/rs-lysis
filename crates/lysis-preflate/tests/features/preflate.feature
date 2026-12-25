@@ -8,6 +8,7 @@ Feature: The preflate prep step
 
   Scenario: The plugin's hello says what it offers
     Then the plugin's impl starts with "lysis-preflate "
+    And the plugin's impl names "preflate-rs 0.7.6"
     And the plugin offers the preflate prep step writing format 1 and reading format 1
     And the preflate prep step's expansion bound is 1032
 

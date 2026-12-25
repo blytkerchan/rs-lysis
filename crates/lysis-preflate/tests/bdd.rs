@@ -49,7 +49,7 @@ impl PrepWorld {
     fn undo(&self) -> Result<Vec<u8>, String> {
         let (params, data) = self.prepped();
         let size = self.output_size.unwrap_or(self.file.len() as u64);
-        Preflate::default().inverse(&PREP, FORMAT, params, data.clone(), size)
+        Preflate.inverse(&PREP, FORMAT, params, data.clone(), size)
     }
 }
 
@@ -326,7 +326,7 @@ fn output_limit(w: &mut PrepWorld, n: u64) {
 #[when("the file is prepped")]
 fn prep(w: &mut PrepWorld) {
     let limit = w.limit.unwrap_or(1 << 30);
-    let got = Preflate::default()
+    let got = Preflate
         .forward(&PREP, w.file.clone(), limit)
         .expect("forward");
     w.prepped = Some(match got {
@@ -386,19 +386,13 @@ fn undo_fails(w: &mut PrepWorld) {
 #[then("undoing it needs at least the prepped and original sizes together")]
 fn memory(w: &mut PrepWorld) {
     let (params, data) = w.prepped();
-    let need = Preflate::default()
-        .memory(&PREP, FORMAT, params)
-        .expect("memory");
+    let need = Preflate.memory(&PREP, FORMAT, params).expect("memory");
     assert!(need >= (data.len() + w.file.len()) as u64, "{need}");
 }
 
 #[then(expr = "asking how much memory undoing params {string} needs fails")]
 fn memory_fails(_w: &mut PrepWorld, params: String) {
-    assert!(
-        Preflate::default()
-            .memory(&PREP, FORMAT, params.as_bytes())
-            .is_err()
-    );
+    assert!(Preflate.memory(&PREP, FORMAT, params.as_bytes()).is_err());
 }
 
 /// Change the prepped stream's header with `f` and encode it again.
@@ -463,15 +457,22 @@ fn damage(w: &mut PrepWorld, how: String) {
 
 #[then(expr = "the plugin's impl starts with {string}")]
 fn impl_name(_w: &mut PrepWorld, prefix: String) {
-    let (name, _) = Preflate::default().hello();
+    let (name, _) = Preflate.hello();
     assert!(name.starts_with(&prefix), "{name}");
+}
+
+#[then(expr = "the plugin's impl names {string}")]
+fn impl_names(_w: &mut PrepWorld, what: String) {
+    let (name, _) = Preflate.hello();
+    assert!(name.contains(&what), "{name}");
+    assert!(name.len() <= 128 && name.is_ascii());
 }
 
 #[then(
     expr = "the plugin offers the preflate prep step writing format {int} and reading format {int}"
 )]
 fn offers(_w: &mut PrepWorld, writes: u64, reads: u64) {
-    let (_, offers) = Preflate::default().hello();
+    let (_, offers) = Preflate.hello();
     assert_eq!(offers.len(), 1);
     assert_eq!(offers[0].id, PREP);
     assert_eq!(offers[0].writes, writes);
@@ -480,7 +481,7 @@ fn offers(_w: &mut PrepWorld, writes: u64, reads: u64) {
 
 #[then(expr = "the preflate prep step's expansion bound is {int}")]
 fn expansion(_w: &mut PrepWorld, n: u64) {
-    let (_, offers) = Preflate::default().hello();
+    let (_, offers) = Preflate.hello();
     assert_eq!(offers[0].max_expansion, Some(n));
     assert_eq!(MAX_EXPANSION, n);
 }
@@ -493,12 +494,12 @@ fn hex(s: &str) -> Vec<u8> {
 
 #[then(expr = "the plugin takes a stream named {string} starting with {}")]
 fn takes(_w: &mut PrepWorld, name: String, head: String) {
-    assert!(Preflate::default().takes(&PREP, &name, &hex(&head)));
+    assert!(Preflate.takes(&PREP, &name, &hex(&head)));
 }
 
 #[then(expr = "the plugin doesn't take a stream named {string} starting with {}")]
 fn not_takes(_w: &mut PrepWorld, name: String, head: String) {
-    assert!(!Preflate::default().takes(&PREP, &name, &hex(&head)));
+    assert!(!Preflate.takes(&PREP, &name, &hex(&head)));
 }
 
 // Through the host.

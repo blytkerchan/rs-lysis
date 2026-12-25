@@ -77,10 +77,12 @@ jobs:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-musl
             exe: lysis
+            plugin: lysis-preflate
             require_openssl: "1"
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             exe: lysis.exe
+            plugin: lysis-preflate.exe
             rustflags: -C target-feature=+crt-static
     runs-on: ${{ matrix.os }}
     env:
@@ -127,6 +129,19 @@ jobs:
         with:
           name: lysis-${{ matrix.target }}
           path: target/${{ matrix.target }}/release/${{ matrix.exe }}
+          if-no-files-found: error
+      # The preflate plugin, built and released on its own: it holds LGPL
+      # code (preflate-rs's `cabac`), which the Lysis binary never does.
+      # Unsigned here; it is signed with developer roots until Vlinder's CA
+      # exists.
+      - name: Release build of the preflate plugin
+        env:
+          RUSTFLAGS: ${{ matrix.rustflags }} --cfg lysis_release
+        run: cargo build --release -p lysis-preflate --target ${{ matrix.target }}
+      - uses: actions/upload-artifact@v7
+        with:
+          name: lysis-preflate-${{ matrix.target }}
+          path: target/${{ matrix.target }}/release/${{ matrix.plugin }}
           if-no-files-found: error
 
   coverage:
@@ -206,6 +221,10 @@ jobs:
             seeds: seeds/plugin
           - target: plugin_manifest
             seeds: seeds/plugin-manifests
+          - target: preflate_undo
+            seeds: seeds/preflate-prepped
+          - target: preflate_forward
+            seeds: seeds/preflate-files
     defaults:
       run:
         working-directory: fuzz

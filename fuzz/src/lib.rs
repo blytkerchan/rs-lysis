@@ -532,6 +532,90 @@ pub fn plugin_manifest(data: &[u8]) {
     }
 }
 
+/// Panics inside preflate are the plugin's to catch (it turns them into a
+/// stream it can't take, or a refusal); libFuzzer's hook would abort on
+/// them all the same, so the preflate targets quiet it. A panic that
+/// escapes the plugin still fails the target.
+fn quiet_panics() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| std::panic::set_hook(Box::new(|_| {})));
+}
+
+/// Undoing an arbitrary prepped stream: never a panic out of the plugin,
+/// and what comes back is exactly the size asked for. The first eight
+/// octets give the original size and the params' largest text, kept to a
+/// few MiB; the params' prepped size is the stream's own, so the header's
+/// own checks are what's tested.
+pub fn preflate_undo(data: &[u8]) {
+    use lysis_plugin::serve::Transform;
+    use lysis_preflate::format::Params;
+    quiet_panics();
+    let Some((sizes, prepped)) = data.split_first_chunk::<8>() else {
+        return;
+    };
+    let original = u64::from(u32::from_le_bytes([sizes[0], sizes[1], sizes[2], sizes[3]]));
+    let text = u64::from(u32::from_le_bytes([sizes[4], sizes[5], sizes[6], sizes[7]]));
+    if original > 1 << 22 || text > 1 << 24 {
+        return;
+    }
+    let p = Params {
+        prepped_size: prepped.len() as u64,
+        original_size: original,
+        largest_text: text,
+        largest_compressed: original,
+    };
+    let params = der::Encode::to_der(&p).expect("params");
+    let mut plugin = lysis_preflate::Preflate;
+    let _ = plugin.memory(&lysis_preflate::PREP, 1, &params);
+    if let Ok(out) = plugin.inverse(
+        &lysis_preflate::PREP,
+        1,
+        &params,
+        prepped.to_vec(),
+        p.original_size,
+    ) {
+        assert_eq!(out.len() as u64, p.original_size);
+    }
+}
+
+/// Prepping an arbitrary file, read as gzip, ZIP or PNG by its first octet:
+/// never a panic out of the plugin, never past the output limit, and every
+/// prepped stream undoes to the file.
+pub fn preflate_forward(data: &[u8]) {
+    use lysis_plugin::proto::Forwarded;
+    use lysis_plugin::serve::Transform;
+    quiet_panics();
+    let Some((&pick, rest)) = data.split_first() else {
+        return;
+    };
+    let head: &[u8] = match pick % 3 {
+        0 => &[0x1f, 0x8b, 8],
+        1 => b"PK\x03\x04",
+        _ => b"\x89PNG\r\n\x1a\n",
+    };
+    let mut file = head.to_vec();
+    file.extend_from_slice(rest);
+    let limit = 1 << 22;
+    let mut plugin = lysis_preflate::Preflate;
+    if let Ok(Forwarded::Output {
+        params,
+        data: prepped,
+    }) = plugin.forward(&lysis_preflate::PREP, file.clone(), limit)
+    {
+        assert!(prepped.len() as u64 <= limit);
+        let back = plugin
+            .inverse(
+                &lysis_preflate::PREP,
+                1,
+                &params,
+                prepped,
+                file.len() as u64,
+            )
+            .expect("undo");
+        assert!(back == file);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
