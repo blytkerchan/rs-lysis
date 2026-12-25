@@ -12,8 +12,11 @@ The workspace forbids `unsafe`, except in these named crates:
 
 - `crates/lysis-winacl`, the Windows half of the config file's permission
   check, which needs the Win32 security API;
-- `crates/lysis-spawn`, the plugin host's loop over a plugin's pipes, whose
-  Windows module needs overlapped I/O. Its Unix module forbids `unsafe`.
+- `crates/lysis-spawn`, the plugin host's loop over a plugin's pipes and
+  the plugin sandbox. Its Windows module needs overlapped I/O, and its
+  `exec` module runs between fork and exec on Unix (closing inherited
+  descriptors and, on Linux, seccomp, Landlock and `execveat`). Its `unix`
+  and `program` modules forbid `unsafe`.
 
 Keep it there, small, with a `// SAFETY:` comment on every block, and don't
 add `unsafe` anywhere else.
@@ -68,7 +71,9 @@ workspace member, and `cargo build --release --workspace` fails by design.
 5. **Checks.** `cargo fmt --all --check`, `cargo clippy --workspace
    --all-targets -- -D warnings`, `cargo test --workspace`, and markdownlint
    on changed Markdown. CI runs them on Linux and Windows on the latest stable
-   Rust.
+   Rust. On Linux, test with `--target x86_64-unknown-linux-musl` (and
+   measure coverage the same way): the plugin tests run the test plugin in
+   the sandbox, which runs only statically linked programs.
 6. **Conventional Commits.** Format changes are breaking unless they only add
    a codec or prep kind.
 

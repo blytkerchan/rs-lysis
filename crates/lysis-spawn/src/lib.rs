@@ -10,6 +10,10 @@
 //!   process handle) with `WaitForMultipleObjects`. That needs `unsafe`,
 //!   which the rest of the workspace forbids; it stays in this crate's
 //!   Windows module.
+//!
+//! It also starts a plugin's checked copy ([`Program`]) and holds it in the
+//! sandbox ([`command`]): on Linux, between fork and exec, which needs
+//! `unsafe` too and stays in the `exec` module.
 
 #![cfg_attr(coverage_nightly, feature(coverage_attribute))]
 
@@ -17,16 +21,66 @@ use std::io;
 use std::process::Child;
 use std::time::Duration;
 
+#[forbid(unsafe_code)]
+mod program;
+pub use program::Program;
+
 #[cfg(unix)]
 #[forbid(unsafe_code)]
 mod unix;
 #[cfg(unix)]
 pub use unix::{Pipes, spawn};
 
+#[cfg(unix)]
+mod exec;
+#[cfg(unix)]
+pub use exec::command;
+
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub use windows::{Pipes, spawn};
+pub use windows::{Pipes, command, spawn};
+
+/// How a plugin is held when it starts.
+#[derive(Clone, Copy, Debug)]
+pub struct Sandbox {
+    /// Whether it runs in the sandbox: no files, no network, no processes.
+    /// Where Lysis has no sandbox, [`command`] refuses to start it with
+    /// this set.
+    pub enabled: bool,
+    /// Its address-space limit, in octets, from its first instruction (on
+    /// Linux; on Windows the job object's memory limit).
+    pub max_memory: u64,
+}
+
+/// Whether Lysis has a plugin sandbox on this system.
+#[must_use]
+pub const fn sandbox_available() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        exec::sandbox_available()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+/// Whether the sandbox can add Landlock to its seccomp filter here (Linux
+/// 5.13 and later, where it is turned on). Without it, a sandboxed plugin
+/// still can't open a file or a socket, but the caller should say once that
+/// Landlock is missing.
+#[must_use]
+pub fn landlock_available() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        exec::landlock_available()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
 
 /// How much a turn reads from, or writes to, a pipe at most.
 pub const CHUNK: usize = 64 << 10;

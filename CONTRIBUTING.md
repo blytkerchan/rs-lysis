@@ -19,6 +19,11 @@ cargo test --test bdd            # acceptance tests
 cargo test --test properties --test archive_properties  # property tests
 ```
 
+On Linux, add `--target x86_64-unknown-linux-musl` (with `musl-tools`
+installed): the plugin tests run the test plugin in the plugin sandbox,
+which runs only statically linked programs, so a default glibc build of the
+test plugin is refused as "isn't statically linked".
+
 CI runs both on Linux (static musl) and Windows (static CRT), plus `cargo fmt`
 and `cargo clippy -D warnings`. A pull request without tests for its change
 isn't ready for review.

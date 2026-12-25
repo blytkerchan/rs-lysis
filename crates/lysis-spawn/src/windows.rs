@@ -474,6 +474,28 @@ pub fn spawn(mut cmd: Command) -> io::Result<(Child, Pipes)> {
     ))
 }
 
+/// The command that starts the checked copy `program` with `args` and only
+/// `env`.
+///
+/// # Errors
+/// When sandboxed: Lysis has no sandbox on Windows yet.
+pub fn command(
+    program: &crate::Program,
+    args: &[&std::ffi::OsStr],
+    env: &[(&std::ffi::OsStr, &std::ffi::OsStr)],
+    sandbox: crate::Sandbox,
+) -> io::Result<Command> {
+    if sandbox.enabled {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Lysis has no sandbox for plugins on this system; the config file can turn it off for a plugin it trusts",
+        ));
+    }
+    let mut cmd = Command::new(program.path());
+    cmd.args(args).env_clear().envs(env.iter().copied());
+    Ok(cmd)
+}
+
 /// Whether `child` has exited, without waiting.
 fn gone(child: &Child) -> bool {
     // SAFETY: the process handle is open for as long as `child` is borrowed.

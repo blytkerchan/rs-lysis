@@ -10,7 +10,7 @@
 use std::ffi::OsStr;
 use std::io::Read;
 use std::path::Path;
-use std::process::{Child, Command};
+use std::process::Child;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -36,8 +36,8 @@ const EXIT_POLL: Duration = Duration::from_millis(5);
 /// limits" in `docs/design.md`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PluginLimits {
-    /// `plugin-max-memory`: the plugin's address space, in octets, per
-    /// process. Set on Linux only, so far.
+    /// `plugin-max-memory`: the plugin's address space, in octets, from its
+    /// first instruction. Set on Linux only, so far.
     pub max_memory: u64,
     /// `plugin-time-per-mib`: the time a request may take for each MiB, or
     /// part, of its input and the output received so far.
@@ -47,6 +47,11 @@ pub struct PluginLimits {
     /// `plugin-exit-grace`: how long, once the plugin is stopped, the host
     /// waits for the rest of its standard error.
     pub exit_grace: Duration,
+    /// Whether the plugin runs in the sandbox (no files, no network, no
+    /// processes): on unless the config file's `plugin-sandbox-off` names
+    /// it. Where Lysis has no sandbox (so far, every system but Linux), a
+    /// plugin runs only with this off.
+    pub sandbox: bool,
 }
 
 impl Default for PluginLimits {
@@ -56,6 +61,7 @@ impl Default for PluginLimits {
             time_per_mib: Duration::from_secs(60),
             max_stderr: 64 << 10,
             exit_grace: Duration::from_secs(1),
+            sandbox: true,
         }
     }
 }
@@ -151,6 +157,9 @@ pub struct Plugin {
     hello: PluginHello,
     limits: PluginLimits,
     stopped: bool,
+    /// The checked copy it runs, kept until the plugin is gone (dropped
+    /// last: fields drop in order).
+    _program: lysis_spawn::Program,
 }
 
 /// The error for an answer that isn't the one expected: the plugin's own
@@ -229,37 +238,80 @@ fn matches_manifest(hello: &PluginHello, accepted: &AcceptedPlugin) -> Result<()
     Ok(())
 }
 
+/// Copy `plugin`'s program and check the copy against its signed manifest.
+fn checked_copy(plugin: &InstalledPlugin) -> Result<lysis_spawn::Program> {
+    let refuse = |why: String| Error::new(ErrorKind::Refused(why));
+    let file = crate::set::open_regular(plugin.program())
+        .map_err(|e| refuse(format!("can't read its program: {e}")))?;
+    let name = plugin
+        .program()
+        .file_name()
+        .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+    let mut h = plugin.accepted().digest_algorithm().hasher();
+    let program = lysis_spawn::Program::copy(file, &name, plugin.max_program(), &mut |b| {
+        h.update(b);
+    })
+    .map_err(|e| refuse(format!("can't read its program: {e}")))?;
+    if h.finalize() != plugin.digest() {
+        return Err(refuse(
+            "its program's digest doesn't match its signed manifest".to_owned(),
+        ));
+    }
+    Ok(program)
+}
+
 impl Plugin {
     /// Start an accepted plugin's program with `args` (none in normal use),
     /// an empty environment, only its three pipes, its own process group
-    /// and its own folder as its working folder, and exchange hellos. Its
-    /// hello must match its signed manifest exactly: the interface version
-    /// and every offer.
+    /// and its own folder as its working folder, and exchange hellos. It
+    /// runs a copy of its program, made now and checked against its signed
+    /// manifest's digest, never the file in its folder, and in the sandbox
+    /// unless `limits` turn it off. Its hello must match its signed manifest
+    /// exactly: the interface version and every offer.
     ///
     /// # Errors
-    /// When it can't be started, or its hello breaks the protocol, doesn't
-    /// match its signed manifest, comes too late or doesn't come; the plugin
-    /// is then stopped.
+    /// When its program can't be read or no longer matches its manifest,
+    /// it can't be started (or, sandboxed, this system has no sandbox), or
+    /// its hello breaks the protocol, doesn't match its signed manifest,
+    /// comes too late or doesn't come; the plugin is then stopped.
     pub fn start(plugin: &InstalledPlugin, args: &[&OsStr], limits: PluginLimits) -> Result<Self> {
-        let mut p = Self::spawn(plugin.program(), args, limits)?;
+        let program = checked_copy(plugin)?;
+        let mut p = Self::spawn(program, plugin.program(), args, limits)?;
         if let Err(e) = matches_manifest(&p.hello, plugin.accepted()) {
             return Err(p.fail(e));
         }
         Ok(p)
     }
 
-    fn spawn(program: &Path, args: &[&OsStr], limits: PluginLimits) -> Result<Self> {
-        if !program.is_absolute() {
-            return Err(Self::refuse("a plugin is started by its absolute path"));
+    fn spawn(
+        program: lysis_spawn::Program,
+        path: &Path,
+        args: &[&OsStr],
+        limits: PluginLimits,
+    ) -> Result<Self> {
+        if limits.sandbox && !lysis_spawn::sandbox_available() {
+            return Err(Self::refuse(
+                "Lysis has no sandbox for plugins on this system; the config file can turn it off for a plugin it trusts",
+            ));
         }
-        let mut cmd = Command::new(program);
-        cmd.args(args)
-            .env_clear()
-            .current_dir(program.parent().unwrap_or(program));
         // Under coverage only, so a plugin built from this workspace writes
-        // its profile where the rest goes.
+        // its profile where the rest goes (unsandboxed: a sandboxed plugin
+        // can't open it).
         #[cfg(coverage_nightly)]
-        cmd.envs(std::env::var_os("LLVM_PROFILE_FILE").map(|p| ("LLVM_PROFILE_FILE", p)));
+        let profile = std::env::var_os("LLVM_PROFILE_FILE");
+        #[cfg(coverage_nightly)]
+        let env: Vec<(&OsStr, &OsStr)> = profile
+            .iter()
+            .map(|p| (OsStr::new("LLVM_PROFILE_FILE"), p.as_os_str()))
+            .collect();
+        #[cfg(not(coverage_nightly))]
+        let env: Vec<(&OsStr, &OsStr)> = Vec::new();
+        let sandbox = lysis_spawn::Sandbox {
+            enabled: limits.sandbox,
+            max_memory: limits.max_memory,
+        };
+        let mut cmd = lysis_spawn::command(&program, args, &env, sandbox)?;
+        cmd.current_dir(path.parent().unwrap_or(path));
         #[cfg(unix)]
         std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
         let (child, pipes) = Pipes::spawn(cmd, limits.max_stderr)?;
@@ -276,20 +328,8 @@ impl Plugin {
             },
             limits,
             stopped: false,
+            _program: program,
         };
-        #[cfg(target_os = "linux")]
-        {
-            let pid = rustix::process::Pid::from_child(&p.proc.child);
-            let limit = rustix::process::Rlimit {
-                current: Some(limits.max_memory),
-                maximum: Some(limits.max_memory),
-            };
-            match rustix::process::prlimit(Some(pid), rustix::process::Resource::As, limit) {
-                // Already gone: the hello below says how it ended.
-                Ok(_) | Err(rustix::io::Errno::SRCH) => {}
-                Err(e) => return Err(p.fail(std::io::Error::from(e).into())),
-            }
-        }
         let host = HostHello::new();
         let mut hello = None;
         p.run(&mut |p| {
@@ -705,12 +745,5 @@ mod tests {
         assert!(e.to_string().contains("past its output limit"), "{e}");
         let e = read_output(&mut &[][..], 2, false).expect_err("closed");
         assert!(matches!(e.kind(), ErrorKind::Exited(_)));
-    }
-
-    #[test]
-    fn a_plugin_is_started_by_its_absolute_path() {
-        let e = Plugin::spawn(Path::new("relative"), &[], PluginLimits::default())
-            .expect_err("relative");
-        assert!(e.to_string().contains("absolute path"), "{e}");
     }
 }

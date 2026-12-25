@@ -21,8 +21,8 @@
 //!
 //! Only regular files are read, never through a link, and a named pipe or
 //! a device is refused without blocking. The digest is checked when the
-//! folder is scanned. Running exactly the copy whose digest was checked
-//! comes with the sandbox (step 4d).
+//! folder is scanned, and again each time the plugin starts, on the copy of
+//! its program that it then runs (`lysis_spawn::Program`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -85,6 +85,10 @@ impl Default for Trust {
 pub struct InstalledPlugin {
     accepted: AcceptedPlugin,
     program: PathBuf,
+    /// Its signed digest for this platform's binary.
+    digest: Vec<u8>,
+    /// `max-plugin-program`, for the copy made when it starts.
+    max_program: u64,
 }
 
 impl InstalledPlugin {
@@ -95,9 +99,22 @@ impl InstalledPlugin {
     }
 
     /// Its program, whose digest matched the manifest when it was scanned.
+    /// It is checked again, as a copy, each time it starts.
     #[must_use]
     pub fn program(&self) -> &Path {
         &self.program
+    }
+
+    /// The digest its signed manifest gives this platform's binary.
+    #[must_use]
+    pub fn digest(&self) -> &[u8] {
+        &self.digest
+    }
+
+    /// The largest program it may have (`max-plugin-program`).
+    #[must_use]
+    pub const fn max_program(&self) -> u64 {
+        self.max_program
     }
 }
 
@@ -354,7 +371,13 @@ fn install(
     // path, and the plugin's own folder stays its working folder.
     let program =
         std::path::absolute(&program).map_err(|e| fail(format!("can't find its program: {e}")))?;
-    Ok(InstalledPlugin { accepted, program })
+    let digest = binary.digest.digest.as_bytes().to_vec();
+    Ok(InstalledPlugin {
+        accepted,
+        program,
+        digest,
+        max_program: trust.max_program,
+    })
 }
 
 /// The `*.crl` files in a plugin's folder (the extension in any case), in
@@ -402,7 +425,7 @@ fn crls_beside(folder: &Path, name: &str, limits: &TrustLimits) -> Result<Vec<Ve
 
 /// Open `path` for reading only if it is a regular file: never through a
 /// link, and without blocking on a named pipe or opening a device.
-fn open_regular(path: &Path) -> std::io::Result<fs::File> {
+pub(crate) fn open_regular(path: &Path) -> std::io::Result<fs::File> {
     let not_regular = || std::io::Error::other("it isn't a regular file");
     if !fs::symlink_metadata(path)?.is_file() {
         return Err(not_regular());
