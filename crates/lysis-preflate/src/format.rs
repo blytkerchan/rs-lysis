@@ -29,11 +29,15 @@
 //!     preppedSize        INTEGER,
 //!     originalSize       INTEGER,
 //!     largestText        INTEGER,
-//!     largestCompressed  INTEGER }
+//!     largestCompressed  INTEGER,
+//!     largestRun         INTEGER,    -- the longest IDAT run's data
+//!     parts              INTEGER }   -- segments and inner parts, all told
 //! ```
 //!
-//! The params let the plugin say how much memory undoing needs before it
-//! sees the prepped stream; undoing checks them against the stream.
+//! The params let the plugin estimate how much memory undoing needs before
+//! it sees the prepped stream; undoing checks them against the stream. The
+//! estimate holds for a stream this plugin wrote; for a crafted one, the
+//! host's memory limit is the bound.
 
 use der::asn1::OctetString;
 use der::{Choice, Sequence};
@@ -117,9 +121,26 @@ pub struct Params {
     pub largest_text: u64,
     /// The longest rebuilt deflate stream.
     pub largest_compressed: u64,
+    /// The longest IDAT run's joined data.
+    pub largest_run: u64,
+    /// How many parts the header lists: segments, and each IDAT run's
+    /// inner parts.
+    pub parts: u64,
 }
 
 impl Header {
+    /// How many parts the header lists, as [`Params::parts`] counts them.
+    #[must_use]
+    pub fn parts(&self) -> usize {
+        self.segments
+            .iter()
+            .map(|s| match s {
+                Segment::Idat(i) => 1 + i.inner.len(),
+                _ => 1,
+            })
+            .sum()
+    }
+
     /// How many deflate streams the header lists.
     #[must_use]
     pub fn deflate_parts(&self) -> usize {

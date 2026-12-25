@@ -117,6 +117,22 @@ fn gzip_level(w: &mut PrepWorld, len: usize, level: u32) {
     w.texts = vec![t];
 }
 
+#[given(expr = "a gzip file of {int} random letters compressed at level {int}")]
+fn gzip_letters(w: &mut PrepWorld, len: usize, level: u32) {
+    const LETTERS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut s = 7u64;
+    let t: Vec<u8> = (0..len)
+        .map(|_| {
+            s = s
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            LETTERS[(s >> 58) as usize]
+        })
+        .collect();
+    w.file = gzip_member(&t, level, false);
+    w.texts = vec![t];
+}
+
 #[given(expr = "a gzip file of {int} octets of text with every optional header field")]
 fn gzip_fields(w: &mut PrepWorld, len: usize) {
     let t = text(len, 2);
@@ -395,6 +411,14 @@ fn memory_fails(_w: &mut PrepWorld, params: String) {
     assert!(Preflate.memory(&PREP, FORMAT, params.as_bytes()).is_err());
 }
 
+/// The params with their prepped size made `data`'s, so a damaged stream
+/// reaches the check its scenario names.
+fn refit(params: &[u8], data: &[u8]) -> Vec<u8> {
+    let mut p = Params::from_der(params).expect("params");
+    p.prepped_size = data.len() as u64;
+    p.to_der().expect("der")
+}
+
 /// Change the prepped stream's header with `f` and encode it again.
 fn edit_header(w: &mut PrepWorld, f: impl FnOnce(&mut Header)) {
     let (params, data) = w.prepped().clone();
@@ -402,7 +426,7 @@ fn edit_header(w: &mut PrepWorld, f: impl FnOnce(&mut Header)) {
     f(&mut h);
     let mut out = h.to_der().expect("der");
     out.extend_from_slice(rest);
-    w.prepped = Some(Some((params, out)));
+    w.prepped = Some(Some((refit(&params, &out), out)));
 }
 
 fn first_deflate(h: &mut Header) -> &mut lysis_preflate::format::Deflate {
@@ -450,9 +474,21 @@ fn damage(w: &mut PrepWorld, how: String) {
             w.prepped = Some(Some((p.to_der().expect("der"), data)));
             return;
         }
+        "changing its part count" => {
+            let mut p = Params::from_der(&params).expect("params");
+            p.parts += 1;
+            w.prepped = Some(Some((p.to_der().expect("der"), data)));
+            return;
+        }
+        "changing its prepped size" => {
+            let mut p = Params::from_der(&params).expect("params");
+            p.prepped_size += 1;
+            w.prepped = Some(Some((p.to_der().expect("der"), data)));
+            return;
+        }
         _ => panic!("unknown damage {how}"),
     }
-    w.prepped = Some(Some((params, data)));
+    w.prepped = Some(Some((refit(&params, &data), data)));
 }
 
 #[then(expr = "the plugin's impl starts with {string}")]
@@ -566,6 +602,28 @@ fn host_prep(w: &mut PrepWorld) {
 #[then("the host's prepped stream holds the inflated text")]
 fn host_holds(w: &mut PrepWorld) {
     holds_text(w);
+}
+
+#[then(
+    "undoing it through the installed plugin with only the memory it asks for gives the original file"
+)]
+fn host_undo_in_its_memory(w: &mut PrepWorld) {
+    let (params, data) = w.prepped().clone();
+    let need = Preflate.memory(&PREP, FORMAT, &params).expect("memory");
+    let limits = PluginLimits {
+        max_memory: need,
+        ..limits()
+    };
+    let mut p =
+        Plugin::start(w.installed.as_ref().expect("installed"), &[], limits).expect("start");
+    let got = p
+        .inverse(&PREP, FORMAT, &params, &data, w.file.len() as u64)
+        .expect("inverse within the memory it asked for");
+    p.finish().expect("finish");
+    assert!(
+        got == w.file,
+        "undoing through the host didn't give the file"
+    );
 }
 
 #[then("undoing it through the installed plugin gives the original file")]

@@ -15,6 +15,11 @@ The plugin's own code is under the Apache License, Version 2.0, like the
 rest of Lysis. It is built with [preflate-rs](https://github.com/microsoft/preflate-rs)
 (Apache-2.0), which depends on the `cabac` crate, licensed under the GNU
 Lesser General Public License, version 3 or later. The plugin program
-therefore contains LGPL code; Lysis itself does not. The complete source of
-the plugin, and of every crate it is built from, is available, so it can be
-rebuilt with a changed `cabac`: see `Cargo.lock` for the exact versions.
+therefore contains LGPL code; Lysis itself does not.
+
+Its releases don't yet carry what those licences ask of a binary: the
+licence texts and notices of the code it is built from, and its
+corresponding source. They will before the first release. A plugin you
+rebuild yourself, with a changed `cabac` or otherwise, runs only in a
+development build of Lysis that trusts your own signing roots, since a
+release build runs only plugins signed under Vlinder's roots.

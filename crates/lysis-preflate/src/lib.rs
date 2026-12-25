@@ -44,6 +44,19 @@ const MAX_TEXT: u64 = 1 << 30;
 /// preflate's predictor tables.
 const OVERHEAD: u64 = 64 << 20;
 
+/// Copies of a stream's text preflate holds while it rebuilds the stream,
+/// counting a growing buffer's spare room: the body's, its own, and the
+/// room its buffer doubles into.
+const TEXT_COPIES: u64 = 3;
+
+/// The octets preflate keeps per text octet in the tokens it rebuilds: one
+/// token (four octets) per octet at worst, for text that is all literals.
+const TOKEN_OCTETS: u64 = 4;
+
+/// Copies of a rebuilt stream: preflate's output, its buffer's spare room,
+/// and the copy into the output.
+const COMPRESSED_COPIES: u64 = 3;
+
 /// The plugin: the preflate prep step, format 1.
 #[derive(Debug, Default)]
 pub struct Preflate;
@@ -68,22 +81,27 @@ impl Transform for Preflate {
         scan::kind(head).is_some()
     }
 
-    /// The prepped stream and the output both, each stream's text and
-    /// rebuilt octets twice over (preflate copies them as it works), and
-    /// [`OVERHEAD`].
+    /// An estimate for a stream this plugin wrote: the prepped stream and
+    /// the output both; the largest stream's text in [`TEXT_COPIES`] and
+    /// its tokens; [`COMPRESSED_COPIES`] of the largest rebuilt stream; the
+    /// largest IDAT run's joined data; the decoded header; and
+    /// [`OVERHEAD`]. Undoing 30 MB of text that is all literals measured
+    /// about two thirds of it. A crafted stream can need more, and the
+    /// host's memory limit stops it.
     fn memory(&mut self, _: &ObjectIdentifier, _: u64, params: &[u8]) -> Result<u64, String> {
         let p = prep::params(params)?;
+        let part = std::mem::size_of::<format::Segment>() as u64;
         [
-            p.prepped_size,
-            p.original_size,
-            p.largest_text,
-            p.largest_text,
-            p.largest_compressed,
-            p.largest_compressed,
-            OVERHEAD,
+            Some(p.prepped_size),
+            Some(p.original_size),
+            p.largest_text.checked_mul(TEXT_COPIES + TOKEN_OCTETS),
+            p.largest_compressed.checked_mul(COMPRESSED_COPIES),
+            Some(p.largest_run),
+            p.parts.checked_mul(part),
+            Some(OVERHEAD),
         ]
         .into_iter()
-        .try_fold(0u64, u64::checked_add)
+        .try_fold(0u64, |a, b| a.checked_add(b?))
         .ok_or_else(|| "more memory than can be counted".into())
     }
 
@@ -150,11 +168,38 @@ mod tests {
 
     #[test]
     fn memory_past_counting_is_refused() {
+        let base = format::Params {
+            prepped_size: 1,
+            original_size: 1,
+            largest_text: 0,
+            largest_compressed: 0,
+            largest_run: 0,
+            parts: 1,
+        };
+        for p in [
+            format::Params {
+                largest_text: u64::MAX,
+                ..base
+            },
+            format::Params {
+                largest_compressed: u64::MAX,
+                ..base
+            },
+            format::Params {
+                parts: u64::MAX,
+                ..base
+            },
+        ] {
+            let params = der::Encode::to_der(&p).expect("der");
+            assert!(Preflate.memory(&PREP, FORMAT, &params).is_err());
+        }
         let p = format::Params {
             prepped_size: u64::MAX,
             original_size: 1,
             largest_text: 0,
             largest_compressed: 0,
+            largest_run: 0,
+            parts: 1,
         };
         let params = der::Encode::to_der(&p).expect("der");
         assert!(Preflate.memory(&PREP, FORMAT, &params).is_err());

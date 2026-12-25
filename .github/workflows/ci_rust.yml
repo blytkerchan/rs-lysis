@@ -134,6 +134,16 @@ jobs:
       # code (preflate-rs's `cabac`), which the Lysis binary never does.
       # Unsigned here; it is signed with developer roots until Vlinder's CA
       # exists.
+      # The Lysis library and CLI never take in the preflate plugin's LGPL
+      # dependency.
+      - name: No LGPL code in Lysis
+        shell: bash
+        run: |
+          for p in lysis lysis-cli; do
+            if cargo tree -e normal -p "$p" --target ${{ matrix.target }} -i cabac 2> /dev/null | grep -q .; then
+              echo "$p depends on cabac (LGPL)"; exit 1
+            fi
+          done
       - name: Release build of the preflate plugin
         env:
           RUSTFLAGS: ${{ matrix.rustflags }} --cfg lysis_release

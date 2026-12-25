@@ -100,6 +100,12 @@ Feature: The preflate prep step
     When the file is prepped
     Then undoing it needs at least the prepped and original sizes together
 
+  Scenario: The memory the plugin asks for is enough for text that is all literals
+    Given lysis-preflate installed and signed with the test roots
+    And a gzip file of 4000000 random letters compressed at level 6
+    When the file is prepped
+    Then undoing it through the installed plugin with only the memory it asks for gives the original file
+
   Scenario: Params the plugin didn't write are refused
     Then asking how much memory undoing params "not der" needs fails
 
@@ -118,6 +124,8 @@ Feature: The preflate prep step
       | changing its format version         |
       | changing the original size          |
       | changing the params                 |
+      | changing its part count             |
+      | changing its prepped size           |
 
   Scenario: The signed plugin round-trips a file through the host in the sandbox
     Given lysis-preflate installed and signed with the test roots

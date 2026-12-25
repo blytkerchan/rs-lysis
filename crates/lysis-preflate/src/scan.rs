@@ -68,24 +68,41 @@ pub fn kind(head: &[u8]) -> Option<Kind> {
     }
 }
 
-/// How much inflated text the parts found so far may still add.
+/// How many times a file's length preflate may read, all told, while the
+/// file's streams are looked for. A stream that ends costs its own length;
+/// one that doesn't may cost the rest of the file, and a crafted file could
+/// otherwise make that quadratic.
+const LOOK_FACTOR: usize = 4;
+
+/// How much inflated text the parts found so far may still add, and how
+/// much more preflate may read.
 #[derive(Debug)]
 pub struct Budget {
     left: usize,
+    look: usize,
 }
 
 impl Budget {
-    /// A budget of `octets`.
+    /// A budget of `octets` of text.
     #[must_use]
     pub const fn new(octets: usize) -> Self {
-        Self { left: octets }
+        Self {
+            left: octets,
+            look: usize::MAX,
+        }
     }
 
     /// The deflate stream at the start of `data`, within what's left.
     fn take(&mut self, data: &[u8]) -> Option<Stream> {
+        if data.len() > self.look {
+            self.look = 0;
+            return None;
+        }
+        let got = take_apart(data, self.left);
+        self.look -= got.as_ref().map_or(data.len(), |s| s.compressed_len);
         // preflate checks its limit block by block, so a stream may come
         // back a little past it.
-        let s = take_apart(data, self.left)?;
+        let s = got?;
         self.left = self.left.checked_sub(s.text.len())?;
         Some(s)
     }
@@ -94,6 +111,7 @@ impl Budget {
 /// The parts of `file`, a `kind` file.
 #[must_use]
 pub fn parts(file: &[u8], kind: Kind, budget: &mut Budget) -> Vec<Part> {
+    budget.look = budget.look.min(file.len().saturating_mul(LOOK_FACTOR));
     let mut out = Parts::default();
     match kind {
         Kind::Gzip => gzip(file, budget, &mut out),
@@ -211,9 +229,16 @@ fn zip(file: &[u8], budget: &mut Budget, out: &mut Parts) {
         if data > file.len() {
             return;
         }
+        // The stream ends within the entry's size, when the header gives it.
+        let known = flags & DESCRIPTOR == 0 && size != UNKNOWN;
+        let stream = if known {
+            &file[data..file.len().min(data + size as usize)]
+        } else {
+            &file[data..]
+        };
         if method == DEFLATE
             && flags & ENCRYPTED == 0
-            && let Some(s) = budget.take(&file[data..])
+            && let Some(s) = budget.take(stream)
         {
             let end = data + s.compressed_len;
             out.add(data, Part::Deflate(data..end, s), end);
@@ -230,7 +255,7 @@ fn zip(file: &[u8], budget: &mut Budget, out: &mut Parts) {
                 None => return,
             }
         }
-        if flags & DESCRIPTOR != 0 || size == UNKNOWN {
+        if !known {
             return;
         }
         at = data + size as usize;
@@ -271,7 +296,7 @@ fn png(file: &[u8], budget: &mut Budget, out: &mut Parts) {
     let chunk = |at: usize| -> Option<(usize, &[u8])> {
         let len = be32(file, at)? as usize;
         let kind = file.get(at + 4..at + 8)?;
-        (at + FRAMING + len <= file.len()).then_some((len, kind))
+        (at.checked_add(FRAMING)?.checked_add(len)? <= file.len()).then_some((len, kind))
     };
     let mut at = PNG.len();
     while let Some((len, kind)) = chunk(at) {
@@ -386,6 +411,25 @@ mod tests {
         f.extend_from_slice(b"IDAT");
         f.extend_from_slice(&[1, 2, 0, 0, 0, 0]);
         assert_eq!(parts(&f, Kind::Png, &mut b).len(), 1);
+    }
+
+    #[test]
+    fn preflate_reads_a_bounded_amount() {
+        // Stored blocks that never end: each take reads the rest.
+        let open = [0u8, 2, 0, 0xfd, 0xff, b'h', b'i'];
+        let file: Vec<u8> = open.iter().copied().cycle().take(70).collect();
+        let mut b = Budget::new(1 << 20);
+        b.look = file.len() * 2;
+        assert!(b.take(&file).is_none());
+        assert_eq!(b.look, file.len(), "a failed take costs what it read");
+        assert!(b.take(&file).is_none());
+        assert!(b.take(&file).is_none(), "nothing left to read");
+        assert_eq!(b.look, 0);
+        // A stream that ends costs its own length.
+        let mut b = Budget::new(1 << 20);
+        b.look = 100;
+        assert!(b.take(&[3, 0, 9, 9, 9]).is_some());
+        assert_eq!(b.look, 98);
     }
 
     #[test]

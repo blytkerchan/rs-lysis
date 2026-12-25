@@ -558,11 +558,17 @@ pub fn preflate_undo(data: &[u8]) {
     if original > 1 << 22 || text > 1 << 24 {
         return;
     }
+    // The part count is the header's own, when it has one, so the check
+    // that compares them isn't all that's reached.
+    let parts = <lysis_preflate::format::Header as der::Decode>::from_der_partial(prepped)
+        .map_or(0, |(h, _)| h.parts() as u64);
     let p = Params {
         prepped_size: prepped.len() as u64,
         original_size: original,
         largest_text: text,
         largest_compressed: original,
+        largest_run: original,
+        parts,
     };
     let params = der::Encode::to_der(&p).expect("params");
     let mut plugin = lysis_preflate::Preflate;

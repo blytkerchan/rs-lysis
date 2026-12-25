@@ -72,3 +72,11 @@ opt-level = 3
 [profile.release]
 lto = true
 codegen-units = 1
+
+# preflate is about a hundred times slower unoptimised; the preflate
+# plugin's scenarios take real streams apart and rebuild them.
+[profile.dev.package.preflate-rs]
+opt-level = 3
+
+[profile.dev.package.cabac]
+opt-level = 3

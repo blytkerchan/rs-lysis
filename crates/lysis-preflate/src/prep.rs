@@ -39,6 +39,8 @@ pub fn write(file: &[u8], parts: &[Part]) -> Result<(Vec<u8>, Vec<u8>), String> 
                         InnerPart::Deflate(b, s) => Inner::Deflate(w.deflate(b, s)?),
                     });
                 }
+                let run: u64 = i.chunks.iter().map(|c| u64::from(c.0)).sum();
+                w.largest_run = w.largest_run.max(run);
                 let chunks = i
                     .chunks
                     .iter()
@@ -57,6 +59,7 @@ pub fn write(file: &[u8], parts: &[Part]) -> Result<(Vec<u8>, Vec<u8>), String> 
         version: VERSION,
         segments: w.segments,
     };
+    let parts = header.parts() as u64;
     let mut data = header.to_der().map_err(der_error)?;
     data.extend_from_slice(&w.body);
     let params = Params {
@@ -64,6 +67,8 @@ pub fn write(file: &[u8], parts: &[Part]) -> Result<(Vec<u8>, Vec<u8>), String> 
         original_size: file.len() as u64,
         largest_text: w.largest_text,
         largest_compressed: w.largest_compressed,
+        largest_run: w.largest_run,
+        parts,
     }
     .to_der()
     .map_err(der_error)?;
@@ -81,6 +86,7 @@ struct Writer {
     body: Vec<u8>,
     largest_text: u64,
     largest_compressed: u64,
+    largest_run: u64,
 }
 
 impl Writer {
@@ -122,7 +128,13 @@ pub fn undo(params: &[u8], data: &[u8], output_size: u64) -> Result<Vec<u8>, Str
     let (header, body) =
         Header::from_der_partial(data).map_err(|e| format!("a damaged header: {e}"))?;
     if header.version != VERSION {
-        return Err(format!("header version {}, not {VERSION}", header.version));
+        return Err(format!(
+            "a header of version {}, which this plugin doesn't read",
+            header.version
+        ));
+    }
+    if header.parts() as u64 != p.parts {
+        return Err("the params don't match the prepped stream".into());
     }
     check(&header, &p, body.len() as u64, output_size)?;
     let mut out = Vec::new();
@@ -151,10 +163,9 @@ fn idat(i: &Idat, body: &mut Body<'_>, out: &mut Vec<u8>) -> Result<(), String> 
     let mut at = 0;
     for c in &i.chunks {
         let len = c.length as usize;
-        let mut chunk = c.length.to_be_bytes().to_vec();
-        chunk.extend_from_slice(b"IDAT");
-        chunk.extend_from_slice(&data[at..at + len]);
-        out.extend_from_slice(&chunk);
+        out.extend_from_slice(&c.length.to_be_bytes());
+        out.extend_from_slice(b"IDAT");
+        out.extend_from_slice(&data[at..at + len]);
         out.extend_from_slice(c.crc.as_bytes());
         at += len;
     }
@@ -177,7 +188,7 @@ impl<'a> Body<'a> {
 
 /// Make sure the header's lengths add up: the body holds exactly every
 /// part, the parts make exactly `output_size` octets, no stream is past
-/// what the params said (so the memory answer holds), and every chunk is
+/// what the params said (so the memory estimate holds for a stream this plugin wrote), and every chunk is
 /// framed as a chunk.
 fn check(h: &Header, p: &Params, body: u64, output_size: u64) -> Result<(), String> {
     let mut sizes = Sizes::default();
@@ -204,6 +215,9 @@ fn check(h: &Header, p: &Params, body: u64, output_size: u64) -> Result<(), Stri
                 }
                 if framed != data {
                     return Err("IDAT chunks that don't hold their data".into());
+                }
+                if data > p.largest_run {
+                    return Err("an IDAT run past what the params say".into());
                 }
             }
         }
@@ -288,6 +302,7 @@ mod tests {
         out.extend_from_slice(body);
         let mut p = Params::from_der(&params).expect("params");
         p.prepped_size = out.len() as u64;
+        p.parts = h.parts() as u64;
         undo(&p.to_der().expect("der"), &out, file.len() as u64)
     }
 
@@ -349,6 +364,19 @@ mod tests {
             }
         });
         assert!(e.is_err());
+    }
+
+    #[test]
+    fn a_part_count_or_run_past_the_params_is_refused() {
+        let (file, parts) = idat_file();
+        let (params, data) = write(&file, &parts).expect("write");
+        let mut p = Params::from_der(&params).expect("params");
+        p.parts += 1;
+        assert!(undo(&p.to_der().expect("der"), &data, file.len() as u64).is_err());
+        p.parts -= 1;
+        p.largest_run -= 1;
+        let e = undo(&p.to_der().expect("der"), &data, file.len() as u64);
+        assert!(e.expect_err("run").contains("IDAT run past"));
     }
 
     #[test]
