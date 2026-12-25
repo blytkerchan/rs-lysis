@@ -189,10 +189,64 @@ fn misbehave(mode: &str, i: &mut dyn Read, o: &mut dyn Write) {
     hang();
 }
 
+/// Try what a sandbox forbids, as `mode` names it, before the hello:
+/// "allowed" or "denied" ("refused" or not for memory; "none" or a count
+/// for descriptors).
+fn probe(mode: &str) -> String {
+    use std::fs;
+    let ok = |r: bool| if r { "allowed" } else { "denied" };
+    let result = match mode {
+        "probe-read" => ok(fs::File::open("/etc/passwd").is_ok()).to_owned(),
+        "probe-list" => ok(fs::read_dir(".").is_ok()).to_owned(),
+        "probe-write" => ok(fs::File::create("probe.txt").is_ok()).to_owned(),
+        "probe-socket" => ok(std::net::UdpSocket::bind("127.0.0.1:0").is_ok()).to_owned(),
+        "probe-spawn" => ok(std::process::Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .stdin(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success()))
+        .to_owned(),
+        // Listing opens one descriptor, the lowest free: 3 when the plugin
+        // has only its pipes.
+        "probe-fds" => {
+            let dir = if cfg!(target_os = "linux") {
+                "/proc/self/fd"
+            } else {
+                "/dev/fd"
+            };
+            let extra = fs::read_dir(dir)
+                .expect("list descriptors")
+                .filter_map(|e| e.ok()?.file_name().to_str()?.parse::<u32>().ok())
+                .filter(|&fd| fd > 2)
+                .count();
+            if extra <= 1 {
+                "none".to_owned()
+            } else {
+                format!("{}", extra - 1)
+            }
+        }
+        "probe-alloc" => {
+            let mut v: Vec<u8> = Vec::new();
+            if v.try_reserve_exact(128 << 20).is_err() {
+                "refused"
+            } else {
+                "allowed"
+            }
+            .to_owned()
+        }
+        _ => unreachable!("probe {mode}"),
+    };
+    format!("{mode} {result}")
+}
+
 /// Start this program again in `mode`, in this process group or (`own`)
 /// its own, inheriting standard output and error or not.
 fn spawn_self(mode: &str, own_group: bool, inherit: bool) -> u32 {
-    let mut cmd = std::process::Command::new(std::env::current_exe().expect("exe"));
+    // It runs a copy with no path (on Linux, a memfd), so it starts its
+    // program in its own folder, its working folder, by the name it was
+    // started as.
+    let name = std::env::args_os().next().expect("argv0");
+    let mut cmd = std::process::Command::new(std::env::current_dir().expect("cwd").join(name));
     cmd.arg(mode).stdin(std::process::Stdio::null());
     if !inherit {
         cmd.stdout(std::process::Stdio::null())
@@ -229,8 +283,11 @@ fn main() {
     let mut o = std::io::stdout().lock();
     let h = good_hello();
     match mode.as_str() {
-        "good" | "env" | "stay" | "bad-exit" | "fork" => {
-            let implementation = if mode == "fork" {
+        "good" | "env" | "stay" | "bad-exit" | "fork" | "probe-read" | "probe-list"
+        | "probe-write" | "probe-socket" | "probe-spawn" | "probe-fds" | "probe-alloc" => {
+            let implementation = if mode.starts_with("probe-") {
+                probe(&mode)
+            } else if mode == "fork" {
                 format!("child {}", spawn_self("sleep", false, false))
             } else if mode == "env" {
                 let n = std::env::vars_os()

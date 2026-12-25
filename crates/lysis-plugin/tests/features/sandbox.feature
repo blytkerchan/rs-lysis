@@ -1,0 +1,80 @@
+Feature: The plugin sandbox
+  Every plugin runs in a sandbox by default, signed or not: it can't open
+  files, reach the network or start processes, and it gets no descriptor
+  but its three pipes. It runs the copy of its program whose digest was
+  checked when it started, never the file in its folder. The config file
+  can turn the sandbox off for a plugin it trusts; the memory, time and
+  output limits apply either way.
+
+  @linux
+  Scenario Outline: A sandboxed plugin can't reach outside its pipes
+    Given the test plugin in mode "<probe>"
+    Then the plugin's impl is "<probe> denied"
+
+    Examples:
+      | probe        |
+      | probe-read   |
+      | probe-list   |
+      | probe-write  |
+      | probe-socket |
+      | probe-spawn  |
+
+  @linux
+  Scenario: A sandboxed plugin leaves nothing in its folder
+    Given the test plugin in mode "probe-write"
+    Then the plugin's folder holds no file "probe.txt"
+
+  @linux
+  Scenario Outline: With the sandbox off, a plugin runs with its owner's rights
+    Given the sandbox is off
+    And the test plugin in mode "<probe>"
+    Then the plugin's impl is "<probe> allowed"
+
+    Examples:
+      | probe        |
+      | probe-read   |
+      | probe-list   |
+      | probe-socket |
+      | probe-spawn  |
+
+  @unix
+  Scenario: A plugin gets no descriptor the host was started with
+    Given the host holds a descriptor that stays open across exec
+    And the sandbox is off
+    And the test plugin in mode "probe-fds"
+    Then the plugin's impl is "probe-fds none"
+
+  @linux
+  Scenario: The memory limit holds from the plugin's first instruction
+    Given the plugin memory limit is 64 MiB
+    And the test plugin in mode "probe-alloc"
+    Then the plugin's impl is "probe-alloc refused"
+
+  @linux
+  Scenario: The memory limit holds with the sandbox off too
+    Given the sandbox is off
+    And the plugin memory limit is 64 MiB
+    And the test plugin in mode "probe-alloc"
+    Then the plugin's impl is "probe-alloc refused"
+
+  Scenario: A program changed after its folder was scanned doesn't run
+    Given an empty plugin folder
+    And the test plugin is installed as "lysis-test-plugin" version 1
+    When the plugin folder is scanned
+    And the program of "lysis-test-plugin" is changed after it was signed
+    Then the installed "lysis-test-plugin" fails to start because "its program's digest doesn't match its signed manifest"
+
+  Scenario: A program removed after its folder was scanned doesn't run
+    Given an empty plugin folder
+    And the test plugin is installed as "lysis-test-plugin" version 1
+    When the plugin folder is scanned
+    And the program of "lysis-test-plugin" is removed
+    Then the installed "lysis-test-plugin" fails to start because "can't read its program"
+
+  @no-sandbox
+  Scenario: Where Lysis has no sandbox, a plugin runs only with the sandbox off
+    Given an empty plugin folder
+    And the test plugin is installed as "lysis-test-plugin" version 1
+    And the sandbox is on
+    When the plugin folder is scanned
+    Then the installed "lysis-test-plugin" fails to start because "Lysis has no sandbox for plugins on this system"
