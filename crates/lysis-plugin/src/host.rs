@@ -7,10 +7,10 @@
 //! On a timeout or a protocol error the host kills the plugin's process
 //! group, and closes its pipes when the plugin object is dropped.
 
+use lysis_spawn::Child;
 use std::ffi::OsStr;
 use std::io::Read;
 use std::path::Path;
-use std::process::Child;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -311,8 +311,9 @@ impl Plugin {
             max_memory: limits.max_memory,
             landlock: true,
         };
-        let mut cmd = lysis_spawn::command(&program, args, &env, sandbox)?;
-        cmd.current_dir(path.parent().unwrap_or(path));
+        #[cfg_attr(windows, allow(unused_mut))]
+        let mut cmd =
+            lysis_spawn::command(&program, args, &env, path.parent().unwrap_or(path), sandbox)?;
         #[cfg(unix)]
         std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
         let (child, pipes) = Pipes::spawn(cmd, limits.max_stderr)?;

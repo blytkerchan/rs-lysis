@@ -32,6 +32,7 @@ fn probe(name: &str, landlock: bool) -> Option<String> {
         &program,
         &[OsStr::new(name), OsStr::new(&memfd), OsStr::new(&peer)],
         &[],
+        std::path::Path::new("/"),
         sandbox,
     )
     .expect("command");

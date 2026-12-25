@@ -68,7 +68,7 @@ fn cloexec_each() {
     }
 }
 
-/// The command that starts `program` with `args` and only `env`.
+/// The command that starts `program` with `args` and only `env`, in `cwd`.
 ///
 /// # Errors
 /// When an argument holds a NUL, the sandbox can't be built, or (sandboxed)
@@ -78,13 +78,17 @@ pub fn command(
     program: &Program,
     args: &[&OsStr],
     env: &[(&OsStr, &OsStr)],
+    cwd: &std::path::Path,
     sandbox: Sandbox,
 ) -> io::Result<Command> {
     if sandbox.enabled {
         return Err(no_sandbox());
     }
     let mut cmd = Command::new(program.path());
-    cmd.args(args).env_clear().envs(env.iter().copied());
+    cmd.args(args)
+        .env_clear()
+        .envs(env.iter().copied())
+        .current_dir(cwd);
     // SAFETY: the closure only makes system calls, which are
     // async-signal-safe.
     unsafe {
@@ -404,7 +408,7 @@ mod linux {
     }
 
     /// The command that starts the sealed copy `program` with `args` and
-    /// only `env`, held as `sandbox` says. The command's own program and
+    /// only `env`, in `cwd`, held as `sandbox` says. The command's own program and
     /// environment are never used: the child runs the copy itself.
     ///
     /// # Errors
@@ -413,6 +417,7 @@ mod linux {
         program: &Program,
         args: &[&OsStr],
         env: &[(&OsStr, &OsStr)],
+        cwd: &std::path::Path,
         sandbox: Sandbox,
     ) -> io::Result<Command> {
         let memfd = program.fd().as_raw_fd();
@@ -465,7 +470,7 @@ mod linux {
             filter,
         };
         let mut cmd = Command::new(program.name());
-        cmd.env_clear();
+        cmd.env_clear().current_dir(cwd);
         // SAFETY: the closure only makes system calls on what `prepared`
         // holds: no allocation and no lock, as between fork and exec.
         unsafe {
