@@ -20,7 +20,10 @@ use lysis::format::Codec;
 use lysis::limits::{self, LimitSpec, ReaderLimits};
 use serde::{Deserialize, Deserializer};
 
-use crate::plugins::{DEV_BUILD, PluginArgs, PluginFile, PluginSettings, SandboxOff};
+use crate::plugins::{
+    DEV_BUILD, ExpansionKey, PluginArgs, PluginFile, PluginSettings, SandboxOff, expansion_entry,
+    parse_expansion,
+};
 use crate::values::{
     parse_codec, parse_count, parse_duration, parse_hash, parse_percent, parse_preset, parse_size,
     show_codecs, show_preset, show_size,
@@ -176,6 +179,22 @@ pub struct SettingArgs {
     /// error output.
     #[arg(long, value_name = "TIME", value_parser = parse_duration)]
     pub plugin_exit_grace: Option<Duration>,
+    /// A plugin to prep files with when writing; repeat for more. `none`
+    /// clears the config file's list.
+    #[arg(long = "plugin", value_name = "NAME", value_parser = parse_plugin_name)]
+    pub plugin: Vec<Option<String>>,
+    /// The most a prep step may give back for each octet it is given, as a
+    /// step id or `default`, `=`, and a number; repeat for more.
+    #[arg(long = "max-expansion", value_name = "STEP=N", value_parser = parse_expansion)]
+    pub max_expansion: Vec<(ExpansionKey, u64)>,
+}
+
+fn parse_plugin_name(s: &str) -> Result<Option<String>, String> {
+    match s.trim() {
+        "" => Err("a plugin's name can't be empty".into()),
+        "none" => Ok(None),
+        n => Ok(Some(n.to_owned())),
+    }
 }
 
 fn parse_exclude(s: &str) -> Result<Option<Codec>, String> {
@@ -209,6 +228,8 @@ impl SettingArgs {
             time_per_mib: self.plugin_time_per_mib,
             max_stderr: self.plugin_max_stderr,
             exit_grace: self.plugin_exit_grace,
+            write_with: self.plugin.clone(),
+            max_expansion: self.max_expansion.clone(),
         }
     }
 }
@@ -254,6 +275,21 @@ file_value!(DurationValue, Duration, parse_duration);
 file_value!(SandboxOffValue, SandboxOff, |s: &str| s
     .parse::<SandboxOff>());
 
+/// The config file's `max-expansion`: a map from a step id or `default` to
+/// a cap.
+struct ExpansionMap(Vec<(ExpansionKey, u64)>);
+
+impl<'de> Deserialize<'de> for ExpansionMap {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let raw = std::collections::BTreeMap::<String, Raw>::deserialize(d)?;
+        raw.into_iter()
+            .map(|(k, v)| expansion_entry(&k, &v.text()))
+            .collect::<Result<_, _>>()
+            .map(Self)
+            .map_err(serde::de::Error::custom)
+    }
+}
+
 /// The config file. Keys are the long flag names; an unknown key is an
 /// error.
 #[derive(Default, Deserialize)]
@@ -292,6 +328,8 @@ struct FileSettings {
     plugin_crl_grace: Option<DurationValue>,
     dev_plugin_roots: Option<Vec<PathBuf>>,
     dev_tsa_roots: Option<Vec<PathBuf>>,
+    plugin: Option<Vec<String>>,
+    max_expansion: Option<ExpansionMap>,
 }
 
 impl FileSettings {
@@ -318,6 +356,8 @@ impl FileSettings {
             crl_grace: time(self.plugin_crl_grace.take()),
             dev_plugin_roots: self.dev_plugin_roots.take(),
             dev_tsa_roots: self.dev_tsa_roots.take(),
+            write_with: self.plugin.take(),
+            max_expansion: self.max_expansion.take().map(|m| m.0),
         }
     }
 
@@ -539,6 +579,12 @@ impl Settings {
             },
             jobs: self.jobs.value,
             temp_dir: self.temp_dir.value.clone(),
+            // A writer stays within the reader's default, whatever a flag
+            // raises the reader's own limit to.
+            max_plugin_stream: self
+                .limits()
+                .max_plugin_stream
+                .min(limits::MAX_PLUGIN_STREAM.default),
         }
     }
 

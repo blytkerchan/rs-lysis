@@ -14,12 +14,14 @@ use std::str::FromStr;
 use std::time::{Duration, SystemTime};
 
 use der::asn1::ObjectIdentifier;
-use lysis::archive::PluginSteps;
+use lysis::archive::{PluginSteps, PrepPlugins, Prepped};
 use lysis::format::TransformUse;
 use lysis::steps::Role;
 use lysis_plugin::error::escape;
 use lysis_plugin::host::{Plugin, PluginLimits};
+use lysis_plugin::proto::Forwarded;
 use lysis_plugin::set::{InstalledPlugin, NotAvailable, PluginSet, Trust};
+use lysis_plugin::trust::asn1::TransformOffer;
 use lysis_plugin::trust::{TrustPolicy, TrustStore};
 
 use crate::settings::{Setting, Source};
@@ -97,6 +99,111 @@ impl SandboxOff {
     }
 }
 
+/// What a prep step may give back over what it is given, unless the step
+/// declares a lower bound (Ronald, 2026-12-24).
+pub const DEFAULT_MAX_EXPANSION: u64 = 64;
+
+/// Where an expansion cap applies: every prep step, or one by its id.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ExpansionKey {
+    /// Every prep step the config doesn't name.
+    Default,
+    /// One prep step.
+    Step(ObjectIdentifier),
+}
+
+impl FromStr for ExpansionKey {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, String> {
+        let s = s.trim();
+        if s == "default" {
+            return Ok(Self::Default);
+        }
+        s.parse()
+            .map(Self::Step)
+            .map_err(|_| format!("{s:?} in max-expansion: a step id or default"))
+    }
+}
+
+/// An expansion cap: a whole number from 1 up.
+fn parse_cap(s: &str) -> Result<u64, String> {
+    s.trim().parse().ok().filter(|n| *n >= 1).ok_or_else(|| {
+        format!("{s:?} in max-expansion: an expansion cap is a whole number from 1 up")
+    })
+}
+
+/// One `--max-expansion`: a step id or `default`, `=`, and a cap.
+///
+/// # Errors
+/// A message for anything else.
+pub fn parse_expansion(s: &str) -> Result<(ExpansionKey, u64), String> {
+    let (key, cap) = s.split_once('=').ok_or_else(|| {
+        format!("{s:?}: an expansion cap is written as a step id, =, and a number")
+    })?;
+    Ok((key.parse()?, parse_cap(cap)?))
+}
+
+/// One `max-expansion` entry of the config file, its cap as YAML gives it.
+///
+/// # Errors
+/// As [`parse_expansion`].
+pub fn expansion_entry(key: &str, cap: &str) -> Result<(ExpansionKey, u64), String> {
+    Ok((key.parse()?, parse_cap(cap)?))
+}
+
+/// The expansion caps a writer applies: one for every prep step, and one
+/// for each step the config names. The step's own declared bound still
+/// applies when it is lower.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MaxExpansion {
+    /// For every prep step the config doesn't name.
+    pub default: u64,
+    /// For the steps it names, in the order first named.
+    pub steps: Vec<(ObjectIdentifier, u64)>,
+}
+
+impl Default for MaxExpansion {
+    fn default() -> Self {
+        Self {
+            default: DEFAULT_MAX_EXPANSION,
+            steps: Vec::new(),
+        }
+    }
+}
+
+impl MaxExpansion {
+    /// Set one cap.
+    pub fn set(&mut self, key: ExpansionKey, cap: u64) {
+        match key {
+            ExpansionKey::Default => self.default = cap,
+            ExpansionKey::Step(id) => match self.steps.iter_mut().find(|(i, _)| *i == id) {
+                Some(entry) => entry.1 = cap,
+                None => self.steps.push((id, cap)),
+            },
+        }
+    }
+
+    /// The cap for the step `id`.
+    #[must_use]
+    pub fn for_step(&self, id: &ObjectIdentifier) -> u64 {
+        self.steps
+            .iter()
+            .find(|(i, _)| i == id)
+            .map_or(self.default, |(_, c)| *c)
+    }
+}
+
+impl fmt::Display for MaxExpansion {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "default {}", self.default)?;
+        for (id, cap) in &self.steps {
+            write!(f, ", {id} {cap}")?;
+        }
+        Ok(())
+    }
+}
+
 /// The plugin settings a run uses, with where each came from.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PluginSettings {
@@ -134,6 +241,11 @@ pub struct PluginSettings {
     pub dev_plugin_roots: Setting<Vec<PathBuf>>,
     /// `dev-tsa-roots` (developer builds only).
     pub dev_tsa_roots: Setting<Vec<PathBuf>>,
+    /// `plugin`: the plugins a writer preps files with, by name, in the
+    /// order their steps are offered a file.
+    pub write_with: Setting<Vec<String>>,
+    /// `max-expansion`.
+    pub max_expansion: Setting<MaxExpansion>,
 }
 
 /// The defaults the host and the trust policy start from.
@@ -164,6 +276,8 @@ impl PluginSettings {
             crl_grace: Setting::default(Duration::from_secs(grace)),
             dev_plugin_roots: Setting::default(Vec::new()),
             dev_tsa_roots: Setting::default(Vec::new()),
+            write_with: Setting::default(Vec::new()),
+            max_expansion: Setting::default(MaxExpansion::default()),
         }
     }
 
@@ -263,6 +377,14 @@ impl PluginSettings {
                     "plugin-exit-grace",
                     " above its default",
                 ),
+                (
+                    f.max_expansion
+                        .iter()
+                        .flatten()
+                        .any(|(_, c)| *c > DEFAULT_MAX_EXPANSION),
+                    "max-expansion",
+                    " above its default",
+                ),
             ];
             if let Some((_, key, what)) = checks.iter().find(|c| c.0) {
                 return Err(refuse(key, what));
@@ -290,6 +412,14 @@ impl PluginSettings {
         self.crl_grace.set(f.crl_grace, &src);
         self.dev_plugin_roots.set(all(f.dev_plugin_roots), &src);
         self.dev_tsa_roots.set(all(f.dev_tsa_roots), &src);
+        self.write_with.set(f.write_with, &src);
+        if let Some(caps) = f.max_expansion {
+            let mut m = MaxExpansion::default();
+            for (k, c) in caps {
+                m.set(k, c);
+            }
+            self.max_expansion.set(Some(m), &src);
+        }
         self.within_ceilings()
     }
 
@@ -299,13 +429,31 @@ impl PluginSettings {
     /// A message for a limit above its ceiling.
     pub fn apply_args(&mut self, a: PluginArgs) -> Result<(), String> {
         let src = Source::CommandLine;
-        if a.no_plugins || a.no_config {
+        let named = a.write_with.iter().any(Option::is_some);
+        if a.no_plugins && named {
+            return Err(
+                "--plugin names a plugin to write with, and --no-plugins turns plugins off".into(),
+            );
+        }
+        // --no-config turns plugins off unless one is named for writing.
+        if a.no_plugins || (a.no_config && !named) {
             if a.dir.is_some() {
                 return Err(
                     "--plugin-dir does nothing with --no-plugins or --no-config, which turn plugins off".into(),
                 );
             }
             self.enabled.set(Some(false), &src);
+        }
+        if !a.write_with.is_empty() {
+            let list = a.write_with.iter().flatten().cloned().collect();
+            self.write_with.set(Some(list), &src);
+        }
+        if !a.max_expansion.is_empty() {
+            let mut m = self.max_expansion.value.clone();
+            for (k, c) in &a.max_expansion {
+                m.set(*k, *c);
+            }
+            self.max_expansion.set(Some(m), &src);
         }
         self.dir.set(a.dir.map(Some), &src);
         self.max_memory.set(a.max_memory, &src);
@@ -473,6 +621,20 @@ impl PluginSettings {
                 paths(&self.dev_tsa_roots.value),
                 &self.dev_tsa_roots.source,
             ),
+            line(
+                "plugin",
+                if self.write_with.value.is_empty() {
+                    none()
+                } else {
+                    self.write_with.value.join(", ")
+                },
+                &self.write_with.source,
+            ),
+            line(
+                "max-expansion",
+                self.max_expansion.value.to_string(),
+                &self.max_expansion.source,
+            ),
         ]
     }
 }
@@ -510,6 +672,10 @@ pub struct PluginFile {
     pub dev_plugin_roots: Option<Vec<PathBuf>>,
     /// `dev-tsa-roots`.
     pub dev_tsa_roots: Option<Vec<PathBuf>>,
+    /// `plugin`.
+    pub write_with: Option<Vec<String>>,
+    /// `max-expansion`.
+    pub max_expansion: Option<Vec<(ExpansionKey, u64)>>,
 }
 
 /// The command line's plugin flags.
@@ -529,6 +695,10 @@ pub struct PluginArgs {
     pub max_stderr: Option<u64>,
     /// `--plugin-exit-grace`.
     pub exit_grace: Option<Duration>,
+    /// `--plugin`, each a name or `none` (which clears the list).
+    pub write_with: Vec<Option<String>>,
+    /// `--max-expansion`.
+    pub max_expansion: Vec<(ExpansionKey, u64)>,
 }
 
 /// Read a file the config names, checked as the config file is, up to
@@ -642,6 +812,9 @@ pub struct Plugins {
     /// Notes for the user, for the CLI to print.
     notes: Rc<RefCell<Vec<String>>>,
     said_landlock: bool,
+    /// The plugin that said it takes the file being written, still
+    /// running, with the step it offered.
+    current: Option<(InstalledPlugin, Plugin, TransformOffer)>,
 }
 
 /// What `list` says of a step no plugin can undo.
@@ -693,6 +866,7 @@ impl Plugins {
             state: None,
             notes: Rc::default(),
             said_landlock: false,
+            current: None,
         }
     }
 
@@ -761,14 +935,9 @@ impl Plugins {
             .any(|o| o.names(plugin))
     }
 
-    fn run(
-        &mut self,
-        plugin: &InstalledPlugin,
-        step: &TransformUse,
-        params: &[u8],
-        input: &[u8],
-        output_size: u64,
-    ) -> lysis_plugin::Result<lysis::Result<Vec<u8>>> {
+    /// Start a fresh process of `plugin`, sandboxed unless the config says
+    /// otherwise.
+    fn start(&mut self, plugin: &InstalledPlugin) -> lysis_plugin::Result<Plugin> {
         let limits = PluginLimits {
             sandbox: self.sandboxed(plugin),
             ..self.settings.limits()
@@ -781,9 +950,21 @@ impl Plugins {
                 self.notes.borrow_mut().push(n.into());
             }
         }
-        let mut p = Plugin::start(plugin, &[], limits)?;
+        Plugin::start(plugin, &[], limits)
+    }
+
+    fn run(
+        &mut self,
+        plugin: &InstalledPlugin,
+        step: &TransformUse,
+        params: &[u8],
+        input: &[u8],
+        output_size: u64,
+    ) -> lysis_plugin::Result<lysis::Result<Vec<u8>>> {
+        let max_memory = self.settings.max_memory.value;
+        let mut p = self.start(plugin)?;
         let need = p.memory(&step.id, step.format_version, params)?;
-        if let Err(e) = check_memory(need, limits.max_memory) {
+        if let Err(e) = check_memory(need, max_memory) {
             return Ok(Err(e));
         }
         let out = p.inverse(&step.id, step.format_version, params, input, output_size)?;
@@ -826,6 +1007,144 @@ impl PluginSteps for Plugins {
 
     fn check(&mut self, step: &TransformUse, _role: Role) -> lysis::Result<()> {
         self.find(step).map(|_| ())
+    }
+}
+
+/// The prep steps `plugin` offers: the ids under its own `{ pluginId 2 }`.
+fn prep_offers(plugin: &InstalledPlugin) -> Vec<TransformOffer> {
+    let m = plugin.accepted().manifest();
+    let mut arc: Vec<u32> = m.plugin_id.arcs().collect();
+    arc.push(2);
+    m.transforms
+        .iter()
+        .filter(|t| t.id.arcs().collect::<Vec<_>>().starts_with(&arc))
+        .cloned()
+        .collect()
+}
+
+/// A plugin's name and version, as errors name it.
+fn plugin_name(plugin: &InstalledPlugin) -> String {
+    format!(
+        "{} {}",
+        plugin.accepted().name(),
+        plugin.accepted().manifest().version
+    )
+}
+
+impl Plugins {
+    /// The plugins `plugin` names, in its order: for each name, the
+    /// accepted build with the highest `versionNumber`.
+    ///
+    /// # Errors
+    /// A message naming the first that isn't installed, was refused, or
+    /// offers no prep step.
+    fn writers(&mut self) -> Result<Vec<InstalledPlugin>, String> {
+        let names = self.settings.write_with.value.clone();
+        let set = self.set().map_err(|e| e.to_string())?;
+        let mut out = Vec::with_capacity(names.len());
+        for name in &names {
+            let found = set.and_then(|set| {
+                set.plugins()
+                    .iter()
+                    .filter(|p| p.accepted().name() == name)
+                    .max_by_key(|p| p.accepted().version_number())
+            });
+            let Some(p) = found else {
+                let why = set
+                    .into_iter()
+                    .flat_map(PluginSet::refusals)
+                    .find(|(folder, _)| folder.file_name().is_some_and(|f| f == name.as_str()))
+                    .map(|(_, why)| format!(": it was refused: {}", escape(why.as_bytes())))
+                    .unwrap_or_default();
+                return Err(format!(
+                    "no installed plugin named {} can write{why}",
+                    escape(name.as_bytes())
+                ));
+            };
+            if prep_offers(p).is_empty() {
+                return Err(format!(
+                    "the plugin {} offers no prep step to write with",
+                    plugin_name(p)
+                ));
+            }
+            out.push(p.clone());
+        }
+        Ok(out)
+    }
+
+    /// Check, before anything is written, that every plugin named for
+    /// writing is installed, accepted and offers a prep step.
+    ///
+    /// # Errors
+    /// A message naming the first that doesn't.
+    pub fn check_writing(&mut self) -> Result<(), String> {
+        self.writers().map(|_| ())
+    }
+
+    /// Stop the plugin that took the last file, if it is still running.
+    fn stop_current(&mut self) {
+        self.current = None;
+    }
+}
+
+/// An error a plugin gave while writing, naming the plugin.
+fn named_error(plugin: &InstalledPlugin, e: &dyn fmt::Display) -> lysis::Error {
+    lysis::Error::Plugin(format!("{}: {e}", plugin_name(plugin)))
+}
+
+impl PrepPlugins for Plugins {
+    fn takes(&mut self, path: &str, head: &[u8]) -> lysis::Result<Option<TransformUse>> {
+        self.stop_current();
+        let writers = self.writers().map_err(lysis::Error::Plugin)?;
+        for plugin in writers {
+            let mut p = self.start(&plugin).map_err(|e| named_error(&plugin, &e))?;
+            for offer in prep_offers(&plugin) {
+                if p.takes(&offer.id, path, head)
+                    .map_err(|e| named_error(&plugin, &e))?
+                {
+                    // The format version from the signed manifest, never
+                    // the hello; the build from the hello, for people.
+                    let step = TransformUse {
+                        id: offer.id,
+                        format_version: offer.writes,
+                        implementation: p.hello().implementation.clone(),
+                    };
+                    self.current = Some((plugin, p, offer));
+                    return Ok(Some(step));
+                }
+            }
+            p.finish().map_err(|e| named_error(&plugin, &e))?;
+        }
+        Ok(None)
+    }
+
+    fn prep(
+        &mut self,
+        step: &TransformUse,
+        input: &[u8],
+        output_limit: u64,
+    ) -> lysis::Result<Option<Prepped>> {
+        let Some((plugin, mut p, offer)) = self.current.take().filter(|c| c.2.id == step.id) else {
+            return Err(lysis::Error::Usage(
+                "a prep step is used only for the file it took".into(),
+            ));
+        };
+        // The config's cap, never above the step's own bound.
+        let cap = self
+            .settings
+            .max_expansion
+            .value
+            .for_step(&step.id)
+            .min(offer.max_expansion.unwrap_or(u64::MAX));
+        let limit = (input.len() as u64).saturating_mul(cap).min(output_limit);
+        let out = p
+            .forward(&step.id, input, limit)
+            .map_err(|e| named_error(&plugin, &e))?;
+        p.finish().map_err(|e| named_error(&plugin, &e))?;
+        Ok(match out {
+            Forwarded::Declined => None,
+            Forwarded::Output { params, data } => Some(Prepped { params, data }),
+        })
     }
 }
 
@@ -1175,6 +1494,92 @@ mod tests {
     }
 
     #[test]
+    fn expansion_caps_parse_and_apply() {
+        let id: ObjectIdentifier = "1.3.6.1.4.1.49974.1.0.1.2.1.2.1".parse().expect("oid");
+        assert_eq!(parse_expansion("default=8"), Ok((ExpansionKey::Default, 8)));
+        assert_eq!(
+            parse_expansion(&format!("{id}=3")),
+            Ok((ExpansionKey::Step(id), 3))
+        );
+        for bad in ["default=0", "default=x", "1.2.3", "nope=2", "=4"] {
+            assert!(parse_expansion(bad).is_err(), "{bad}");
+        }
+        assert!(expansion_entry("default", "0").is_err());
+        let mut m = MaxExpansion::default();
+        assert_eq!(m.for_step(&id), DEFAULT_MAX_EXPANSION);
+        m.set(ExpansionKey::Step(id), 5);
+        m.set(ExpansionKey::Step(id), 6);
+        m.set(ExpansionKey::Default, 7);
+        assert_eq!(m.for_step(&id), 6);
+        assert_eq!(m.steps.len(), 1);
+        assert_eq!(m.to_string(), format!("default 7, {id} 6"));
+    }
+
+    #[test]
+    fn a_trusted_file_may_raise_an_expansion_cap() {
+        let p = Path::new("c.yml");
+        let raise = || PluginFile {
+            max_expansion: Some(vec![(ExpansionKey::Default, 128)]),
+            ..file()
+        };
+        let mut s = PluginSettings::new(None);
+        let e = s.apply_file(raise(), p, false, false).expect_err("refused");
+        assert!(e.contains("max-expansion above its default"), "{e}");
+        s.apply_file(raise(), p, true, false).expect("trusted");
+        assert_eq!(s.max_expansion.value.default, 128);
+        let mut s = PluginSettings::new(None);
+        let lower = PluginFile {
+            max_expansion: Some(vec![(ExpansionKey::Default, 2)]),
+            write_with: Some(vec!["lysis-preflate".into()]),
+            ..file()
+        };
+        s.apply_file(lower, p, false, false)
+            .expect("lowering is fine");
+        assert_eq!(s.max_expansion.value.default, 2);
+        assert_eq!(s.write_with.value, ["lysis-preflate"]);
+    }
+
+    #[test]
+    fn plugin_flags_name_writers_and_caps() {
+        let mut s = PluginSettings::new(None);
+        s.write_with.value = vec!["from-file".into()];
+        let a = PluginArgs {
+            write_with: vec![None, Some("lysis-preflate".into())],
+            max_expansion: vec![(ExpansionKey::Default, 99)],
+            ..PluginArgs::default()
+        };
+        s.apply_args(a).expect("args");
+        assert_eq!(s.write_with.value, ["lysis-preflate"]);
+        assert_eq!(s.max_expansion.value.default, 99);
+        assert!(s.enabled.value);
+        let mut s = PluginSettings::new(None);
+        let e = s
+            .apply_args(PluginArgs {
+                no_plugins: true,
+                write_with: vec![Some("x".into())],
+                ..PluginArgs::default()
+            })
+            .expect_err("refused");
+        assert!(e.contains("--no-plugins"), "{e}");
+        let mut s = PluginSettings::new(None);
+        s.apply_args(PluginArgs {
+            no_config: true,
+            write_with: vec![Some("x".into())],
+            ..PluginArgs::default()
+        })
+        .expect("named");
+        assert!(s.enabled.value);
+        let mut s = PluginSettings::new(None);
+        s.apply_args(PluginArgs {
+            no_config: true,
+            write_with: vec![None],
+            ..PluginArgs::default()
+        })
+        .expect("cleared");
+        assert!(!s.enabled.value);
+    }
+
+    #[test]
     fn lines_show_every_setting() {
         let mut s = PluginSettings::new(None);
         s.sandbox_off.value = vec!["1.3.6.1.4.1.9".parse().expect("arc")];
@@ -1190,6 +1595,8 @@ mod tests {
             "plugin-max-memory-ceiling: 1GiB",
             "plugin-time-per-mib-ceiling: 5s",
             "dev-tsa-roots: none",
+            "plugin: none (default)",
+            "max-expansion: default 64 (default)",
         ] {
             assert!(all.contains(want), "{want} in {all}");
         }
