@@ -176,10 +176,21 @@ mod imp {
         }
         private(&meta, &format!("{shown} (the plugin folder)"), uid)?;
         let above = format!("a folder above the plugin folder {shown}");
-        // Where the path names it, and where it really is.
-        let named_in = dir.parent().filter(|p| !p.as_os_str().is_empty());
+        // Where it really is, and every folder that holds a link on the way
+        // the path names it: whoever can change such a folder could point
+        // the link elsewhere.
         let mut folders = vec![real.parent().unwrap_or(&real).to_owned()];
-        folders.push(named_in.unwrap_or(Path::new(".")).to_owned());
+        let mut on_the_way = PathBuf::new();
+        for c in dir.components() {
+            on_the_way.push(c);
+            if on_the_way
+                .symlink_metadata()
+                .is_ok_and(|m| m.file_type().is_symlink())
+            {
+                let holder = on_the_way.parent().filter(|p| !p.as_os_str().is_empty());
+                folders.push(holder.unwrap_or(Path::new(".")).to_owned());
+            }
+        }
         for f in folders {
             let f = f
                 .canonicalize()
@@ -382,6 +393,17 @@ mod imp {
             std::os::unix::fs::symlink(&plugins, &link).expect("link");
             let e = plugin_dir_checked(&link).expect_err("the link's folder");
             assert!(e.contains("a folder above"), "{e}");
+            // So is one that a link in the middle of the path passes through.
+            let mid = open.path().join("mid");
+            std::os::unix::fs::symlink(d.path(), &mid).expect("link");
+            let e = plugin_dir_checked(&mid.join("plugins")).expect_err("a link on the way");
+            assert!(e.contains("a folder above"), "{e}");
+            // A link from a private folder is fine, and a relative path too.
+            let private_dir = tempfile::tempdir().expect("private");
+            mode(private_dir.path(), 0o700);
+            let ok = private_dir.path().join("plugins");
+            std::os::unix::fs::symlink(&plugins, &ok).expect("link");
+            plugin_dir_checked(&ok).expect("a link from a private folder");
             if me() != 0 {
                 let e = plugin_dir_checked_as(&plugins, me() + 1).expect_err("not mine");
                 assert!(e.contains("not you"), "{e}");

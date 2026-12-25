@@ -289,6 +289,8 @@ impl Plugin {
     /// it can't be started (or, sandboxed, this system has no sandbox), or
     /// its hello breaks the protocol, doesn't match its signed manifest,
     /// comes too late or doesn't come; the plugin is then stopped.
+    // On Linux the plugin is killed when the thread that started it ends
+    // (see `lysis_spawn::command`): start, use and finish it on one thread.
     pub fn start(plugin: &InstalledPlugin, args: &[&OsStr], limits: PluginLimits) -> Result<Self> {
         let program = checked_copy(plugin)?;
         let mut p = Self::spawn(program, plugin.program(), args, limits)?;

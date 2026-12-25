@@ -421,6 +421,10 @@ mod linux {
         }
     }
 
+    /// The child is killed when the thread that starts it ends (Linux's
+    /// `PR_SET_PDEATHSIG` follows the thread, not the process), so start it
+    /// from a thread that outlives it, and stop it on that thread.
+    ///
     /// The command that starts the sealed copy `program` with `args` and
     /// only `env`, in `cwd`, held as `sandbox` says. The command's own program and
     /// environment are never used: the child runs the copy itself.

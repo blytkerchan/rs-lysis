@@ -80,8 +80,9 @@ pub const MAX_PLUGIN_STEPS: LimitSpec = LimitSpec {
 /// `max-plugin-stream`: the most octets a plugin step is given or gives
 /// back at once. A plugin undoes a whole part or prepped stream in memory,
 /// so this bounds what reading an archive with plugins holds: at most about
-/// three times this at once (the step's input, the host's copy it sends,
-/// and the output), and less for a built-in part.
+/// four times this at once while a plugin codec part is undone (the
+/// stream so far, the part's payload, the host's copy it sends, and the
+/// output), three for a prep step, and less for a built-in part.
 pub const MAX_PLUGIN_STREAM: LimitSpec = LimitSpec {
     name: "max-plugin-stream",
     floor: KIB,

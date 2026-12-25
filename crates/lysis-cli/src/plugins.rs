@@ -702,14 +702,19 @@ impl Plugins {
             let mut notes = Vec::new();
             let loaded = load(&self.settings, &mut notes);
             if let Err(e) = &loaded {
-                notes.push(format!("warning: no plugins can be used: {e}"));
+                notes.push(format!(
+                    "warning: no plugins can be used: {}",
+                    escape(e.as_bytes())
+                ));
             }
             self.notes.borrow_mut().extend(notes);
             self.state = Some(loaded);
         }
         match self.state.as_ref().expect("looked for above") {
             Ok(set) => Ok(set.as_ref()),
-            Err(e) => Err(lysis::Error::Usage(format!("no plugins can be used: {e}"))),
+            Err(_) => Err(lysis::Error::Usage(
+                "no plugins can be used (see the warning)".into(),
+            )),
         }
     }
 
