@@ -115,7 +115,13 @@ pub enum Outcome {
     /// The archive already held a blob with these bytes (and no content for
     /// it yet); the content was added and points at that blob, nothing was
     /// compressed.
-    BlobFound,
+    BlobFound {
+        /// Why the blob wasn't read back when the archive was finished: a
+        /// plugin codec made it, and no plugin here can undo it. A reader
+        /// still checks its bytes against the key, which is the file's
+        /// digest (Ronald, 2026-12-25: "we're fine trusting the hash").
+        not_read_back: Option<String>,
+    },
     /// The content was compressed and written.
     Written {
         /// The codec that won.
@@ -238,6 +244,7 @@ trait Sink {
     fn has_blob(&self, d: &Digest) -> bool;
     fn check_reuse(&mut self, d: &Digest, content: bool) -> Result<()>;
     fn step_index(&mut self, step: &TransformUse) -> Result<u64>;
+    fn blob_plugin_codec(&mut self, key: &Digest) -> Result<Option<TransformUse>>;
     fn write_blob(&mut self, key: Digest, info: CodecInfo, size: u64, p: &mut File) -> Result<u64>;
     fn add_content(&mut self, c: Content) -> Result<()>;
     fn add_file(&mut self, f: FileEntry) -> Result<()>;
@@ -252,6 +259,9 @@ impl<W: Read + Write + Seek> Sink for ContainerWriter<W> {
     }
     fn step_index(&mut self, step: &TransformUse) -> Result<u64> {
         Self::step_index(self, step)
+    }
+    fn blob_plugin_codec(&mut self, key: &Digest) -> Result<Option<TransformUse>> {
+        Self::blob_plugin_codec(self, key)
     }
     fn has_blob(&self, d: &Digest) -> bool {
         Self::has_blob(self, d)
@@ -523,8 +533,29 @@ impl WriterCore {
                 restored_digest: None,
                 prepped_size: None,
             })?;
-            self.written.push(digest.clone());
-            Outcome::BlobFound
+            // A blob a plugin codec made is read back only through a plugin
+            // that can undo it; without one, the key still binds its bytes.
+            let not_read_back = match sink.blob_plugin_codec(&digest)? {
+                Some(step) => {
+                    let can = self.plugins.as_mut().map(|p| p.check(&step, Role::Codec));
+                    match can {
+                        Some(Ok(())) => None,
+                        Some(Err(e)) => Some(format!(
+                            "format {} of {}, which made its blob, can't be undone here: {e}",
+                            step.format_version, step.id
+                        )),
+                        None => Some(format!(
+                            "format {} of {} made its blob, and this writer has no plugins",
+                            step.format_version, step.id
+                        )),
+                    }
+                }
+                None => None,
+            };
+            if not_read_back.is_none() {
+                self.written.push(digest.clone());
+            }
+            Outcome::BlobFound { not_read_back }
         } else {
             self.write_content(sink, path, &digest, size, open)?
         };
@@ -1887,7 +1918,12 @@ mod tests {
         w.add_reader("a", &mut &data[..], FileMeta::default())
             .expect("add");
         let (c, report) = w.finish().expect("finish");
-        assert_eq!(report.files[0].outcome, Outcome::BlobFound);
+        assert_eq!(
+            report.files[0].outcome,
+            Outcome::BlobFound {
+                not_read_back: None
+            }
+        );
         assert_eq!(report.checked, 1);
         let bytes = c.into_inner();
         assert_eq!(open(&bytes).container().manifest().blobs.len(), 1);

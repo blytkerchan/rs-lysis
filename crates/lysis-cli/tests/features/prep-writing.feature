@@ -58,9 +58,10 @@ Feature: Writing with plugins
   Scenario: create preps a file with the plugin it names, and extract gives it back
     Given the test plugin is installed and its roots are in the config file
     And a folder "in" holding "a.pk" with 20000 octets the test plugin's prep step can shrink
+    And a folder "in" holding "b.pk" with 30000 octets the test plugin's prep step can shrink
     When I run lysis with "create --plugin lysis-test-plugin -o p.lys in"
     Then it succeeds
-    And the output mentions "1 prepped by a plugin"
+    And the output mentions "2 prepped by a plugin"
     And the output mentions "reading this archive needs the plugin step 1.3.6.1.4.1.49974.1.0.1.2.99.2.1 format 1 (lysis-test-plugin "
     When I run lysis with "list p.lys"
     Then the output lists "in/a.pk" prepped by "1.3.6.1.4.1.49974.1.0.1.2.99.2.1 format 1 by lysis-test-plugin 1.0.0"

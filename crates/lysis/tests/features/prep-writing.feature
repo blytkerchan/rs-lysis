@@ -61,6 +61,17 @@ Feature: Writing with prep plugins
       | can't say whether it takes it | can't say whether they take it     | no prep step could say whether it takes the file: a plugin failed: no answer |
       | names a codec                 | name a codec as their step         | is a codec, not a prep step                                                 |
       | names a bad implementation    | name a step with no implementation | a plugin step's implementation must be 1 to 128 octets                      |
+      | names format version 0        | name format version 0              | has format version 0; versions start at 1                                   |
+      | gives an empty stream         | give an empty stream               | the prep step gave an empty stream                                          |
+      | gives long params             | give params longer than 1 KiB      | the prep step's params are longer than 1024 octets                          |
+
+  Scenario: A prepped stream that is already a blob in the archive isn't used
+    Given a new archive with prep plugins that work
+    When I add "p.bin" holding the prepped stream of "a.zip" at 20000 octets
+    And I add "a.zip" holding 20000 octets a prep step can shrink
+    And I finish the new archive
+    Then "a.zip" has no prep steps
+    And the report says "a.zip" wasn't prepped: "its prepped stream is already a blob in the archive"
 
   Scenario: A prepped stream past the writer's plugin stream limit is not used
     Given a new archive with prep plugins that give more than they may, and a plugin stream limit of 30000 octets
@@ -117,6 +128,13 @@ Feature: Writing with prep plugins
     Then "b.zip" has no prep steps
     And the report says "b.zip" wasn't prepped: "the archive's table can't take its step: not a valid Lysis archive: a content already in the archive refers to plugin step 0, but the archive lists 0"
     And the manifest has no table of plugin steps
+
+  Scenario: An append that reuses a blob a missing plugin made says it wasn't read back
+    Given an archive whose prepped content keeps "the prepped stream" in a blob a plugin codec made
+    When I append "copy.txt" holding "the prepped stream"
+    Then the report says "copy.txt" reuses a blob that wasn't read back: "format 1 of 1.3.6.1.4.1.49974.1.0.1.2.2.1.1 made its blob, and this writer has no plugins"
+    Given the reader has plugins that undo every step faithfully
+    Then extracting "copy.txt" gives "the prepped stream"
 
   Scenario: The same bytes under a second path are found, not prepped again
     Given a new archive with prep plugins that work
