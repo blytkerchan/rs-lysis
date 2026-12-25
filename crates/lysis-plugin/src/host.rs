@@ -190,6 +190,10 @@ fn take_output(msg: &[u8], data: &mut Vec<u8>, limit: u64, exact: bool) -> Resul
                     "the plugin wrote past its output limit"
                 }));
             }
+            // A forward's output grows as it comes; memory it can't get is
+            // a refusal, not an abort.
+            data.try_reserve(c.as_bytes().len())
+                .map_err(|_| Plugin::refuse("no memory for the plugin's output"))?;
             data.extend_from_slice(c.as_bytes());
             Ok(false)
         }

@@ -16,6 +16,7 @@ Feature: Writing with prep plugins
     And the report says "a.zip" was prepped and a prepped candidate won
     And the report says every content was checked after writing
     And the prep plugins undid 2 streams
+    And the prep plugins let go of 1 file
     And extracting "a.zip" with the prep plugins gives back what was added
 
   Scenario: A file no prep step takes is written as before
@@ -50,6 +51,7 @@ Feature: Writing with prep plugins
     Then "a.zip" has no prep steps
     And the manifest has no table of plugin steps
     And the report says "a.zip" wasn't prepped: "<why>"
+    And the prep plugins let go of 1 file
     And extracting "a.zip" gives back what was added
 
     Examples:
@@ -107,6 +109,14 @@ Feature: Writing with prep plugins
     And extracting "a.zip" with the prep plugins gives back what was added
     And extracting "c.zip" with the prep plugins gives back what was added
     And verifying the archive with the plugins succeeds
+
+  Scenario: An append doesn't give a damaged index the meaning of a new step
+    Given a crafted archive
+    And its "good.bin" is a stored blob prepped by plugin step 0
+    When I append "b.zip" holding 30000 octets a prep step can shrink, with prep plugins that work
+    Then "b.zip" has no prep steps
+    And the report says "b.zip" wasn't prepped: "the archive's table can't take its step: not a valid Lysis archive: a content already in the archive refers to plugin step 0, but the archive lists 0"
+    And the manifest has no table of plugin steps
 
   Scenario: The same bytes under a second path are found, not prepped again
     Given a new archive with prep plugins that work

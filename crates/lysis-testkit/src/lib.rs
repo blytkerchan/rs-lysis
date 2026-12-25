@@ -431,7 +431,7 @@ pub fn manifest(name: &str, version_number: u64, binary: &[u8], platform: &str) 
             TransformOffer {
                 id: oid(&format!("{TEST_PLUGIN}.2.1")),
                 writes: 1,
-                max_expansion: Some(1),
+                max_expansion: Some(4),
                 reads: vec![1],
             },
         ],

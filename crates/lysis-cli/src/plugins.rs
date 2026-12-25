@@ -385,6 +385,14 @@ impl PluginSettings {
                     "max-expansion",
                     " above its default",
                 ),
+                // Naming a plugin to write with makes every archive written
+                // need it: the one way a writer leaves the default reader's
+                // reach.
+                (
+                    !f.write_with.as_deref().unwrap_or_default().is_empty(),
+                    "plugin",
+                    "",
+                ),
             ];
             if let Some((_, key, what)) = checks.iter().find(|c| c.0) {
                 return Err(refuse(key, what));
@@ -413,13 +421,14 @@ impl PluginSettings {
         self.dev_plugin_roots.set(all(f.dev_plugin_roots), &src);
         self.dev_tsa_roots.set(all(f.dev_tsa_roots), &src);
         self.write_with.set(f.write_with, &src);
-        if let Some(caps) = f.max_expansion {
+        let caps = f.max_expansion.map(|caps| {
             let mut m = MaxExpansion::default();
             for (k, c) in caps {
                 m.set(k, c);
             }
-            self.max_expansion.set(Some(m), &src);
-        }
+            m
+        });
+        self.max_expansion.set(caps, &src);
         self.within_ceilings()
     }
 
@@ -445,16 +454,25 @@ impl PluginSettings {
             self.enabled.set(Some(false), &src);
         }
         if !a.write_with.is_empty() {
-            let list = a.write_with.iter().flatten().cloned().collect();
+            // `none` clears what comes before it, the config file's list
+            // included.
+            let list = a.write_with.iter().fold(Vec::new(), |mut l, n| {
+                match n {
+                    Some(n) => l.push(n.clone()),
+                    None => l.clear(),
+                }
+                l
+            });
             self.write_with.set(Some(list), &src);
         }
-        if !a.max_expansion.is_empty() {
+        let caps = (!a.max_expansion.is_empty()).then(|| {
             let mut m = self.max_expansion.value.clone();
             for (k, c) in &a.max_expansion {
                 m.set(*k, *c);
             }
-            self.max_expansion.set(Some(m), &src);
-        }
+            m
+        });
+        self.max_expansion.set(caps, &src);
         self.dir.set(a.dir.map(Some), &src);
         self.max_memory.set(a.max_memory, &src);
         self.time_per_mib.set(a.time_per_mib, &src);
@@ -815,6 +833,14 @@ pub struct Plugins {
     /// The plugin that said it takes the file being written, still
     /// running, with the step it offered.
     current: Option<(InstalledPlugin, Plugin, TransformOffer)>,
+    /// Whether these plugins write: then undoing a step, for the writer's
+    /// checks, runs within the default plugin limits, as a default reader
+    /// would.
+    writing: bool,
+    /// The build each plugin named for writing gave in its first hello:
+    /// a later process that names another build is refused, so the
+    /// archive's table names one build per plugin.
+    builds: Vec<(String, String)>,
 }
 
 /// What `list` says of a step no plugin can undo.
@@ -867,6 +893,17 @@ impl Plugins {
             notes: Rc::default(),
             said_landlock: false,
             current: None,
+            writing: false,
+            builds: Vec::new(),
+        }
+    }
+
+    /// The plugins `settings` say to write with, not looked for yet.
+    #[must_use]
+    pub fn for_writing(settings: &PluginSettings) -> Self {
+        Self {
+            writing: true,
+            ..Self::new(settings)
         }
     }
 
@@ -936,11 +973,15 @@ impl Plugins {
     }
 
     /// Start a fresh process of `plugin`, sandboxed unless the config says
-    /// otherwise.
-    fn start(&mut self, plugin: &InstalledPlugin) -> lysis_plugin::Result<Plugin> {
+    /// otherwise, under `limits`.
+    fn start(
+        &mut self,
+        plugin: &InstalledPlugin,
+        limits: PluginLimits,
+    ) -> lysis_plugin::Result<Plugin> {
         let limits = PluginLimits {
             sandbox: self.sandboxed(plugin),
-            ..self.settings.limits()
+            ..limits
         };
         if limits.sandbox && !self.said_landlock {
             self.said_landlock = true;
@@ -961,8 +1002,15 @@ impl Plugins {
         input: &[u8],
         output_size: u64,
     ) -> lysis_plugin::Result<lysis::Result<Vec<u8>>> {
-        let max_memory = self.settings.max_memory.value;
-        let mut p = self.start(plugin)?;
+        let mut limits = self.settings.limits();
+        if self.writing {
+            // What a writer keeps, a default reader must be able to undo.
+            let d = PluginLimits::default();
+            limits.max_memory = limits.max_memory.min(d.max_memory);
+            limits.time_per_mib = limits.time_per_mib.min(d.time_per_mib);
+        }
+        let max_memory = limits.max_memory;
+        let mut p = self.start(plugin, limits)?;
         let need = p.memory(&step.id, step.format_version, params)?;
         if let Err(e) = check_memory(need, max_memory) {
             return Ok(Err(e));
@@ -1097,7 +1145,26 @@ impl PrepPlugins for Plugins {
         self.stop_current();
         let writers = self.writers().map_err(lysis::Error::Plugin)?;
         for plugin in writers {
-            let mut p = self.start(&plugin).map_err(|e| named_error(&plugin, &e))?;
+            let limits = self.settings.limits();
+            let mut p = self
+                .start(&plugin, limits)
+                .map_err(|e| named_error(&plugin, &e))?;
+            let name = plugin.accepted().name().to_owned();
+            let build = p.hello().implementation.clone();
+            match self.builds.iter().find(|(n, _)| *n == name) {
+                Some((_, first)) if *first != build => {
+                    return Err(named_error(
+                        &plugin,
+                        &format!(
+                            "it says it is the build {}, where it said {} before",
+                            escape(build.as_bytes()),
+                            escape(first.as_bytes())
+                        ),
+                    ));
+                }
+                Some(_) => {}
+                None => self.builds.push((name, build)),
+            }
             for offer in prep_offers(&plugin) {
                 if p.takes(&offer.id, path, head)
                     .map_err(|e| named_error(&plugin, &e))?
@@ -1116,6 +1183,10 @@ impl PrepPlugins for Plugins {
             p.finish().map_err(|e| named_error(&plugin, &e))?;
         }
         Ok(None)
+    }
+
+    fn release(&mut self) {
+        self.stop_current();
     }
 
     fn prep(
@@ -1530,12 +1601,18 @@ mod tests {
         let mut s = PluginSettings::new(None);
         let lower = PluginFile {
             max_expansion: Some(vec![(ExpansionKey::Default, 2)]),
-            write_with: Some(vec!["lysis-preflate".into()]),
             ..file()
         };
         s.apply_file(lower, p, false, false)
             .expect("lowering is fine");
         assert_eq!(s.max_expansion.value.default, 2);
+        let name = || PluginFile {
+            write_with: Some(vec!["lysis-preflate".into()]),
+            ..file()
+        };
+        let e = s.apply_file(name(), p, false, false).expect_err("refused");
+        assert!(e.contains(": plugin is read only"), "{e}");
+        s.apply_file(name(), p, true, false).expect("trusted");
         assert_eq!(s.write_with.value, ["lysis-preflate"]);
     }
 
@@ -1544,7 +1621,7 @@ mod tests {
         let mut s = PluginSettings::new(None);
         s.write_with.value = vec!["from-file".into()];
         let a = PluginArgs {
-            write_with: vec![None, Some("lysis-preflate".into())],
+            write_with: vec![Some("dropped".into()), None, Some("lysis-preflate".into())],
             max_expansion: vec![(ExpansionKey::Default, 99)],
             ..PluginArgs::default()
         };

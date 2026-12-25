@@ -31,7 +31,7 @@ fn offers() -> Vec<Offer> {
             id: P,
             writes: 1,
             reads: vec![1],
-            max_expansion: Some(1),
+            max_expansion: Some(4),
         },
     ]
 }
@@ -59,8 +59,8 @@ fn unhide(input: &[u8]) -> Vec<u8> {
 
 /// X xors every octet with 0x5a; P takes streams that start with "PK" and
 /// undoes the keystream on what follows, except for a stream that starts
-/// "PKfail" (fails), "PKdecline" (declined) or "PKgrow" (twice as long,
-/// past P's bound). A stream P is given that doesn't start with "PK"
+/// "PKfail" (fails), "PKdecline" (declined), "PKgrow" (twice as long,
+/// within P's bound of 4) or "PKhuge" (five times as long, past it). A stream P is given that doesn't start with "PK"
 /// passes through.
 struct Test {
     implementation: String,
@@ -76,10 +76,10 @@ impl Transform for Test {
     }
 
     fn memory(&mut self, _: &ObjectIdentifier, _: u64, params: &[u8]) -> Result<u64, String> {
-        if params == b"fail" {
-            Err("can't say".into())
-        } else {
-            Ok(4096)
+        match params {
+            b"fail" => Err("can't say".into()),
+            b"ksbig" => Ok(2 << 30),
+            _ => Ok(4096),
         }
     }
 
@@ -106,10 +106,21 @@ impl Transform for Test {
                 params: vec![],
                 data: [i, i].concat(),
             }),
-            i if *id == P && i.starts_with(b"PK") => Ok(Forwarded::Output {
-                params: b"ks".to_vec(),
-                data: unhide(i),
+            i if *id == P && i.starts_with(b"PKhuge") => Ok(Forwarded::Output {
+                params: vec![],
+                data: [i, i, i, i, i].concat(),
             }),
+            i if *id == P && i.starts_with(b"PK") => {
+                // A stream whose text starts "big" says undoing it needs
+                // 2 GiB, more than a default reader allows.
+                let data = unhide(i);
+                let params = if data[2..].starts_with(b"big") {
+                    b"ksbig".to_vec()
+                } else {
+                    b"ks".to_vec()
+                };
+                Ok(Forwarded::Output { params, data })
+            }
             _ if *id == P => Ok(Forwarded::Output {
                 params: vec![],
                 data: input,
@@ -131,7 +142,7 @@ impl Transform for Test {
     ) -> Result<Vec<u8>, String> {
         match params {
             b"x5a" => Ok(input.iter().map(|b| b ^ 0x5a).collect()),
-            b"ks" => Ok(unhide(&input)),
+            b"ks" | b"ksbig" => Ok(unhide(&input)),
             _ => Ok(input),
         }
     }

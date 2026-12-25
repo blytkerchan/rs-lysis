@@ -1922,6 +1922,10 @@ impl lysis::archive::PluginSteps for FakePrep {
 }
 
 impl lysis::archive::PrepPlugins for FakePrep {
+    fn release(&mut self) {
+        self.log.borrow_mut().push("release".into());
+    }
+
     fn takes(&mut self, name: &str, head: &[u8]) -> lysis::Result<Option<TransformUse>> {
         self.log.borrow_mut().push(format!("takes {name}"));
         if !head.starts_with(b"PREP") {
@@ -2240,6 +2244,11 @@ fn extract_with_prep(world: &mut LibWorld, path: String) {
 #[then(expr = "the prep plugins undid {int} stream(s)")]
 fn prep_undid(world: &mut LibWorld, n: usize) {
     assert_eq!(world.prep.as_ref().expect("prep").asked("undo"), n);
+}
+
+#[then(expr = "the prep plugins let go of {int} file(s)")]
+fn prep_released(world: &mut LibWorld, n: usize) {
+    assert_eq!(world.prep.as_ref().expect("prep").asked("release"), n);
 }
 
 #[then(expr = "the prep plugins prepped {int} file(s)")]
