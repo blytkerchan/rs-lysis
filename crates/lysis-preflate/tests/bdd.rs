@@ -51,7 +51,13 @@ impl PrepWorld {
     fn undo(&self) -> Result<Vec<u8>, String> {
         let (params, data) = self.prepped();
         let size = self.output_size.unwrap_or(self.file.len() as u64);
-        Preflate.inverse(&self.step.unwrap_or(PREP), FORMAT, params, data.clone(), size)
+        Preflate.inverse(
+            &self.step.unwrap_or(PREP),
+            FORMAT,
+            params,
+            data.clone(),
+            size,
+        )
     }
 }
 
@@ -649,7 +655,6 @@ fn host_undo(w: &mut PrepWorld) {
     );
 }
 
-
 // PDF files.
 
 /// How one PDF stream object is written.
@@ -810,7 +815,9 @@ fn pdf_cut(w: &mut PrepWorld, n: usize, len: usize) {
 fn prep_pdf(w: &mut PrepWorld) {
     w.step = Some(PDF);
     let limit = w.limit.unwrap_or(1 << 30);
-    let got = Preflate.forward(&PDF, w.file.clone(), limit).expect("forward");
+    let got = Preflate
+        .forward(&PDF, w.file.clone(), limit)
+        .expect("forward");
     w.prepped = Some(match got {
         Forwarded::Output { params, data } => {
             assert!(data.len() as u64 <= limit, "past the output limit");
@@ -829,9 +836,7 @@ fn undone_pdf(w: &mut PrepWorld) {
     assert!(got == w.file, "undoing didn't give the original file");
 }
 
-#[then(
-    expr = "the plugin offers the PDF prep step writing format {int} and reading format {int}"
-)]
+#[then(expr = "the plugin offers the PDF prep step writing format {int} and reading format {int}")]
 fn offers_pdf(_w: &mut PrepWorld, writes: u64, reads: u64) {
     let (_, offers) = Preflate.hello();
     let o = offers.iter().find(|o| o.id == PDF).expect("the PDF step");
@@ -900,7 +905,10 @@ fn host_undo_pdf(w: &mut PrepWorld) {
         .inverse(&PDF, FORMAT, &params, &data, w.file.len() as u64)
         .expect("inverse");
     p.finish().expect("finish");
-    assert!(got == w.file, "undoing through the host didn't give the file");
+    assert!(
+        got == w.file,
+        "undoing through the host didn't give the file"
+    );
 }
 
 #[tokio::main]

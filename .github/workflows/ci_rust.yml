@@ -238,6 +238,8 @@ jobs:
             seeds: seeds/preflate-prepped
           - target: preflate_forward
             seeds: seeds/preflate-files
+          - target: preflate_pdf_forward
+            seeds: seeds/preflate-pdfs
     defaults:
       run:
         working-directory: fuzz

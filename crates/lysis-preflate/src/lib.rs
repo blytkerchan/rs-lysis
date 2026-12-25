@@ -3,9 +3,10 @@
 //! It finds the deflate streams in gzip, ZIP and PNG files by reading each
 //! format's own structure, and replaces each stream that preflate rebuilds
 //! exactly with its inflated text and the corrections that rebuild it, so
-//! the codec after it compresses the text itself. Undoing the step gives
-//! back the original file, byte for byte. [`format`] describes the prepped
-//! stream.
+//! the codec after it compresses the text itself. A second step, [`PDF`],
+//! does the same for a PDF's FlateDecode streams, which [`pdf`] finds.
+//! Undoing either step gives back the original file, byte for byte.
+//! [`format`] describes the prepped stream, the same for both.
 //!
 //! The plugin is its own program, released separately from Lysis: preflate
 //! depends on the LGPL-3.0-or-later `cabac` crate, which never goes into the
@@ -14,6 +15,7 @@
 #![cfg_attr(coverage_nightly, feature(coverage_attribute))]
 
 pub mod format;
+pub mod pdf;
 pub mod prep;
 pub mod scan;
 pub mod stream;
@@ -26,7 +28,10 @@ use lysis_plugin::serve::Transform;
 pub const PLUGIN_ID: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.6.1.4.1.49974.1.0.1.2.1");
 /// The preflate prep step.
 pub const PREP: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.6.1.4.1.49974.1.0.1.2.1.2.1");
-/// The format it writes and reads.
+/// The preflate PDF prep step.
+pub const PDF: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.6.1.4.1.49974.1.0.1.2.1.2.2");
+/// The format each step writes and reads: both write the same layout, each
+/// as its own step's format 1.
 pub const FORMAT: u64 = 1;
 /// The most prepped octets per input octet: deflate's own bound on how far
 /// a stream inflates is 1,032 to 1.
@@ -57,7 +62,17 @@ const TOKEN_OCTETS: u64 = 4;
 /// and the copy into the output.
 const COMPRESSED_COPIES: u64 = 3;
 
-/// The plugin: the preflate prep step, format 1.
+/// The steps, each with whether it takes a file of that kind.
+fn step_takes(step: &ObjectIdentifier, kind: scan::Kind) -> bool {
+    if *step == PDF {
+        kind == scan::Kind::Pdf
+    } else {
+        *step == PREP && kind != scan::Kind::Pdf
+    }
+}
+
+/// The plugin: the preflate prep step and the preflate PDF prep step, each
+/// format 1.
 #[derive(Debug, Default)]
 pub struct Preflate;
 
@@ -68,17 +83,20 @@ impl Transform for Preflate {
                 "lysis-preflate {}; preflate-rs {PREFLATE_RS}",
                 env!("CARGO_PKG_VERSION")
             ),
-            vec![Offer {
-                id: PREP,
-                writes: FORMAT,
-                reads: vec![FORMAT],
-                max_expansion: Some(MAX_EXPANSION),
-            }],
+            [PREP, PDF]
+                .into_iter()
+                .map(|id| Offer {
+                    id,
+                    writes: FORMAT,
+                    reads: vec![FORMAT],
+                    max_expansion: Some(MAX_EXPANSION),
+                })
+                .collect(),
         )
     }
 
-    fn takes(&mut self, _: &ObjectIdentifier, _: &str, head: &[u8]) -> bool {
-        scan::kind(head).is_some()
+    fn takes(&mut self, step: &ObjectIdentifier, _: &str, head: &[u8]) -> bool {
+        scan::kind(head).is_some_and(|k| step_takes(step, k))
     }
 
     /// An estimate for a stream this plugin wrote: the prepped stream and
@@ -107,11 +125,11 @@ impl Transform for Preflate {
 
     fn forward(
         &mut self,
-        _: &ObjectIdentifier,
+        step: &ObjectIdentifier,
         input: Vec<u8>,
         output_limit: u64,
     ) -> Result<Forwarded, String> {
-        let Some(kind) = scan::kind(&input) else {
+        let Some(kind) = scan::kind(&input).filter(|&k| step_takes(step, k)) else {
             return Ok(Forwarded::Declined);
         };
         let limit = output_limit.min(MAX_EXPANSION.saturating_mul(input.len() as u64));

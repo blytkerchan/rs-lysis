@@ -1,6 +1,6 @@
 [package]
 name = "lysis-preflate"
-description = "The preflate prep step for Lysis, as a plugin: it finds the deflate streams in gzip, ZIP and PNG files and replaces each with its inflated text and the corrections that rebuild it exactly. Released separately from Lysis."
+description = "The preflate prep step for Lysis, as a plugin: it finds the deflate streams in gzip, ZIP, PNG and PDF files and replaces each with its inflated text and the corrections that rebuild it exactly. Released separately from Lysis."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
