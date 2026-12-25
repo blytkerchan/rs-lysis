@@ -36,6 +36,7 @@ struct LibWorld {
     crafted: Vec<Group>,
     plugins: Option<FakePlugins>,
     max_plugin_stream: Option<u64>,
+    prep: Option<FakePrep>,
 }
 
 /// What the fake plugins do with what they are asked to undo.
@@ -899,6 +900,8 @@ fn reader(world: &LibWorld) -> ArchiveReader<Cursor<Vec<u8>>> {
     }
     let mut r = ArchiveReader::open(Cursor::new(world.archive.clone()), limits).expect("open");
     if let Some(p) = &world.plugins {
+        r.set_plugins(Box::new(p.clone()));
+    } else if let Some(p) = &world.prep {
         r.set_plugins(Box::new(p.clone()));
     }
     r
@@ -1773,12 +1776,101 @@ fn append_crafted_bytes(world: &mut LibWorld, path: String, other: String) {
         .expect("append");
     match w.add_reader(&path, &mut &data[..], FileMeta::default()) {
         Ok(()) => {
-            let (c, _) = w.finish().expect("finish");
+            let (c, report) = w.finish().expect("finish");
             world.archive = c.into_inner();
+            world.report = Some(report);
             world.error = None;
         }
         Err(e) => world.error = Some(e.to_string()),
     }
+}
+
+#[given(expr = "an archive whose prepped content keeps {string} in a blob a plugin codec made")]
+fn archive_plugin_blob(world: &mut LibWorld, bytes: String) {
+    let header = ArchiveHeader {
+        version: VERSION_V1,
+        digest_algorithm: HashAlgorithm::default(),
+        created: GeneralizedTime::from_system_time(std::time::SystemTime::now()).expect("time"),
+        tool: Some(lysis::version_line()),
+    };
+    let mut w = ContainerWriter::create(Cursor::new(Vec::new()), &header).expect("create");
+    let step = |id: &str| TransformUse {
+        id: id.parse().expect("oid"),
+        format_version: 1,
+        implementation: "someone 1.0".into(),
+    };
+    let prep = w.step_index(&step(FAKE_PREP)).expect("prep");
+    let codec = w
+        .step_index(&step("1.3.6.1.4.1.49974.1.0.1.2.2.1.1"))
+        .expect("codec");
+    let data = bytes.into_bytes();
+    let key = Digest::of(w.hash(), &data);
+    let info = CodecInfo {
+        codec: StepId::Plugin(codec),
+        implementation: None,
+        params: None,
+    };
+    w.write_blob(
+        key.clone(),
+        info,
+        data.len() as u64,
+        &mut Cursor::new(data.clone()),
+    )
+    .expect("blob");
+    let original = Digest::of(w.hash(), b"the file before it was prepped");
+    w.add_content(Content {
+        original_digest: original.clone(),
+        original_size: 30,
+        prep: vec![PrepStep {
+            kind: StepId::Plugin(prep),
+            implementation: None,
+            reversible: true,
+            output_size: data.len() as u64,
+            params: None,
+        }],
+        parts: vec![key],
+        restored_digest: None,
+        prepped_size: Some(data.len() as u64),
+    })
+    .expect("content");
+    w.add_file(FileEntry {
+        path: "orig.bin".into(),
+        content: original,
+        modified: None,
+        mode: None,
+    })
+    .expect("file");
+    world.archive = w.finish().expect("finish").into_inner();
+}
+
+#[when(expr = "I append {string} holding {string}")]
+fn append_holding(world: &mut LibWorld, path: String, data: String) {
+    let mut w = ArchiveWriter::append(Cursor::new(world.archive.clone()), Options::default())
+        .expect("append");
+    w.add_reader(&path, &mut data.as_bytes(), FileMeta::default())
+        .expect("add");
+    let (c, report) = w.finish().expect("finish");
+    world.archive = c.into_inner();
+    world.report = Some(report);
+}
+
+#[then(expr = "the report says {string} reuses a blob that wasn't read back: {string}")]
+fn report_not_read_back(world: &mut LibWorld, path: String, want: String) {
+    let Outcome::BlobFound {
+        not_read_back: Some(why),
+    } = written_of(world, &path)
+    else {
+        panic!("{path} didn't reuse a blob unread");
+    };
+    contains(&why, &want);
+    assert_eq!(world.report.as_ref().expect("report").checked, 0);
+}
+
+#[then(expr = "extracting {string} gives the bytes of the crafted {string}")]
+fn extract_crafted_as(world: &mut LibWorld, path: String, other: String) {
+    let mut out = Vec::new();
+    reader(world).extract(&path, &mut out).expect("extract");
+    assert_eq!(out, payload(&other));
 }
 
 #[then("the append succeeds")]
@@ -1798,6 +1890,503 @@ fn builtin_enumerated(world: &mut LibWorld, path: String) {
     assert!(matches!(info.codec.codec, StepId::Builtin(_)));
     assert!(info.codec.implementation.is_some());
     assert_eq!(info.codec.codec.to_der().expect("der")[0], 0x0a);
+}
+
+// Writing with prep plugins.
+
+/// The fake prep step's id, under the test plugin's prep arc.
+const FAKE_PREP: &str = "1.3.6.1.4.1.49974.1.0.1.2.99.2.1";
+
+/// How the fake prep plugins behave.
+#[derive(Clone, Debug)]
+enum PrepMode {
+    /// Take files that start with "PREP", and undo the keystream that hides
+    /// their text.
+    Work,
+    /// Give back a stream one octet longer than the file.
+    NoSmaller,
+    Decline,
+    Fail(String),
+    TakesFail,
+    /// Give back one octet more than the writer allows.
+    Overflow,
+    /// Name a codec as the step that takes the file.
+    Codec,
+    /// Name a step with no implementation.
+    NoImpl,
+    /// Undo the prepped stream into something else.
+    WrongUndo,
+    /// Undo it once (the writer's round trip), then fail (the read-back).
+    FailReadBack,
+    /// Give back nothing.
+    Empty,
+    /// Give params past the limit.
+    LongParams,
+    /// Name format version 0.
+    FormatZero,
+}
+
+/// Prep plugins for a writer, and the reader of what they wrote, in this
+/// process. They share what they were asked between clones.
+#[derive(Clone, Debug)]
+struct FakePrep {
+    mode: PrepMode,
+    implementation: String,
+    log: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
+}
+
+impl FakePrep {
+    fn new(mode: PrepMode) -> Self {
+        Self {
+            mode,
+            implementation: "fake-prep 1.0.0".into(),
+            log: std::rc::Rc::default(),
+        }
+    }
+
+    fn asked(&self, what: &str) -> usize {
+        self.log.borrow().iter().filter(|l| *l == what).count()
+    }
+}
+
+/// The keystream that hides a fake file's text: the same every run.
+fn keystream(n: usize) -> Vec<u8> {
+    let mut x: u64 = 0x2545_f491_4f6c_dd1d;
+    (0..n)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 32) as u8
+        })
+        .collect()
+}
+
+fn xor_keystream(data: &[u8]) -> Vec<u8> {
+    data.iter()
+        .zip(keystream(data.len()))
+        .map(|(a, b)| a ^ b)
+        .collect()
+}
+
+/// "PREP" and then text, hidden by the keystream so no codec can shrink it.
+/// The fake prep step undoes the keystream, which leaves the text.
+fn prep_file(path: &str, n: usize) -> Vec<u8> {
+    if n == 0 {
+        return Vec::new();
+    }
+    let text: Vec<u8> = format!("{path} is text a codec can shrink once it is prepped. ")
+        .into_bytes()
+        .into_iter()
+        .cycle()
+        .take(n.saturating_sub(4))
+        .collect();
+    let mut v = b"PREP".to_vec();
+    v.extend(xor_keystream(&text));
+    v.truncate(n);
+    v
+}
+
+impl lysis::archive::PluginSteps for FakePrep {
+    fn undo(
+        &mut self,
+        _step: &TransformUse,
+        _role: lysis::steps::Role,
+        params: &[u8],
+        input: &[u8],
+        _output_size: u64,
+    ) -> lysis::Result<Vec<u8>> {
+        self.log.borrow_mut().push("undo".into());
+        match (&self.mode, params) {
+            (PrepMode::FailReadBack, _) if self.asked("undo") > 1 => {
+                Err(lysis::Error::Plugin("gone".into()))
+            }
+            (_, b"grow") => Ok(input[..input.len() - 1].to_vec()),
+            (PrepMode::WrongUndo, _) => {
+                let mut v = input.to_vec();
+                v[0] ^= 1;
+                Ok(v)
+            }
+            _ => {
+                let mut v = b"PREP".to_vec();
+                v.extend(xor_keystream(&input[4..]));
+                Ok(v)
+            }
+        }
+    }
+}
+
+impl lysis::archive::PrepPlugins for FakePrep {
+    fn release(&mut self) {
+        self.log.borrow_mut().push("release".into());
+    }
+
+    fn takes(&mut self, name: &str, head: &[u8]) -> lysis::Result<Option<TransformUse>> {
+        self.log.borrow_mut().push(format!("takes {name}"));
+        if !head.starts_with(b"PREP") {
+            return Ok(None);
+        }
+        let id = match self.mode {
+            PrepMode::TakesFail => return Err(lysis::Error::Plugin("no answer".into())),
+            PrepMode::Codec => "1.3.6.1.4.1.49974.1.0.1.2.99.1.1",
+            _ => FAKE_PREP,
+        };
+        let format_version = u64::from(!matches!(self.mode, PrepMode::FormatZero));
+        let implementation = match self.mode {
+            PrepMode::NoImpl => String::new(),
+            _ => self.implementation.clone(),
+        };
+        Ok(Some(TransformUse {
+            id: id.parse().expect("oid"),
+            format_version,
+            implementation,
+        }))
+    }
+
+    fn prep(
+        &mut self,
+        _step: &TransformUse,
+        input: &[u8],
+        output_limit: u64,
+    ) -> lysis::Result<Option<lysis::archive::Prepped>> {
+        self.log.borrow_mut().push("prep".into());
+        let prepped = |params: &[u8], data| {
+            Ok(Some(lysis::archive::Prepped {
+                params: params.to_vec(),
+                data,
+            }))
+        };
+        match &self.mode {
+            PrepMode::Decline => Ok(None),
+            PrepMode::Empty => prepped(b"ks", Vec::new()),
+            PrepMode::LongParams => prepped(&[0; 1025], input.to_vec()),
+            PrepMode::Fail(m) => Err(lysis::Error::Plugin(m.clone())),
+            PrepMode::Overflow => prepped(
+                b"",
+                vec![0; usize::try_from(output_limit).expect("small") + 1],
+            ),
+            PrepMode::NoSmaller => {
+                let mut v = input.to_vec();
+                v.push(0);
+                prepped(b"grow", v)
+            }
+            _ => {
+                let mut v = b"PREP".to_vec();
+                v.extend(xor_keystream(&input[4..]));
+                prepped(b"ks", v)
+            }
+        }
+    }
+}
+
+fn new_with_prep(world: &mut LibWorld, mode: PrepMode, limit: Option<u64>) {
+    let prep = FakePrep::new(mode);
+    let mut opts = Options::default();
+    if let Some(n) = limit {
+        opts.max_plugin_stream = n;
+    }
+    let mut w = ArchiveWriter::create(Cursor::new(Vec::new()), opts).expect("create");
+    w.set_prep_plugins(Box::new(prep.clone()));
+    world.archive_writer = Some(w);
+    world.prep = Some(prep);
+}
+
+#[given("a new archive with prep plugins that work")]
+fn prep_work(world: &mut LibWorld) {
+    new_with_prep(world, PrepMode::Work, None);
+}
+
+#[given(
+    expr = "a new archive with prep plugins that work and a plugin stream limit of {int} octets"
+)]
+fn prep_work_limit(world: &mut LibWorld, n: u64) {
+    new_with_prep(world, PrepMode::Work, Some(n));
+}
+
+#[given("a new archive with prep plugins whose stream is no smaller")]
+fn prep_no_smaller(world: &mut LibWorld) {
+    new_with_prep(world, PrepMode::NoSmaller, None);
+}
+
+#[given("a new archive with prep plugins that decline")]
+fn prep_decline(world: &mut LibWorld) {
+    new_with_prep(world, PrepMode::Decline, None);
+}
+
+#[given(expr = "a new archive with prep plugins that fail, saying {string}")]
+fn prep_fail(world: &mut LibWorld, m: String) {
+    new_with_prep(world, PrepMode::Fail(m), None);
+}
+
+#[given("a new archive with prep plugins that can't say whether they take it")]
+fn prep_takes_fail(world: &mut LibWorld) {
+    new_with_prep(world, PrepMode::TakesFail, None);
+}
+
+#[given("a new archive with prep plugins that name a codec as their step")]
+fn prep_codec(world: &mut LibWorld) {
+    new_with_prep(world, PrepMode::Codec, None);
+}
+
+#[given("a new archive with prep plugins that name a step with no implementation")]
+fn prep_no_impl(world: &mut LibWorld) {
+    new_with_prep(world, PrepMode::NoImpl, None);
+}
+
+#[given(
+    expr = "a new archive with prep plugins that give more than they may, and a plugin stream limit of {int} octets"
+)]
+fn prep_overflow(world: &mut LibWorld, n: u64) {
+    new_with_prep(world, PrepMode::Overflow, Some(n));
+}
+
+#[given("a new archive with prep plugins that give an empty stream")]
+fn prep_empty(world: &mut LibWorld) {
+    new_with_prep(world, PrepMode::Empty, None);
+}
+
+#[given("a new archive with prep plugins that give params longer than 1 KiB")]
+fn prep_long_params(world: &mut LibWorld) {
+    new_with_prep(world, PrepMode::LongParams, None);
+}
+
+#[given("a new archive with prep plugins that name format version 0")]
+fn prep_format_zero(world: &mut LibWorld) {
+    new_with_prep(world, PrepMode::FormatZero, None);
+}
+
+#[when(expr = "I add {string} holding the prepped stream of {string} at {int} octets")]
+fn add_prepped_stream(world: &mut LibWorld, path: String, of: String, n: usize) {
+    let file = prep_file(&of, n);
+    let mut v = b"PREP".to_vec();
+    v.extend(xor_keystream(&file[4..]));
+    add_bytes(world, &path, v);
+}
+
+#[given("a new archive with prep plugins that undo wrongly")]
+fn prep_wrong_undo(world: &mut LibWorld) {
+    new_with_prep(world, PrepMode::WrongUndo, None);
+}
+
+#[given("a new archive with prep plugins that fail on the read-back")]
+fn prep_fail_read_back(world: &mut LibWorld) {
+    new_with_prep(world, PrepMode::FailReadBack, None);
+}
+
+#[when(expr = "I try to start an archive with a plugin stream limit of {int} GiB")]
+fn try_prep_limit(world: &mut LibWorld, gib: u64) {
+    let opts = Options {
+        max_plugin_stream: gib << 30,
+        ..Options::default()
+    };
+    world.error = ArchiveWriter::create(Cursor::new(Vec::new()), opts)
+        .err()
+        .map(|e| e.to_string());
+}
+
+#[when(expr = "I add {string} holding {int} octets a prep step can shrink")]
+fn add_prep_file(world: &mut LibWorld, path: String, n: usize) {
+    let data = prep_file(&path, n);
+    add_bytes(world, &path, data);
+}
+
+#[given(expr = "an archive written with prep plugins that work holding {string}")]
+fn written_with_prep(world: &mut LibWorld, path: String) {
+    prep_work(world);
+    add_prep_file(world, path, 20000);
+    finish_new(world);
+}
+
+fn append_with_prep(world: &mut LibWorld, path: &str, n: usize, implementation: &str) {
+    let mut prep = FakePrep::new(PrepMode::Work);
+    prep.implementation = implementation.into();
+    let mut w = ArchiveWriter::append(Cursor::new(world.archive.clone()), Options::default())
+        .expect("append");
+    w.set_prep_plugins(Box::new(prep.clone()));
+    world.archive_writer = Some(w);
+    world.prep = Some(prep);
+    add_prep_file(world, path.into(), n);
+    finish_new(world);
+}
+
+#[when(
+    expr = "I append {string} holding {int} octets a prep step can shrink, with prep plugins that work"
+)]
+fn append_prep(world: &mut LibWorld, path: String, n: usize) {
+    append_with_prep(world, &path, n, "fake-prep 1.0.0");
+}
+
+#[when(
+    expr = "I append {string} holding {int} octets a prep step can shrink, with prep plugins built as {string}"
+)]
+fn append_prep_built(world: &mut LibWorld, path: String, n: usize, implementation: String) {
+    append_with_prep(world, &path, n, &implementation);
+}
+
+#[then(expr = "finishing the new archive fails, saying {string}")]
+fn finish_new_fails(world: &mut LibWorld, want: String) {
+    let w = world.archive_writer.take().expect("no archive open");
+    let err = w.finish().expect_err("should fail");
+    contains(&err.to_string(), &want);
+}
+
+fn content_of_path(world: &LibWorld, path: &str) -> Content {
+    let r = ContainerReader::open(Cursor::new(world.archive.clone())).expect("open");
+    let m = r.manifest();
+    let file = m.files.iter().find(|f| f.path == path).expect("listed");
+    m.contents
+        .iter()
+        .find(|c| c.original_digest == file.content)
+        .expect("content")
+        .clone()
+}
+
+#[then(expr = "the content of {string} is prepped by plugin step {int} into {int} octets")]
+fn prepped_by(world: &mut LibWorld, path: String, index: u64, n: u64) {
+    let c = content_of_path(world, &path);
+    assert_eq!(c.prep.len(), 1, "{c:?}");
+    let step = &c.prep[0];
+    assert_eq!(step.kind, StepId::Plugin(index));
+    assert!(step.implementation.is_none());
+    assert!(step.reversible);
+    assert_eq!(step.output_size, n);
+    assert_eq!(c.prepped_size, Some(n));
+    assert!(c.restored_digest.is_none());
+    let mut r = reader(world);
+    let entry = r
+        .entries()
+        .iter()
+        .find(|e| e.path == path)
+        .expect("entry")
+        .clone();
+    let parts = r.parts(&entry).expect("parts");
+    assert_eq!(parts.iter().map(|p| p.decoded_size).sum::<u64>(), n);
+}
+
+#[then(expr = "{string} has no prep steps")]
+fn no_prep(world: &mut LibWorld, path: String) {
+    let c = content_of_path(world, &path);
+    assert!(c.prep.is_empty() && c.prepped_size.is_none(), "{c:?}");
+}
+
+fn newest_table(world: &LibWorld) -> Vec<TransformUse> {
+    let r = ContainerReader::open(Cursor::new(world.archive.clone())).expect("open");
+    r.manifest().transforms_used.clone().unwrap_or_default()
+}
+
+#[then(expr = "the newest manifest's table lists {string} in format {int} by {string}")]
+fn table_lists(world: &mut LibWorld, id: String, format: u64, implementation: String) {
+    let want = TransformUse {
+        id: id.parse().expect("oid"),
+        format_version: format,
+        implementation,
+    };
+    let table = newest_table(world);
+    assert!(table.contains(&want), "{table:?}");
+}
+
+#[then(expr = "the newest manifest's table has {int} entr(y)(ies)")]
+fn table_len(world: &mut LibWorld, n: usize) {
+    assert_eq!(newest_table(world).len(), n);
+}
+
+fn written_of(world: &LibWorld, path: &str) -> Outcome {
+    world
+        .report
+        .as_ref()
+        .expect("no report")
+        .files
+        .iter()
+        .find(|f| f.path == path)
+        .expect("file")
+        .outcome
+        .clone()
+}
+
+fn prep_of(world: &LibWorld, path: &str) -> Option<lysis::archive::PrepReport> {
+    match written_of(world, path) {
+        Outcome::Written { prep, .. } => prep,
+        o => panic!("{path} wasn't written: {o:?}"),
+    }
+}
+
+#[then(expr = "the report says {string} was prepped and a prepped candidate won")]
+fn report_won(world: &mut LibWorld, path: String) {
+    let p = prep_of(world, &path).expect("prepped");
+    assert_eq!(p.step.expect("a step").id.to_string(), FAKE_PREP);
+    let lysis::archive::PrepOutcome::Won { candidates, .. } = p.outcome else {
+        panic!("{:?}", p.outcome);
+    };
+    assert!(!candidates.is_empty());
+}
+
+#[then(
+    expr = "the report says {string} was prepped into {int} octets but no prepped candidate won"
+)]
+fn report_lost(world: &mut LibWorld, path: String, n: u64) {
+    let p = prep_of(world, &path).expect("prepped");
+    let lysis::archive::PrepOutcome::Lost { prepped_size, .. } = p.outcome else {
+        panic!("{:?}", p.outcome);
+    };
+    assert_eq!(prepped_size, n);
+}
+
+#[then(expr = "the report says {string} wasn't prepped: {string}")]
+fn report_not_used(world: &mut LibWorld, path: String, want: String) {
+    let p = prep_of(world, &path).expect("a prep report");
+    let lysis::archive::PrepOutcome::NotUsed(why) = p.outcome else {
+        panic!("{:?}", p.outcome);
+    };
+    contains(&why, &want);
+}
+
+#[then(expr = "the report says no prep step took {string}")]
+fn report_not_taken(world: &mut LibWorld, path: String) {
+    assert!(prep_of(world, &path).is_none());
+}
+
+#[then(expr = "the report's fallbacks for {string} say {string}")]
+fn report_fallbacks(world: &mut LibWorld, path: String, want: String) {
+    let Outcome::Written { fallbacks, .. } = written_of(world, &path) else {
+        panic!("{path} wasn't written");
+    };
+    assert!(
+        fallbacks.iter().any(|(_, why)| why.contains(&want)),
+        "{fallbacks:?}"
+    );
+}
+
+#[then(expr = "extracting {string} with the prep plugins gives back what was added")]
+fn extract_with_prep(world: &mut LibWorld, path: String) {
+    assert!(world.prep.is_some());
+    extract_same(world, path);
+}
+
+#[then(expr = "the prep plugins undid {int} stream(s)")]
+fn prep_undid(world: &mut LibWorld, n: usize) {
+    assert_eq!(world.prep.as_ref().expect("prep").asked("undo"), n);
+}
+
+#[then(expr = "the prep plugins let go of {int} file(s)")]
+fn prep_released(world: &mut LibWorld, n: usize) {
+    assert_eq!(world.prep.as_ref().expect("prep").asked("release"), n);
+}
+
+#[then(expr = "the prep plugins prepped {int} file(s)")]
+fn prep_prepped(world: &mut LibWorld, n: usize) {
+    assert_eq!(world.prep.as_ref().expect("prep").asked("prep"), n);
+}
+
+#[then(expr = "the prep plugins were asked only whether they take {string}")]
+fn prep_asked_takes(world: &mut LibWorld, path: String) {
+    let log = world.prep.as_ref().expect("prep").log.borrow().clone();
+    assert_eq!(log, [format!("takes {path}")]);
+}
+
+#[then("the prep plugins were asked nothing")]
+fn prep_asked_nothing(world: &mut LibWorld) {
+    let log = world.prep.as_ref().expect("prep").log.borrow().clone();
+    assert!(log.is_empty(), "{log:?}");
 }
 
 #[tokio::main]

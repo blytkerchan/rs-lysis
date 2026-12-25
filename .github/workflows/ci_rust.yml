@@ -106,7 +106,8 @@ jobs:
         run: cargo test --workspace --target ${{ matrix.target }} --test bdd
       # A developer build reads plugin roots from the config, so these
       # scenarios install the test plugin, signed under the test roots, and
-      # read archives with it. The unit tests above built the test plugin.
+      # read and write archives with it, and with lysis-preflate. The unit
+      # tests above built both.
       - name: Acceptance tests with plugins (developer build)
         run: cargo test -p lysis-cli --features dev-roots --target ${{ matrix.target }} --test bdd
       - name: Sandbox tests (system call probes)

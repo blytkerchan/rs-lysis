@@ -456,6 +456,157 @@ fn archive_prepped(world: &mut CliWorld, archive: String, path: String) {
     );
 }
 
+/// The keystream the test plugin's prep step undoes (see the test plugin).
+fn keystream(n: usize) -> impl Iterator<Item = u8> {
+    let mut x: u64 = 0x2545_f491_4f6c_dd1d;
+    (0..n).map(move |_| {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        (x >> 32) as u8
+    })
+}
+
+fn write_in(world: &mut CliWorld, folder: &str, name: &str, data: &[u8]) {
+    let path = world.dir().join(folder).join(name);
+    fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+    fs::write(path, data).expect("write");
+}
+
+#[given(
+    expr = "a folder {string} holding {string} with {int} octets the test plugin's prep step can shrink"
+)]
+fn a_folder_to_prep(world: &mut CliWorld, folder: String, name: String, n: usize) {
+    let data = hidden(b"", n);
+    write_in(world, &folder, &name, &data);
+}
+
+/// "PK", then `start` and text, hidden by the test plugin's keystream.
+fn hidden(start: &[u8], n: usize) -> Vec<u8> {
+    let mut rest = start.to_vec();
+    rest.extend(text(n - 2 - start.len()));
+    let mut data = b"PK".to_vec();
+    data.extend(rest.iter().zip(keystream(rest.len())).map(|(a, b)| a ^ b));
+    data
+}
+
+#[given(
+    expr = "a folder {string} holding {string} with {int} octets the test plugin's prep step can shrink, but needs 2 GiB to undo"
+)]
+fn a_folder_to_prep_big(world: &mut CliWorld, folder: String, name: String, n: usize) {
+    let data = hidden(b"big", n);
+    write_in(world, &folder, &name, &data);
+}
+
+#[given(expr = "a folder {string} holding {string} that starts with {string}")]
+fn a_folder_starting(world: &mut CliWorld, folder: String, name: String, start: String) {
+    let mut data = start.into_bytes();
+    data.extend(noise(2000));
+    write_in(world, &folder, &name, &data);
+}
+
+/// Words picked by a fixed generator: text that compresses about as much
+/// as prose.
+fn words(n: usize) -> Vec<u8> {
+    const WORDS: &[&str] = &[
+        "archive", "plugin", "stream", "deflate", "zstd", "window", "manifest", "blob", "content",
+        "digest", "sandbox", "the", "a", "of", "and", "to", "in", "is", "that", "every", "file",
+        "keeps", "smallest", "codec", "reader", "writer", "limit", "step", "prep", "table",
+        "format", "version", "signed", "root", "chain", "trust", "time",
+    ];
+    let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut out = Vec::with_capacity(n + 16);
+    while out.len() < n {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        let w = WORDS[usize::try_from(x % WORDS.len() as u64).expect("small")];
+        out.extend_from_slice(w.as_bytes());
+        out.push(if x.is_multiple_of(11) { b'\n' } else { b' ' });
+    }
+    out.truncate(n);
+    out
+}
+
+#[given(expr = "a folder {string} holding the gzip file {string} of {int} bytes of words")]
+fn a_folder_gzip(world: &mut CliWorld, folder: String, name: String, n: usize) {
+    use std::io::Write as _;
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    gz.write_all(&words(n)).expect("gzip");
+    let data = gz.finish().expect("gzip");
+    write_in(world, &folder, &name, &data);
+}
+
+#[given(expr = "the config file also holds {string}")]
+fn config_also(world: &mut CliWorld, line: String) {
+    let path = world.config_file();
+    let mut text = fs::read_to_string(&path).expect("config");
+    text.push_str(&line.replace("\\n", "\n"));
+    text.push('\n');
+    write_config(world, &text);
+}
+
+#[then(expr = "the output lists {string} prepped by {string}")]
+fn output_lists_prepped(world: &mut CliWorld, path: String, prep: String) {
+    let cols = listed(world, &path);
+    let steps = cols.get(2).expect("steps");
+    assert!(
+        steps.starts_with(&prep) && steps.contains(", then "),
+        "{cols:?}"
+    );
+}
+
+#[then(expr = "the output doesn't mention {string}")]
+fn stdout_lacks(world: &mut CliWorld, needle: String) {
+    let stdout = world.stdout();
+    assert!(!stdout.contains(&needle), "stdout was: {stdout}");
+}
+
+#[then(expr = "the error output doesn't mention {string}")]
+fn stderr_lacks(world: &mut CliWorld, needle: String) {
+    let stderr = String::from_utf8_lossy(&world.output().stderr);
+    assert!(!stderr.contains(&needle), "stderr was: {stderr}");
+}
+
+/// lysis-preflate, which `cargo test --workspace` builds beside lysis.
+fn preflate_plugin() -> PathBuf {
+    let p = Path::new(env!("CARGO_BIN_EXE_lysis"))
+        .with_file_name(format!("lysis-preflate{}", lysis_plugin::set::EXE_SUFFIX));
+    assert!(
+        p.exists(),
+        "{} is missing: build lysis-preflate for this target first",
+        p.display()
+    );
+    p
+}
+
+#[given("lysis-preflate is installed and its roots are in the config file")]
+fn preflate_installed(world: &mut CliWorld) {
+    // The test plugin's folder and roots, then lysis-preflate beside it,
+    // signed under the wide test CA for its own arc.
+    plugin_installed(world);
+    let (plugins, _) = plugin_dirs(world);
+    const PREFLATE: &str = "1.3.6.1.4.1.49974.1.0.1.2.1";
+    let folder = lysis_testkit::install(
+        &plugins,
+        "lysis-preflate",
+        &preflate_plugin(),
+        lysis_plugin::set::PLATFORM,
+        lysis_plugin::set::EXE_SUFFIX,
+        |m| {
+            m.plugin_id = PREFLATE.parse().expect("oid");
+            m.transforms = vec![lysis_trust::asn1::TransformOffer {
+                id: format!("{PREFLATE}.2.1").parse().expect("oid"),
+                writes: 1,
+                max_expansion: Some(1032),
+                reads: vec![1],
+            }];
+            lysis_testkit::signed_der_wide(m, PREFLATE)
+        },
+    );
+    private(&folder, 0o700);
+}
+
 #[then(expr = "{string} holds what was crafted")]
 fn holds_crafted(world: &mut CliWorld, name: String) {
     let got = fs::read(world.dir().join(&name)).expect("read");
@@ -474,7 +625,7 @@ async fn main() {
             (cfg!(unix) || !has("unix"))
                 && (dev || !has("dev-build"))
                 && (!dev || !has("release-build"))
-                && ((dev && sandbox) || !has("plugins"))
+                && ((dev && sandbox) || !(has("plugins") || has("preflate")))
         })
         .await;
 }
