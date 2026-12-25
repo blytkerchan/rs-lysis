@@ -141,6 +141,42 @@ Feature: Choosing which installed plugin serves an id
     When the plugin folder is scanned
     Then the folder "lysis-test-plugin" is refused because "max-plugin-manifest"
 
+  Scenario: A CRL beside a plugin counts for its signature
+    Given the test plugin is installed as "lysis-test-plugin" version 1
+    And a CRL beside "lysis-test-plugin" revokes its signer before it was signed
+    When the plugin folder is scanned
+    Then the folder "lysis-test-plugin" is refused because "revoked before the signature was made"
+
+  Scenario: A CRL's extension may be in any case
+    Given the test plugin is installed as "lysis-test-plugin" version 1
+    And a CRL named "REVOKED.CRL" beside "lysis-test-plugin" revokes its signer before it was signed
+    When the plugin folder is scanned
+    Then the folder "lysis-test-plugin" is refused because "revoked before the signature was made"
+
+  Scenario: A plugin whose name ends in .crl isn't read as its own CRL
+    Given the test plugin is installed as "test.crl" version 1
+    When the plugin folder is scanned
+    Then "test.crl" is accepted
+
+  Scenario: A CRL from the config counts for every plugin
+    Given the test plugin is installed as "lysis-test-plugin" version 1
+    And the config gives a CRL that revokes the standard signer before it signed
+    When the plugin folder is scanned
+    Then the folder "lysis-test-plugin" is refused because "revoked before the signature was made"
+
+  Scenario: Only so many CRLs beside a plugin are read
+    Given the test plugin is installed as "lysis-test-plugin" version 1
+    And 70 CRL files beside "lysis-test-plugin"
+    When the plugin folder is scanned
+    Then the folder "lysis-test-plugin" is refused because "max-crls"
+
+  @unix
+  Scenario: A CRL beside a plugin that is a link is refused
+    Given the test plugin is installed as "lysis-test-plugin" version 1
+    And a CRL beside "lysis-test-plugin" is a link
+    When the plugin folder is scanned
+    Then the folder "lysis-test-plugin" is refused because "can't read linked.crl"
+
   Scenario: With no built-in root, nothing is accepted
     Given the test plugin is installed as "lysis-test-plugin" version 1
     And only the built-in roots are trusted

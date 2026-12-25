@@ -115,15 +115,15 @@ Feature: Accepting a plugin by its signed manifest
 
   # The signer's certificate
 
-  Scenario: An expired signer certificate is refused until timestamps are checked
+  Scenario: A signer certificate that has expired since the plugin was signed is accepted
     Given the signer's certificate expired before now
     When the plugin is checked
-    Then it is refused because "isn't valid now"
+    Then it is accepted as "lysis-test-plugin" version 3
 
-  Scenario: A signer certificate that isn't valid yet is refused
-    Given the signer's certificate starts after now
+  Scenario: A signer certificate that wasn't valid yet when the plugin was signed is refused
+    Given the signer's certificate starts after the signing time
     When the plugin is checked
-    Then it is refused because "isn't valid now"
+    Then it is refused because "isn't valid at the time the timestamp gives"
 
   Scenario: A CA certificate can't sign plugins
     Given the signer's certificate is a CA certificate

@@ -491,22 +491,22 @@ pub fn plugin_messages(data: &[u8]) {
     }
 }
 
-/// A signed plugin manifest, checked against the test roots: no input
+/// A signed plugin manifest, checked against the test roots, timestamp
+/// authority and bundled CRLs: no input
 /// panics; an accepted manifest's DER re-encodes to what was signed, names a
 /// binary only with the manifest's digest algorithm, and claims the plugin id
 /// and version it was accepted as.
 pub fn plugin_manifest(data: &[u8]) {
     use std::sync::OnceLock;
     use std::time::{Duration, UNIX_EPOCH};
-    static ROOTS: OnceLock<lysis_trust::Roots> = OnceLock::new();
-    let roots = ROOTS
-        .get_or_init(|| lysis_trust::Roots::from_der(&lysis_testkit::root_ders()).expect("roots"));
+    static STORE: OnceLock<lysis_trust::TrustStore> = OnceLock::new();
+    let store = STORE.get_or_init(lysis_testkit::store);
     let limits = lysis_trust::TrustLimits::default();
     let now = UNIX_EPOCH + Duration::from_secs(lysis_testkit::NOW);
     let claimed = lysis_trust::claimed_plugin(data, &limits);
     if let Ok(a) = lysis_trust::accept(
         data,
-        roots,
+        store,
         &lysis_trust::TrustPolicy::default(),
         &limits,
         now,
@@ -535,6 +535,56 @@ pub fn plugin_manifest(data: &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn plugin_manifest_seeds() -> [(&'static str, Vec<u8>); 3] {
+        let m = lysis_testkit::manifest(
+            "lysis-test-plugin",
+            3,
+            b"binary",
+            "x86_64-unknown-linux-musl",
+        );
+        let main = lysis_testkit::signed_der(&m, 0);
+        let mut signed = lysis_trust::asn1::SignedPluginManifest::from_der(&main).expect("decodes");
+        signed.plugin_manifest.version_number = 4;
+        [
+            ("main-root", main),
+            ("spare-root", lysis_testkit::signed_der(&m, 1)),
+            ("tampered", signed.to_der().expect("encode")),
+        ]
+    }
+
+    /// Writes the plugin manifest seeds: run with `--ignored` after the test
+    /// kit changes what a signed manifest holds.
+    #[test]
+    #[ignore = "writes the seeds"]
+    fn write_plugin_manifest_seeds() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("seeds/plugin-manifests");
+        for (name, der) in plugin_manifest_seeds() {
+            std::fs::write(dir.join(name), der).expect("write");
+        }
+    }
+
+    /// The plugin manifest seeds are the test kit's: two accepted, with
+    /// timestamps and CRLs, and one refused after its signature.
+    #[test]
+    fn the_plugin_manifest_seeds_are_current() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("seeds/plugin-manifests");
+        let store = lysis_testkit::store();
+        let now = std::time::UNIX_EPOCH + std::time::Duration::from_secs(lysis_testkit::NOW);
+        for (name, want) in plugin_manifest_seeds() {
+            let got = std::fs::read(dir.join(name)).expect("seed");
+            let accepted = lysis_trust::accept(
+                &got,
+                &store,
+                &lysis_trust::TrustPolicy::default(),
+                &lysis_trust::TrustLimits::default(),
+                now,
+            );
+            assert_eq!(accepted.is_ok(), name != "tampered", "{name}: {accepted:?}");
+            assert_eq!(got.len(), want.len(), "{name} is stale");
+            plugin_manifest(&got);
+        }
+    }
 
     /// The plugin protocol seeds reach past the hellos: the host session is
     /// answered in full, and the plugin's output is read to its end.

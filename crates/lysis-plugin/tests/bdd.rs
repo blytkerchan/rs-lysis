@@ -22,8 +22,7 @@ use lysis_plugin::Error;
 use lysis_plugin::host::{Plugin, PluginLimits};
 use lysis_plugin::proto::Forwarded;
 use lysis_plugin::set::{EXE_SUFFIX, InstalledPlugin, NotAvailable, PLATFORM, PluginSet, Trust};
-use lysis_testkit::root_ders;
-use lysis_testkit::signed_der;
+use lysis_testkit::{CrlSpec, NOW, Revoked, SIGNED_AT, issuing, signed_der};
 use lysis_trust::Roots;
 use lysis_trust::asn1::{PluginManifest, SignedPluginManifest};
 
@@ -45,6 +44,7 @@ struct HostWorld {
     max_program: Option<u64>,
     max_plugins: Option<usize>,
     min_version: Option<u64>,
+    given_crl: bool,
 }
 
 fn oid(s: &str) -> ObjectIdentifier {
@@ -66,7 +66,7 @@ fn installed() -> &'static InstalledPlugin {
     let (_, p) = INSTALLED.get_or_init(|| {
         let dir = tempfile::tempdir().expect("temp dir");
         install(dir.path(), TEST_NAME, |m| signed_der(m, 0));
-        let set = PluginSet::scan(dir.path(), &trust(), SystemTime::now()).expect("scan");
+        let set = PluginSet::scan(dir.path(), &trust(), now()).expect("scan");
         assert!(set.refusals().is_empty(), "{:?}", set.refusals());
         let p = set.plugins()[0].clone();
         (dir, p)
@@ -78,9 +78,25 @@ const TEST_NAME: &str = "lysis-test-plugin";
 
 fn trust() -> Trust {
     Trust {
-        roots: Roots::from_der(&root_ders()).expect("test roots"),
+        store: lysis_testkit::store(),
         ..Trust::default()
     }
+}
+
+/// The test certificates' clock: the standard timestamps and CRLs are
+/// made for it.
+fn now() -> SystemTime {
+    SystemTime::UNIX_EPOCH + Duration::from_secs(NOW)
+}
+
+/// A CRL in which issuing CA 0 revoked the standard signer a day before the
+/// signing time.
+fn revoking_crl() -> Vec<u8> {
+    let spec = lysis_testkit::CertSpec::signer("Test Plugin Signer", &issuing(0).cn, Vec::new());
+    let mut crl = CrlSpec::new(&issuing(0).cn);
+    crl.number = Some(vec![2]);
+    crl.revoked = vec![Revoked::of(&spec, SIGNED_AT - lysis_testkit::DAY)];
+    crl.issue(&issuing(0).key)
 }
 
 /// Install the test plugin as `name` in `dir`, its manifest made by `make`.
@@ -548,7 +564,7 @@ fn only_builtin(w: &mut HostWorld) {
 fn scanned(w: &mut HostWorld) {
     let mut t = trust();
     if w.builtin_roots {
-        t.roots = Roots::builtin();
+        t.store.roots = Roots::builtin();
     }
     if let Some(n) = w.max_manifest {
         t.limits.max_plugin_manifest = n;
@@ -562,7 +578,10 @@ fn scanned(w: &mut HostWorld) {
     if let Some(n) = w.min_version {
         t.policy.require_version(oid(lysis_testkit::TEST_PLUGIN), n);
     }
-    w.set = Some(PluginSet::scan(folder(w), &t, SystemTime::now()).expect("scan"));
+    if w.given_crl {
+        t.store.crls.push(revoking_crl());
+    }
+    w.set = Some(PluginSet::scan(folder(w), &t, now()).expect("scan"));
 }
 
 #[then(expr = "{string} is accepted")]
@@ -661,4 +680,40 @@ async fn main() {
                 && (cfg!(unix) || !sc.tags.iter().any(|t| t == "unix"))
         })
         .await;
+}
+
+#[given(expr = "a CRL beside {string} revokes its signer before it was signed")]
+fn crl_beside(w: &mut HostWorld, name: String) {
+    let dir = folder(w).join(&name);
+    std::fs::write(dir.join("revoked.crl"), revoking_crl()).expect("write");
+}
+
+#[given(expr = "{int} CRL files beside {string}")]
+fn many_crls(w: &mut HostWorld, n: usize, name: String) {
+    let dir = folder(w).join(&name);
+    let crl = CrlSpec::new(&issuing(0).cn).issue(&issuing(0).key);
+    for i in 0..n {
+        std::fs::write(dir.join(format!("{i:03}.crl")), &crl).expect("write");
+    }
+}
+
+#[given(expr = "a CRL beside {string} is a link")]
+fn crl_link(w: &mut HostWorld, name: String) {
+    let dir = folder(w).join(&name);
+    let target = dir.join(format!("{name}.lysplugin"));
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&target, dir.join("linked.crl")).expect("link");
+    #[cfg(not(unix))]
+    let _ = target;
+}
+
+#[given("the config gives a CRL that revokes the standard signer before it signed")]
+fn config_crl(w: &mut HostWorld) {
+    w.given_crl = true;
+}
+
+#[given(expr = "a CRL named {string} beside {string} revokes its signer before it was signed")]
+fn named_crl_beside(w: &mut HostWorld, file: String, name: String) {
+    let dir = folder(w).join(&name);
+    std::fs::write(dir.join(file), revoking_crl()).expect("write");
 }

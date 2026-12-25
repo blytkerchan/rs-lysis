@@ -6,8 +6,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use cucumber::{World, given, then, when};
 use der::{Decode, Encode};
 use lysis_testkit::{
-    CertSpec, Key, NOT_BEFORE, NOW, ROOT_CN, Signer, TEST_PLUGIN, digest, ext, issuing, manifest,
-    oid, root_ders, roots, sign,
+    CertSpec, CrlSpec, DAY, Ess, Key, NOT_BEFORE, NOW, ROOT_CN, Revoked, SIGNED_AT, Signer,
+    TEST_PLUGIN, TSA_POLICY, TokenSpec, digest, ext, generalized_time, issuing, manifest, oid,
+    roots, serial_for, sign, standard_crls, tsa, tsa_ca, tsa_ca_spec, tsa_spec,
 };
 use lysis_trust::algs::{DigestAlgorithm, SignatureAlgorithm, sha256};
 use lysis_trust::asn1::{PluginArc, PluginManifest};
@@ -60,6 +61,21 @@ struct TrustWorld {
     same_subject: bool,
     signature_count: Option<usize>,
     looped: bool,
+    token: Option<TokenSpec>,
+    tsa: Option<Spec>,
+    tsa_issuing_eku: bool,
+    tsa_ca_no_eku: bool,
+    tsa_by_issuing: bool,
+    tsa_twice: bool,
+    no_timestamp: bool,
+    two_timestamps: bool,
+    not_a_token: bool,
+    no_tsa_roots: bool,
+    drop_crls: bool,
+    drop_issuing_crl: bool,
+    extra_crls: Vec<Vec<u8>>,
+    store_crls: Vec<Vec<u8>>,
+    not_a_crl: bool,
 }
 
 const SIGNER_CN: &str = "Test Plugin Signer";
@@ -101,7 +117,109 @@ impl TrustWorld {
             same_subject: false,
             signature_count: None,
             looped: false,
+            token: None,
+            tsa: None,
+            tsa_issuing_eku: false,
+            tsa_ca_no_eku: false,
+            tsa_by_issuing: false,
+            tsa_twice: false,
+            no_timestamp: false,
+            two_timestamps: false,
+            not_a_token: false,
+            no_tsa_roots: false,
+            drop_crls: false,
+            drop_issuing_crl: false,
+            extra_crls: Vec::new(),
+            store_crls: Vec::new(),
+            not_a_crl: false,
         }
+    }
+
+    fn token(&mut self) -> &mut TokenSpec {
+        let root = self.root;
+        self.token.get_or_insert_with(|| TokenSpec {
+            root,
+            ..TokenSpec::default()
+        })
+    }
+
+    fn tsa(&mut self) -> &mut CertSpec {
+        let root = self.root;
+        &mut self.tsa.get_or_insert_with(|| Spec(tsa_spec(root))).0
+    }
+
+    /// A CRL from the plugin's issuing CA, number 2, revoking `revoked`.
+    fn issuing_crl(&mut self, revoked: Vec<Revoked>) {
+        let i = self.root;
+        let mut crl = CrlSpec::new(&issuing(i).cn);
+        crl.number = Some(vec![2]);
+        crl.revoked = revoked;
+        self.extra_crls.push(crl.issue(&issuing(i).key));
+    }
+
+    /// Replace the plugin's issuing CA's standard CRL with `crl`.
+    fn only_issuing_crl(&mut self, crl: &CrlSpec) {
+        self.drop_issuing_crl = true;
+        self.extra_crls.push(crl.issue(&issuing(self.root).key));
+    }
+
+    /// The timestamp and CRL parts of the world, applied to `signed`.
+    fn stamp(&mut self, signed: &mut lysis_trust::asn1::SignedPluginManifest) {
+        use der::asn1::Any;
+        let i = self.root;
+        let custom_tsa = self.tsa_issuing_eku || self.tsa_ca_no_eku || self.tsa_by_issuing;
+        if self.tsa.is_some() || custom_tsa || self.tsa_twice {
+            let by_issuing = self.tsa_by_issuing;
+            let tsa_spec = self.tsa();
+            let (ca_key, issuing_der) = if by_issuing {
+                tsa_spec.issuer.clone_from(&issuing(i).cn);
+                (&issuing(i).key, issuing(i).der.clone())
+            } else if self.tsa_issuing_eku || self.tsa_ca_no_eku {
+                let mut spec = tsa_ca_spec(i);
+                spec.eku = self
+                    .tsa_issuing_eku
+                    .then(|| (true, vec![lysis_trust::oids::ID_LYSIS_KP_PLUGIN_SIGNING]));
+                (&tsa_ca(i).key, spec.issue(&tsa_ca(i).key, &roots()[i].key))
+            } else {
+                (&tsa_ca(i).key, tsa_ca(i).der.clone())
+            };
+            let tsa_der = self.tsa().issue(&Key::ml_dsa(70), ca_key);
+            let mut certs = vec![tsa_der.clone(), issuing_der];
+            if self.tsa_twice {
+                certs.push(tsa_der.clone());
+            }
+            let t = self.token();
+            t.tsa_cert = Some(tsa_der);
+            t.certs.get_or_insert(certs);
+        }
+        if let Some(t) = &self.token {
+            let s = &mut signed.signatures[0];
+            let token = t.token(s.signer_info.signature.as_bytes());
+            s.timestamps = Some(vec![Any::from_der(&token).unwrap()]);
+        }
+        if self.not_a_token {
+            signed.signatures[0].timestamps = Some(vec![
+                Any::from_der(&[0x30, 0x03, 0x02, 0x01, 0x01]).unwrap(),
+            ]);
+        }
+        if self.two_timestamps {
+            let t = signed.signatures[0].timestamps.clone().unwrap();
+            signed.signatures[0].timestamps = Some([t.clone(), t].concat());
+        }
+        if self.no_timestamp {
+            signed.signatures[0].timestamps = None;
+        }
+        let issuing_crl = &standard_crls()[2 + i];
+        let mut crls: Vec<Any> = standard_crls()
+            .iter()
+            .filter(|c| !(self.drop_issuing_crl && *c == issuing_crl))
+            .chain(&self.extra_crls)
+            .map(|c| Any::from_der(c).unwrap())
+            .collect();
+        if self.not_a_crl {
+            crls.push(Any::from_der(&[0x30, 0x03, 0x02, 0x01, 0x01]).unwrap());
+        }
+        signed.crls = (!self.drop_crls).then_some(crls);
     }
 
     fn sub_spec(&mut self) -> &mut CertSpec {
@@ -132,6 +250,7 @@ impl TrustWorld {
         } else if let Some(sub) = &mut self.sub_ca {
             sub.0.issuer.clone_from(&issuing(i).cn);
             chain.push(sub.0.issue(&sub_key, issuing_key));
+            self.extra_crls.push(CrlSpec::new(SUB_CN).issue(&sub_key));
             (SUB_CN.into(), &sub_key)
         } else {
             (issuing(i).cn.clone(), issuing_key)
@@ -220,6 +339,7 @@ impl TrustWorld {
         if signed.signatures.is_empty() {
             return signed.to_der().unwrap();
         }
+        self.stamp(&mut signed);
         let info = &mut signed.signatures[0].signer_info;
         if self.signer_id_unknown {
             let mut d = info.signer_id.digest.as_bytes().to_vec();
@@ -360,9 +480,9 @@ fn expired(w: &mut TrustWorld) {
     w.signer.0.not_after = NOW - 1;
 }
 
-#[given("the signer's certificate starts after now")]
+#[given("the signer's certificate starts after the signing time")]
 fn not_yet(w: &mut TrustWorld) {
-    w.signer.0.not_before = NOW + 1;
+    w.signer.0.not_before = SIGNED_AT + 1;
 }
 
 #[given("the signer's certificate is a CA certificate")]
@@ -583,12 +703,15 @@ fn no_control(w: &mut TrustWorld) {
 #[when("the plugin is checked")]
 fn checked(w: &mut TrustWorld) {
     let der = w.build();
-    let roots = if w.builtin_roots {
-        Roots::builtin()
-    } else {
-        Roots::from_der(&root_ders()).expect("test roots")
-    };
-    w.result = Some(accept(&der, &roots, &w.policy, &w.limits, now()));
+    let mut store = lysis_testkit::store();
+    if w.builtin_roots {
+        store.roots = Roots::builtin();
+    }
+    if w.no_tsa_roots {
+        store.tsa_roots = Roots::from_der(&[]).unwrap();
+    }
+    store.crls.append(&mut w.store_crls);
+    w.result = Some(accept(&der, &store, &w.policy, &w.limits, now()));
 }
 
 fn accepted(w: &TrustWorld) -> &AcceptedPlugin {
@@ -691,4 +814,519 @@ fn main() {
         .expect("thread")
         .join()
         .expect("scenarios");
+}
+
+// Timestamps
+
+#[given("the timestamp names its authority by key identifier")]
+fn sid_ski(w: &mut TrustWorld) {
+    w.token().sid_ski = true;
+}
+
+#[given("the timestamp has every optional field")]
+fn optional_fields(w: &mut TrustWorld) {
+    let t = w.token();
+    t.optional_fields = true;
+    t.token_crls = true;
+    t.accuracy = Some(vec![0x02, 0x01, 0x01, 0x80, 0x01, 0x05]);
+}
+
+#[given("the timestamp names its authority's certificate with SHA-512")]
+fn ess_sha512(w: &mut TrustWorld) {
+    w.token().ess = Ess::Alg(DigestAlgorithm::Sha512);
+}
+
+#[given("the timestamp has a non-critical extension")]
+fn tst_ext(w: &mut TrustWorld) {
+    w.token().extension = true;
+}
+
+#[given("the timestamp has a critical extension")]
+fn tst_critical(w: &mut TrustWorld) {
+    w.token().critical_extension = true;
+}
+
+#[given("the timestamp's time has a fraction of a second")]
+fn fraction(w: &mut TrustWorld) {
+    w.token().gen_time = generalized_time(SIGNED_AT, "25");
+}
+
+#[given(expr = "the timestamp is {int} seconds after now")]
+fn future(w: &mut TrustWorld, n: u64) {
+    w.token().gen_time = generalized_time(NOW + n, "");
+}
+
+#[given("the trust policy doesn't require timestamps")]
+fn no_ts_required(w: &mut TrustWorld) {
+    w.policy.set_timestamp_required(false);
+}
+
+#[given("the signature has no timestamp")]
+fn no_ts(w: &mut TrustWorld) {
+    w.no_timestamp = true;
+}
+
+#[given("the trust policy accepts only the test TSA policy")]
+fn tsa_policy_ok(w: &mut TrustWorld) {
+    w.policy.accept_tsa_policy(oid(TSA_POLICY));
+}
+
+#[given(expr = "the trust policy accepts only TSA policy {string}")]
+fn tsa_policy_other(w: &mut TrustWorld, p: String) {
+    w.policy.accept_tsa_policy(oid(&p));
+}
+
+#[given("the timestamp is over another signature")]
+fn other_imprint(w: &mut TrustWorld) {
+    w.token().imprint = Some(DigestAlgorithm::Sha512.digest(b"another signature"));
+}
+
+#[given("the timestamp's signature is damaged")]
+fn ts_bad_sig(w: &mut TrustWorld) {
+    w.token().bad_signature = true;
+}
+
+#[given("the signer's certificate starts 10 seconds before the signing time")]
+fn starts_close(w: &mut TrustWorld) {
+    w.signer.0.not_before = SIGNED_AT - 10;
+}
+
+#[given("the timestamp's accuracy is 60 seconds")]
+fn accuracy(w: &mut TrustWorld) {
+    w.token().accuracy = Some(vec![0x02, 0x01, 60]);
+}
+
+#[given("the timestamp's message imprint is made with SHA-256")]
+fn imprint_256(w: &mut TrustWorld) {
+    w.token().imprint_alg = DigestAlgorithm::Sha256;
+}
+
+#[given("the timestamp's attributes are digested with SHA-256")]
+fn attrs_256(w: &mut TrustWorld) {
+    w.token().digest_alg = DigestAlgorithm::Sha256;
+}
+
+#[given("the timestamp's SignedData lists another digest")]
+fn digest_unlisted(w: &mut TrustWorld) {
+    w.token().list_digest = false;
+}
+
+#[given("the timestamp's TSTInfo is version 2")]
+fn tst_v2(w: &mut TrustWorld) {
+    w.token().tst_version = 2;
+}
+
+#[given("the timestamp's SignedData is version 1")]
+fn sd_v1(w: &mut TrustWorld) {
+    w.token().sd_version = 1;
+}
+
+#[given("the timestamp has two signers")]
+fn two_signers(w: &mut TrustWorld) {
+    w.token().signers = 2;
+}
+
+#[given("the timestamp's content-type attribute isn't TSTInfo")]
+fn wrong_ct(w: &mut TrustWorld) {
+    w.token().content_type = oid("1.2.840.113549.1.7.1");
+}
+
+#[given("the timestamp's message-digest attribute is wrong")]
+fn wrong_md(w: &mut TrustWorld) {
+    w.token().message_digest = Some(vec![0; 64]);
+}
+
+#[given("the timestamp's signing-certificate-v2 names another certificate")]
+fn ess_wrong(w: &mut TrustWorld) {
+    w.token().ess = Ess::Wrong;
+}
+
+#[given("the timestamp has no signing-certificate-v2")]
+fn ess_absent(w: &mut TrustWorld) {
+    w.token().ess = Ess::Absent;
+}
+
+#[given("the timestamp's signing-certificate-v2 writes out SHA-256")]
+fn ess_explicit(w: &mut TrustWorld) {
+    w.token().ess = Ess::Sha256Explicit;
+}
+
+#[given("the timestamp has its content-type attribute twice")]
+fn dup_attr(w: &mut TrustWorld) {
+    w.token().duplicate_attr = true;
+}
+
+#[given("the timestamp's message-digest attribute has two values")]
+fn two_values(w: &mut TrustWorld) {
+    w.token().two_values = true;
+}
+
+#[given("the timestamp's signed attributes are out of DER order")]
+fn unsorted(w: &mut TrustWorld) {
+    w.token().unsorted_attrs = true;
+}
+
+#[given("the timestamp isn't a ContentInfo")]
+fn not_a_token(w: &mut TrustWorld) {
+    w.not_a_token = true;
+}
+
+#[given(expr = "a signature may carry at most {int} timestamp")]
+fn max_ts(w: &mut TrustWorld, n: usize) {
+    w.limits.max_timestamps = n;
+}
+
+#[given("the signature carries two timestamps")]
+fn two_ts(w: &mut TrustWorld) {
+    w.two_timestamps = true;
+}
+
+#[given(expr = "a timestamp may carry at most {int} certificate")]
+fn max_token_certs(w: &mut TrustWorld, n: usize) {
+    w.limits.max_token_certificates = n;
+}
+
+#[given("the timestamp carries no certificates")]
+fn no_token_certs(w: &mut TrustWorld) {
+    w.token().certs = Some(Vec::new());
+}
+
+#[given("no root anchors timestamp authorities")]
+fn no_tsa_roots(w: &mut TrustWorld) {
+    w.no_tsa_roots = true;
+}
+
+#[given("the timestamp comes from the authority under the main root")]
+fn main_tsa(w: &mut TrustWorld) {
+    w.token().root = 0;
+}
+
+#[given("the timestamp authority's certificate expired before now")]
+fn tsa_expired(w: &mut TrustWorld) {
+    w.tsa().not_after = NOW - 1;
+}
+
+#[given(expr = "the timestamp authority's extended key usage is only {string}")]
+fn tsa_eku(w: &mut TrustWorld, p: String) {
+    w.tsa().eku = Some((true, vec![oid(&p)]));
+}
+
+#[given("the timestamp authority's extended key usage isn't critical")]
+fn tsa_eku_not_critical(w: &mut TrustWorld) {
+    if let Some(e) = &mut w.tsa().eku {
+        e.0 = false;
+    }
+}
+
+#[given("the timestamp authority's certificate is a CA certificate")]
+fn tsa_is_ca(w: &mut TrustWorld) {
+    w.tsa().basic = Some((true, true, None));
+}
+
+#[given("the timestamp authority's key usage also allows signing certificates")]
+fn tsa_ku(w: &mut TrustWorld) {
+    w.tsa().key_usage = Some(vec![KeyUsages::DigitalSignature, KeyUsages::KeyCertSign]);
+}
+
+#[given("the timestamp authority's CA lists only plugin signing")]
+fn tsa_issuing_eku(w: &mut TrustWorld) {
+    w.tsa_issuing_eku = true;
+}
+
+#[given("the timestamp authority's CA has no extended key usage")]
+fn tsa_ca_no_eku(w: &mut TrustWorld) {
+    w.tsa_ca_no_eku = true;
+}
+
+#[given("the timestamp authority is issued by the plugin issuing CA")]
+fn tsa_by_issuing(w: &mut TrustWorld) {
+    w.tsa_by_issuing = true;
+}
+
+#[given("the timestamp authority's certificate has pluginArcs")]
+fn tsa_arcs(w: &mut TrustWorld) {
+    w.tsa().arcs = Some((true, vec![PluginArc::Subtree(oid(TEST_PLUGIN))]));
+}
+
+#[given("the timestamp authority's certificate starts after the signing time")]
+fn tsa_not_yet(w: &mut TrustWorld) {
+    w.tsa().not_before = SIGNED_AT + 1;
+}
+
+#[given("the timestamp carries its authority's certificate twice")]
+fn tsa_twice(w: &mut TrustWorld) {
+    w.tsa_twice = true;
+}
+
+// CRLs
+
+fn days(n: u64, side: &str) -> u64 {
+    if side == "before" {
+        SIGNED_AT - n * DAY
+    } else {
+        SIGNED_AT + n * DAY
+    }
+}
+
+#[given(
+    regex = r"^the issuing CA revoked the signer's certificate (\d+) days? (before|after) the signing time$"
+)]
+fn revoked_signer(w: &mut TrustWorld, n: u64, side: String) {
+    let r = Revoked::of(&w.signer.0, days(n, &side));
+    w.issuing_crl(vec![r]);
+}
+
+#[given("the issuing CA revoked the signer's key as compromised from 1 day after the signing time")]
+fn compromised_from(w: &mut TrustWorld) {
+    let mut r = Revoked::of(&w.signer.0, SIGNED_AT + DAY);
+    r.reason = Some(1);
+    r.invalidity = Some(SIGNED_AT + DAY);
+    w.issuing_crl(vec![r]);
+}
+
+#[given("the issuing CA revoked the signer's key as compromised 1 day after the signing time")]
+fn compromised(w: &mut TrustWorld) {
+    let mut r = Revoked::of(&w.signer.0, SIGNED_AT + DAY);
+    r.reason = Some(1);
+    w.issuing_crl(vec![r]);
+}
+
+#[given(
+    "the issuing CA revoked the signer's certificate 1 day after the signing time, invalid from 1 day before it"
+)]
+fn invalid_before(w: &mut TrustWorld) {
+    let mut r = Revoked::of(&w.signer.0, SIGNED_AT + DAY);
+    r.reason = Some(4);
+    r.invalidity = Some(SIGNED_AT - DAY);
+    w.issuing_crl(vec![r]);
+}
+
+#[given("the main root revoked the issuing CA 1 day before the signing time")]
+fn root_revoked_issuing(w: &mut TrustWorld) {
+    let mut crl = CrlSpec::new(ROOT_CN[0]);
+    crl.number = Some(vec![2]);
+    crl.revoked = vec![Revoked {
+        serial: serial_for(&issuing(0).cn),
+        date: SIGNED_AT - DAY,
+        reason: None,
+        invalidity: None,
+        extra: Vec::new(),
+    }];
+    w.extra_crls.push(crl.issue(&roots()[0].key));
+}
+
+#[given(
+    "Lysis is given a CRL in which the issuing CA revoked the signer's certificate 1 day before the signing time"
+)]
+fn given_crl(w: &mut TrustWorld) {
+    w.issuing_crl(vec![Revoked::of(&w.signer.0, SIGNED_AT - DAY)]);
+    let crl = w.extra_crls.pop().unwrap();
+    w.store_crls.push(crl);
+}
+
+#[given("the issuing CA's CRL number 3 revokes nothing")]
+fn crl_3(w: &mut TrustWorld) {
+    let i = w.root;
+    let mut crl = CrlSpec::new(&issuing(i).cn);
+    crl.number = Some(vec![3]);
+    w.extra_crls.push(crl.issue(&issuing(i).key));
+}
+
+#[given("the TSA CA revoked the timestamp authority's certificate 1 day after the signing time")]
+fn revoked_tsa(w: &mut TrustWorld) {
+    let i = w.root;
+    let r = Revoked::of(&tsa_spec(i), SIGNED_AT + DAY);
+    assert_eq!(r.serial, serial_for(&tsa(i).cn));
+    let mut crl = CrlSpec::new(&tsa_ca(i).cn);
+    crl.number = Some(vec![2]);
+    crl.revoked = vec![r];
+    w.extra_crls.push(crl.issue(&tsa_ca(i).key));
+}
+
+#[given("the issuing CA's newest CRL keeps only certificates that expired after it was issued")]
+fn keeps_later(w: &mut TrustWorld) {
+    let i = w.root;
+    let mut crl = CrlSpec::new(&issuing(i).cn);
+    crl.number = Some(vec![2]);
+    crl.expired_certs_on_crl = true;
+    crl.keeps_expired_from = NOW - DAY;
+    w.extra_crls.push(crl.issue(&issuing(i).key));
+}
+
+#[given(
+    "the issuing CA's CRL number 2, issued 8 days after the signing time, revokes the signer's certificate from 1 day before it"
+)]
+fn older_revocation(w: &mut TrustWorld) {
+    let i = w.root;
+    let mut crl = CrlSpec::new(&issuing(i).cn);
+    crl.number = Some(vec![2]);
+    crl.this_update = SIGNED_AT + 8 * DAY;
+    crl.revoked = vec![Revoked::of(&w.signer.0, SIGNED_AT - DAY)];
+    w.extra_crls.push(crl.issue(&issuing(i).key));
+}
+
+#[given(
+    "the issuing CA's CRL number 1 revokes the signer's certificate from 1 day before the signing time"
+)]
+fn same_number(w: &mut TrustWorld) {
+    let i = w.root;
+    let mut crl = CrlSpec::new(&issuing(i).cn);
+    crl.revoked = vec![Revoked::of(&w.signer.0, SIGNED_AT - DAY)];
+    w.extra_crls.push(crl.issue(&issuing(i).key));
+}
+
+#[given("the manifest bundles no CRLs")]
+fn no_crls(w: &mut TrustWorld) {
+    w.drop_crls = true;
+}
+
+#[given("the trust policy doesn't require CRLs")]
+fn no_crl_required(w: &mut TrustWorld) {
+    w.policy.set_crl_required(false);
+}
+
+#[given("the signer's certificate expired 2 days before now")]
+fn expired_2(w: &mut TrustWorld) {
+    w.signer.0.not_after = NOW - 2 * DAY;
+}
+
+#[given("the issuing CA's newest CRL keeps expired certificates")]
+fn keeps_expired(w: &mut TrustWorld) {
+    let i = w.root;
+    let mut crl = CrlSpec::new(&issuing(i).cn);
+    crl.number = Some(vec![2]);
+    crl.expired_certs_on_crl = true;
+    w.extra_crls.push(crl.issue(&issuing(i).key));
+}
+
+#[given("the issuing CA's only CRL was issued 1 day after the signing time")]
+fn crl_too_soon(w: &mut TrustWorld) {
+    let mut crl = CrlSpec::new(&issuing(w.root).cn);
+    crl.this_update = SIGNED_AT + DAY;
+    w.only_issuing_crl(&crl);
+}
+
+#[given("the CRL grace period is 1 hour")]
+fn grace(w: &mut TrustWorld) {
+    w.policy.set_crl_grace(3600);
+}
+
+#[given("the issuing CA's only CRL has a damaged signature")]
+fn crl_bad_sig(w: &mut TrustWorld) {
+    let mut crl = CrlSpec::new(&issuing(w.root).cn);
+    crl.bad_signature = true;
+    w.only_issuing_crl(&crl);
+}
+
+#[given("the issuing CA's only CRL expired 1 day before now")]
+fn crl_expired(w: &mut TrustWorld) {
+    let mut crl = CrlSpec::new(&issuing(w.root).cn);
+    crl.this_update = NOW - 31 * DAY;
+    crl.next_update = Some(NOW - DAY);
+    w.only_issuing_crl(&crl);
+}
+
+#[given("the issuing CA's only CRL has no next update")]
+fn crl_no_next(w: &mut TrustWorld) {
+    let mut crl = CrlSpec::new(&issuing(w.root).cn);
+    crl.next_update = None;
+    w.only_issuing_crl(&crl);
+}
+
+#[given(expr = "at most {int} CRLs are considered")]
+fn max_crls(w: &mut TrustWorld, n: usize) {
+    w.limits.max_crls = n;
+}
+
+fn bundle_crl(w: &mut TrustWorld, change: impl FnOnce(&mut CrlSpec)) {
+    let i = w.root;
+    let mut crl = CrlSpec::new(&issuing(i).cn);
+    crl.number = Some(vec![2]);
+    change(&mut crl);
+    w.extra_crls.push(crl.issue(&issuing(i).key));
+}
+
+#[given("the manifest bundles a delta CRL")]
+fn delta(w: &mut TrustWorld) {
+    bundle_crl(w, |c| {
+        c.extra.push(ext("2.5.29.27", true, &[0x02, 0x01, 0x01]))
+    });
+}
+
+#[given("the manifest bundles a CRL with an issuing distribution point")]
+fn idp(w: &mut TrustWorld) {
+    bundle_crl(w, |c| c.extra.push(ext("2.5.29.28", true, &[0x30, 0x00])));
+}
+
+#[given("the manifest bundles a CRL with an entry for another issuer")]
+fn indirect(w: &mut TrustWorld) {
+    let mut r = Revoked::of(&w.signer.0, SIGNED_AT + DAY);
+    r.extra.push(ext("2.5.29.29", true, &[0x30, 0x00]));
+    bundle_crl(w, |c| c.revoked.push(r));
+}
+
+#[given("the manifest bundles a CRL without a number")]
+fn no_number(w: &mut TrustWorld) {
+    bundle_crl(w, |c| c.number = None);
+}
+
+#[given("the manifest bundles a version 1 CRL")]
+fn crl_v1(w: &mut TrustWorld) {
+    bundle_crl(w, |c| c.version = None);
+}
+
+#[given("the manifest bundles a CRL with an unknown critical extension")]
+fn crl_unknown(w: &mut TrustWorld) {
+    bundle_crl(w, |c| c.extra.push(ext("1.2.3.4", true, &[0x05, 0x00])));
+}
+
+#[given("the manifest bundles a CRL with an entry with an unknown critical extension")]
+fn entry_unknown(w: &mut TrustWorld) {
+    let mut r = Revoked::of(&w.signer.0, SIGNED_AT + DAY);
+    r.extra.push(ext("1.2.3.4", true, &[0x05, 0x00]));
+    bundle_crl(w, |c| c.revoked.push(r));
+}
+
+#[given("the manifest bundles a CRL whose outer algorithm is SLH-DSA-SHA2-256s")]
+fn crl_outer(w: &mut TrustWorld) {
+    bundle_crl(w, |c| {
+        c.outer_alg = Some(SignatureAlgorithm::SlhDsaSha2_256s.identifier());
+    });
+}
+
+#[given("the manifest bundles something that isn't a CRL")]
+fn not_a_crl(w: &mut TrustWorld) {
+    w.not_a_crl = true;
+}
+
+#[given(
+    "the issuing CA's only CRL, issued 1 day after the signing time, revokes the signer's certificate from 1 day before it"
+)]
+fn stale_revocation(w: &mut TrustWorld) {
+    let mut crl = CrlSpec::new(&issuing(w.root).cn);
+    crl.this_update = SIGNED_AT + DAY;
+    crl.revoked = vec![Revoked::of(&w.signer.0, SIGNED_AT - DAY)];
+    w.only_issuing_crl(&crl);
+}
+
+#[given("the issuing CA's CRL number 2, issued 8 days after the signing time, revokes nothing")]
+fn covering_empty(w: &mut TrustWorld) {
+    let i = w.root;
+    let mut crl = CrlSpec::new(&issuing(i).cn);
+    crl.number = Some(vec![2]);
+    crl.this_update = SIGNED_AT + 8 * DAY;
+    w.extra_crls.push(crl.issue(&issuing(i).key));
+}
+
+#[given(
+    "the issuing CA's CRL number 3, issued after the signer expired, revokes its key as compromised"
+)]
+fn compromised_after_expiry(w: &mut TrustWorld) {
+    let i = w.root;
+    let mut crl = CrlSpec::new(&issuing(i).cn);
+    crl.number = Some(vec![3]);
+    let mut r = Revoked::of(&w.signer.0, NOW - DAY);
+    r.reason = Some(1);
+    crl.revoked = vec![r];
+    w.extra_crls.push(crl.issue(&issuing(i).key));
 }

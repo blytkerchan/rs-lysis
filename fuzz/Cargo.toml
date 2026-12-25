@@ -104,3 +104,16 @@ path = "fuzz_targets/plugin_manifest.rs"
 test = false
 doc = false
 bench = false
+
+# The seed tests sign with SLH-DSA, which is slow unoptimised.
+[profile.dev.package.lysis-testkit]
+opt-level = 3
+
+[profile.dev.package.slh-dsa]
+opt-level = 3
+
+[profile.dev.package.sha2]
+opt-level = 3
+
+[profile.dev.package.ml-dsa]
+opt-level = 3
