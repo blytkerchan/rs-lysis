@@ -13,12 +13,13 @@
 //!
 //! It also starts a plugin's checked copy ([`Program`]) and holds it in the
 //! sandbox ([`command`]): on Linux, between fork and exec, which needs
-//! `unsafe` too and stays in the `exec` module.
+//! `unsafe` too and stays in the `exec` module; on Windows, with
+//! `CreateProcessW`'s attribute list (an AppContainer, a job object and
+//! only the three pipes), in the `winproc` module.
 
 #![cfg_attr(coverage_nightly, feature(coverage_attribute))]
 
 use std::io;
-use std::process::Child;
 use std::time::Duration;
 
 #[forbid(unsafe_code)]
@@ -35,11 +36,43 @@ pub use unix::{Pipes, spawn};
 mod exec;
 #[cfg(unix)]
 pub use exec::command;
+/// A started child: on Unix, the standard library's.
+#[cfg(unix)]
+pub use std::process::{Child, Command};
+
+#[cfg(any(windows, test))]
+#[forbid(unsafe_code)]
+mod profile_name;
 
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub use windows::{Pipes, command, spawn};
+mod winproc;
+#[cfg(windows)]
+pub use windows::{Pipes, spawn};
+#[cfg(windows)]
+pub use winproc::{Child, Command, PROFILE, command};
+
+/// Remove what Lysis's sandbox left on the system, if anything: on
+/// Windows, the shared AppContainer profile (`Vlinder.Lysis.Plugin`) an
+/// earlier build made, and every per-start profile whose run of Lysis is
+/// gone (killed before it could remove its own; each run's first
+/// sandboxed start also sweeps them, once, so a long-lived host calls this
+/// to sweep again). A profile whose run still goes on, or can't be told,
+/// is kept. Elsewhere there is nothing.
+///
+/// # Errors
+/// When there is something and it can't be removed.
+pub fn remove_sandbox_profile() -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        winproc::remove_profile()
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(())
+    }
+}
 
 /// How a plugin is held when it starts.
 #[derive(Clone, Copy, Debug)]
@@ -58,14 +91,19 @@ pub struct Sandbox {
     pub landlock: bool,
 }
 
-/// Whether Lysis has a plugin sandbox on this system.
+/// Whether Lysis has a plugin sandbox on this system: Linux (on x86-64,
+/// AArch64 and RISC-V 64) and Windows.
 #[must_use]
 pub const fn sandbox_available() -> bool {
     #[cfg(target_os = "linux")]
     {
         exec::sandbox_available()
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        true
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
     {
         false
     }

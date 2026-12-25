@@ -7,9 +7,9 @@
 //! ready. No thread owns a pipe, or anything else. `lysis-spawn` does the
 //! waiting, one way per platform.
 
+use lysis_spawn::{Child, Command};
 use std::collections::VecDeque;
 use std::io;
-use std::process::{Child, Command};
 use std::sync::Arc;
 use std::time::Duration;
 

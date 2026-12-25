@@ -229,6 +229,13 @@ impl Program {
         std::os::fd::AsFd::as_fd(&self.fd)
     }
 
+    /// The folder the copy is in, which holds nothing else.
+    #[cfg(not(target_os = "linux"))]
+    #[must_use]
+    pub fn folder(&self) -> &std::path::Path {
+        &self.folder
+    }
+
     /// Where the copy is.
     #[cfg(not(target_os = "linux"))]
     #[must_use]

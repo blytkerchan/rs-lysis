@@ -15,7 +15,9 @@ The workspace forbids `unsafe`, except in these named crates:
 - `crates/lysis-spawn`, the plugin host's loop over a plugin's pipes and
   the plugin sandbox. Its Windows module needs overlapped I/O, and its
   `exec` module runs between fork and exec on Unix (closing inherited
-  descriptors and, on Linux, seccomp, Landlock and `execveat`); its test
+  descriptors and, on Linux, seccomp, Landlock and `execveat`), and its
+  `winproc` module starts a plugin on Windows with `CreateProcessW` (an
+  AppContainer, a job object and a handle list); its test
   probe, `lysis-sandbox-probe`, makes raw system calls. Its `unix` and
   `program` modules forbid `unsafe`.
 

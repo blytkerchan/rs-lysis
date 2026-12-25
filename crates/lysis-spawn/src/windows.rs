@@ -13,11 +13,11 @@
 
 #![deny(unsafe_op_in_unsafe_fn, clippy::undocumented_unsafe_blocks)]
 
+use crate::winproc::{Child, Command};
 use std::io;
 use std::os::windows::io::{
     AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle, RawHandle,
 };
-use std::process::{Child, Command, Stdio};
 use std::ptr;
 use std::time::Duration;
 
@@ -138,7 +138,7 @@ fn nt(status: NTSTATUS) -> io::Result<()> {
 
 /// Make a pipe for a child: the host's end, going `direction`, with a
 /// buffer of `size` octets for each read or write, and the child's end, for
-/// `std::process::Stdio::from` (which makes an inheritable copy of it).
+/// `winproc::start` (which makes an inheritable copy of it for the start).
 ///
 /// # Errors
 /// When the system can't make the pipe or its event.
@@ -210,7 +210,7 @@ pub(crate) fn pipe(direction: Direction, size: usize) -> io::Result<(AsyncPipe, 
     })?;
     let ours = owned(raw)?;
     // The child's end, opened from the host's handle; synchronous, not
-    // inheritable (`Stdio::from` makes the inheritable copy).
+    // inheritable (`winproc::start` makes the inheritable copy).
     attrs.RootDirectory = ours.as_raw_handle() as HANDLE;
     let mut raw = ptr::null_mut();
     // SAFETY: as above.
@@ -453,17 +453,14 @@ pub struct Pipes {
 ///
 /// # Errors
 /// When the pipes can't be made or the child started.
-pub fn spawn(mut cmd: Command) -> io::Result<(Child, Pipes)> {
+pub fn spawn(cmd: Command) -> io::Result<(Child, Pipes)> {
     let (stdin, theirs_in) = pipe(Direction::Write, CHUNK)?;
     let (stdout, theirs_out) = pipe(Direction::Read, CHUNK)?;
     let (stderr, theirs_err) = pipe(Direction::Read, CHUNK)?;
-    cmd.stdin(Stdio::from(theirs_in))
-        .stdout(Stdio::from(theirs_out))
-        .stderr(Stdio::from(theirs_err));
-    let child = cmd.spawn()?;
-    // The command holds the child's ends; drop them, so the host sees the end
-    // of a pipe when the child closes it.
-    drop(cmd);
+    let child = crate::winproc::start(cmd, [&theirs_in, &theirs_out, &theirs_err])?;
+    // Drop the child's ends here, so the host sees the end of a pipe when
+    // the child closes it.
+    drop((theirs_in, theirs_out, theirs_err));
     Ok((
         child,
         Pipes {
@@ -472,28 +469,6 @@ pub fn spawn(mut cmd: Command) -> io::Result<(Child, Pipes)> {
             stderr,
         },
     ))
-}
-
-/// The command that starts the checked copy `program` with `args` and only
-/// `env`.
-///
-/// # Errors
-/// When sandboxed: Lysis has no sandbox on Windows yet.
-pub fn command(
-    program: &crate::Program,
-    args: &[&std::ffi::OsStr],
-    env: &[(&std::ffi::OsStr, &std::ffi::OsStr)],
-    sandbox: crate::Sandbox,
-) -> io::Result<Command> {
-    if sandbox.enabled {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "Lysis has no sandbox for plugins on this system; the config file can turn it off for a plugin it trusts",
-        ));
-    }
-    let mut cmd = Command::new(program.path());
-    cmd.args(args).env_clear().envs(env.iter().copied());
-    Ok(cmd)
 }
 
 /// Whether `child` has exited, without waiting.
@@ -551,7 +526,6 @@ impl Pipes {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::windows::process::CommandExt;
     use std::time::Instant;
 
     fn cmd(script: &str) -> Command {

@@ -7,10 +7,10 @@
 //! On a timeout or a protocol error the host kills the plugin's process
 //! group, and closes its pipes when the plugin object is dropped.
 
+use lysis_spawn::Child;
 use std::ffi::OsStr;
 use std::io::Read;
 use std::path::Path;
-use std::process::Child;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -36,8 +36,9 @@ const EXIT_POLL: Duration = Duration::from_millis(5);
 /// limits" in `docs/design.md`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PluginLimits {
-    /// `plugin-max-memory`: the plugin's address space, in octets, from its
-    /// first instruction. Set on Linux only, so far.
+    /// `plugin-max-memory`: the plugin's memory, in octets, from its first
+    /// instruction: its address space on Linux, its job's memory on
+    /// Windows; none elsewhere, so far.
     pub max_memory: u64,
     /// `plugin-time-per-mib`: the time a request may take for each MiB, or
     /// part, of its input and the output received so far.
@@ -49,8 +50,8 @@ pub struct PluginLimits {
     pub exit_grace: Duration,
     /// Whether the plugin runs in the sandbox (no files, no network, no
     /// processes): on unless the config file's `plugin-sandbox-off` names
-    /// it. Where Lysis has no sandbox (so far, every system but Linux), a
-    /// plugin runs only with this off.
+    /// it. Where Lysis has no sandbox (so far, every system but Linux and
+    /// Windows), a plugin runs only with this off.
     pub sandbox: bool,
 }
 
@@ -311,8 +312,9 @@ impl Plugin {
             max_memory: limits.max_memory,
             landlock: true,
         };
-        let mut cmd = lysis_spawn::command(&program, args, &env, sandbox)?;
-        cmd.current_dir(path.parent().unwrap_or(path));
+        #[cfg_attr(windows, allow(unused_mut))]
+        let mut cmd =
+            lysis_spawn::command(&program, args, &env, path.parent().unwrap_or(path), sandbox)?;
         #[cfg(unix)]
         std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
         let (child, pipes) = Pipes::spawn(cmd, limits.max_stderr)?;

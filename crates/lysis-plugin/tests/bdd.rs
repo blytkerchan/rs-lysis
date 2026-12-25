@@ -49,7 +49,7 @@ struct HostWorld {
 }
 
 /// Whether Lysis has a plugin sandbox on this system.
-const HAS_SANDBOX: bool = cfg!(target_os = "linux");
+const HAS_SANDBOX: bool = cfg!(any(target_os = "linux", windows));
 
 fn oid(s: &str) -> ObjectIdentifier {
     ObjectIdentifier::new(s).expect("oid")
@@ -119,8 +119,39 @@ fn install(dir: &Path, name: &str, make: impl FnOnce(&mut PluginManifest) -> Vec
     )
 }
 
+/// A folder of the user's own, holding `secret.txt`, for the probes to
+/// try: made once per run.
+fn probe_folder() -> &'static Path {
+    static FOLDER: OnceLock<tempfile::TempDir> = OnceLock::new();
+    FOLDER
+        .get_or_init(|| {
+            let dir = tempfile::tempdir().expect("temp dir");
+            std::fs::write(dir.path().join("secret.txt"), "secret").expect("write");
+            dir
+        })
+        .path()
+}
+
+/// Where the test listens on loopback for the probes, for the whole run.
+fn listener() -> &'static str {
+    static LISTENER: OnceLock<(std::net::TcpListener, String)> = OnceLock::new();
+    &LISTENER
+        .get_or_init(|| {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").expect("listen");
+            let at = l.local_addr().expect("address").to_string();
+            (l, at)
+        })
+        .1
+}
+
 fn start(w: &HostWorld, mode: &str) -> lysis_plugin::Result<Plugin> {
-    Plugin::start(installed(), &[OsStr::new(mode)], limits(w))
+    let folder = probe_folder().as_os_str();
+    let args: &[&OsStr] = if mode.starts_with("probe-") {
+        &[OsStr::new(mode), folder, OsStr::new(listener())]
+    } else {
+        &[OsStr::new(mode)]
+    };
+    Plugin::start(installed(), args, limits(w))
 }
 
 fn plugin(w: &mut HostWorld) -> &mut Plugin {
@@ -176,10 +207,9 @@ fn inherited_fd(_: &mut HostWorld) {
     rustix::io::fcntl_setfd(f, rustix::io::FdFlags::empty()).expect("clear close-on-exec");
 }
 
-#[then(expr = "the plugin's folder holds no file {string}")]
+#[then(expr = "the probe folder holds no file {string}")]
 fn no_file(_: &mut HostWorld, name: String) {
-    let folder = installed().program().parent().expect("folder");
-    assert!(!folder.join(name).exists());
+    assert!(!probe_folder().join(name).exists());
 }
 
 #[given("the plugin time limit is too large to count")]
@@ -349,6 +379,22 @@ fn declined(w: &mut HostWorld) {
 #[then(expr = "the plugin speaks interface version {int}")]
 fn speaks(w: &mut HostWorld, v: u64) {
     assert_eq!(plugin(w).hello().version, v);
+}
+
+/// On Windows an AppContainer's start sets its own `LOCALAPPDATA`, `TEMP`
+/// and `TMP` (folders of its own); Linux's sandbox sets nothing.
+#[then("the plugin's environment holds only what its sandbox sets")]
+fn sandbox_env(w: &mut HostWorld) {
+    let allowed: &[&str] = if cfg!(windows) && HAS_SANDBOX {
+        &["LOCALAPPDATA", "TEMP", "TMP"]
+    } else {
+        &[]
+    };
+    let said = plugin(w).hello().implementation.clone();
+    let names = said.strip_prefix("env ").expect("env");
+    for n in names.split(',').filter(|n| !n.is_empty()) {
+        assert!(allowed.contains(&n), "{n} in {said}");
+    }
 }
 
 #[then(expr = "the plugin's impl is {string}")]
@@ -725,6 +771,7 @@ async fn main() {
             (cfg!(target_os = "linux") || !sc.tags.iter().any(|t| t == "linux"))
                 && (cfg!(unix) || !sc.tags.iter().any(|t| t == "unix"))
                 && (!HAS_SANDBOX || !sc.tags.iter().any(|t| t == "no-sandbox"))
+                && (HAS_SANDBOX || !sc.tags.iter().any(|t| t == "sandbox"))
         })
         .await;
 }

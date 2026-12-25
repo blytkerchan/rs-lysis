@@ -191,20 +191,42 @@ fn misbehave(mode: &str, i: &mut dyn Read, o: &mut dyn Write) {
 
 /// Try what a sandbox forbids, as `mode` names it, before the hello:
 /// "allowed" or "denied" ("refused" or not for memory; "none" or a count
-/// for descriptors).
-fn probe(mode: &str) -> String {
+/// for descriptors). The files it tries are in `folder`, one of the user's
+/// own that the test made, holding `secret.txt`; `listener` is where the
+/// test listens on loopback.
+fn probe(mode: &str, folder: &std::path::Path, listener: &str) -> String {
     use std::fs;
     let ok = |r: bool| if r { "allowed" } else { "denied" };
     let result = match mode {
-        "probe-read" => ok(fs::File::open("/etc/passwd").is_ok()).to_owned(),
-        "probe-list" => ok(fs::read_dir(".").is_ok()).to_owned(),
-        "probe-write" => ok(fs::File::create("probe.txt").is_ok()).to_owned(),
+        "probe-read" => ok(fs::File::open(folder.join("secret.txt")).is_ok()).to_owned(),
+        "probe-list" => ok(fs::read_dir(folder).is_ok()).to_owned(),
+        "probe-write" => ok(fs::File::create(folder.join("probe.txt")).is_ok()).to_owned(),
         "probe-socket" => ok(std::net::UdpSocket::bind("127.0.0.1:0").is_ok()).to_owned(),
-        "probe-spawn" => ok(std::process::Command::new("/bin/sh")
-            .args(["-c", "exit 0"])
-            .stdin(std::process::Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success()))
+        "probe-connect" => ok(std::net::TcpStream::connect_timeout(
+            &listener.parse().expect("address"),
+            Duration::from_secs(2),
+        )
+        .is_ok())
+        .to_owned(),
+        // Its own temporary folder (on Windows, its AppContainer's).
+        "probe-temp" => {
+            let path = std::env::temp_dir().join(format!("lysis-probe-{}", std::process::id()));
+            let made = fs::File::create(&path).is_ok();
+            let _ = fs::remove_file(&path);
+            ok(made).to_owned()
+        }
+        "probe-spawn" => ok(if cfg!(windows) {
+            std::process::Command::new("cmd.exe")
+                .args(["/D", "/C", "exit 0"])
+                .stdin(std::process::Stdio::null())
+                .status()
+        } else {
+            std::process::Command::new("/bin/sh")
+                .args(["-c", "exit 0"])
+                .stdin(std::process::Stdio::null())
+                .status()
+        }
+        .is_ok_and(|s| s.success()))
         .to_owned(),
         // Listing opens one descriptor, the lowest free: 3 when the plugin
         // has only its pipes.
@@ -284,20 +306,27 @@ fn main() {
     let h = good_hello();
     match mode.as_str() {
         "good" | "env" | "stay" | "bad-exit" | "fork" | "probe-read" | "probe-list"
-        | "probe-write" | "probe-socket" | "probe-spawn" | "probe-fds" | "probe-alloc" => {
+        | "probe-write" | "probe-socket" | "probe-spawn" | "probe-fds" | "probe-alloc"
+        | "probe-connect" | "probe-temp" => {
             let implementation = if mode.starts_with("probe-") {
-                probe(&mode)
+                let folder = std::env::args_os().nth(2).unwrap_or_default();
+                let listener = std::env::args().nth(3).unwrap_or_default();
+                probe(&mode, std::path::Path::new(&folder), &listener)
             } else if mode == "fork" {
                 format!("child {}", spawn_self("sleep", false, false))
             } else if mode == "env" {
-                let n = std::env::vars_os()
-                    .filter(|(k, _)| {
+                let mut names: Vec<String> = std::env::vars_os()
+                    .map(|(k, _)| k.to_string_lossy().into_owned())
+                    .filter(|k| {
                         // Coverage's own: the host passes the first under
                         // coverage only, and the profiler sets the second.
-                        !k.to_string_lossy().contains("LLVM_PROFILE")
+                        !k.contains("LLVM_PROFILE")
                     })
-                    .count();
-                format!("env {n}")
+                    .collect();
+                names.sort();
+                let mut said = format!("env {}", names.join(","));
+                said.truncate(120);
+                said
             } else {
                 h.implementation
             };
