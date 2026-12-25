@@ -223,3 +223,62 @@ Feature: Plugin steps in the format
     And the reader's plugin stream limit is 1024 octets
     Then extracting "big.bin" fails, saying "max-plugin-stream"
     And the plugins were asked nothing
+
+  Scenario: With plugins, a file that needs none is read as before
+    Given a crafted archive
+    And its table lists the plugin step "1.3.6.1.4.1.49974.1.0.1.2.2.1.1" in format 1 by "lysis-openzl 0.1.0"
+    And its "a.txt" is a blob made by plugin step 0
+    And its "b.txt" is a stored blob holding "plain"
+    And the reader has plugins that undo every step faithfully
+    Then extracting "b.txt" gives "plain"
+    And the plugins were asked nothing
+
+  Scenario: With plugins, a plugin codec's blob must still not name an implementation
+    Given a crafted archive
+    And its table lists the plugin step "1.3.6.1.4.1.49974.1.0.1.2.2.1.1" in format 1 by "lysis-openzl 0.1.0"
+    And its "a.txt" is a blob made by plugin step 0 that also names an implementation
+    And the reader has plugins that undo every step faithfully
+    Then extracting "a.txt" fails, saying "names an implementation"
+    And the plugins were asked nothing
+
+  Scenario: With plugins, a built-in prep step this version lacks is still refused
+    Given a crafted archive
+    And its table lists the plugin step "1.3.6.1.4.1.49974.1.0.1.2.2.1.1" in format 1 by "lysis-openzl 0.1.0"
+    And its "a.txt" is a blob made by plugin step 0
+    And that content is also prepped by the built-in prep value 3
+    And the reader has plugins that undo every step faithfully
+    Then extracting "a.txt" fails, saying "value 3 is reserved"
+    And the plugins were asked nothing
+
+  Scenario: Prep steps are undone from the last
+    Given a crafted archive
+    And its table lists the plugin step "1.3.6.1.4.1.49974.1.0.1.2.1.2.1" in format 1 by "lysis-preflate 0.1.0"
+    And its "good.bin" is a stored blob prepped by plugin step 0
+    And that content is prepped again by plugin step 0
+    And the reader has plugins that undo every step faithfully
+    Then extracting "good.bin" gives its crafted bytes
+    And the plugins were asked 2 times
+
+  Scenario: A plugin's answer of the wrong size is refused
+    Given a crafted archive
+    And its table lists the plugin step "1.3.6.1.4.1.49974.1.0.1.2.2.1.1" in format 1 by "lysis-openzl 0.1.0"
+    And its table lists the plugin step "1.3.6.1.4.1.49974.1.0.1.2.1.2.1" in format 1 by "lysis-preflate 0.1.0"
+    And its "a.txt" is a blob made by plugin step 0
+    And its "good.bin" is a stored blob prepped by plugin step 1
+    And the reader has plugins that drop the last octet of what they undo
+    Then extracting "a.txt" fails, saying "digest mismatch: a blob a plugin decoded"
+    And extracting "good.bin" fails, saying "a prep step a plugin undid gave the wrong size"
+
+  Scenario Outline: With plugins, a content whose parts don't add up to its size is damage
+    Given a crafted archive
+    And its table lists the plugin step "1.3.6.1.4.1.49974.1.0.1.2.2.1.1" in format 1 by "lysis-openzl 0.1.0"
+    And its "a.txt" is a blob made by plugin step 0
+    And that content says it is 1 octet <longer>
+    And the reader has plugins that undo every step faithfully
+    Then extracting "a.txt" fails, saying "<message>"
+    And the plugins were asked nothing
+
+    Examples:
+      | longer  | message                          |
+      | longer  | add up to less than its size     |
+      | shorter | add up to more than its size     |

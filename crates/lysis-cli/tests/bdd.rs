@@ -318,12 +318,17 @@ const TEST_PLUGIN: &str = "1.3.6.1.4.1.49974.1.0.1.2.99";
 /// Write an archive holding one file, `path`, with these bytes in its blob
 /// and this codec, then give its manifest a table naming the test plugin's
 /// `step` and `prep` for its content, as a writer with the plugin would.
+/// A file to put in a crafted archive: its bytes, and its blob's bytes.
+struct Crafted<'a> {
+    path: &'a str,
+    data: &'a [u8],
+    blob: &'a [u8],
+}
+
 fn craft(
     world: &mut CliWorld,
     archive: &str,
-    path: &str,
-    data: &[u8],
-    blob: &[u8],
+    file: &Crafted<'_>,
     codec: CodecInfo,
     step: &str,
     prep: Vec<PrepStep>,
@@ -335,6 +340,7 @@ fn craft(
         tool: Some(lysis::version_line()),
     };
     let mut w = ContainerWriter::create(Cursor::new(Vec::new()), &header).expect("create");
+    let Crafted { path, data, blob } = *file;
     let key = Digest::of(w.hash(), data);
     w.write_blob(
         key.clone(),
@@ -391,12 +397,15 @@ fn archive_by_codec(world: &mut CliWorld, archive: String, path: String) {
         implementation: None,
         params: Some(OctetString::new(b"x5a".to_vec()).expect("params")),
     };
+    let file = Crafted {
+        path: &path,
+        data: &data,
+        blob: &blob,
+    };
     craft(
         world,
         &archive,
-        &path,
-        &data,
-        &blob,
+        &file,
         codec,
         &format!("{TEST_PLUGIN}.1.1"),
         vec![],
@@ -416,12 +425,15 @@ fn archive_prepped(world: &mut CliWorld, archive: String, path: String) {
     }];
     let codec = CodecInfo::builtin(Codec::Stored, lysis::version_line(), None);
     let blob = data.clone();
+    let file = Crafted {
+        path: &path,
+        data: &data,
+        blob: &blob,
+    };
     craft(
         world,
         &archive,
-        &path,
-        &data,
-        &blob,
+        &file,
         codec,
         &format!("{TEST_PLUGIN}.2.1"),
         prep,

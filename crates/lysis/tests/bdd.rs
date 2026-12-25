@@ -43,6 +43,7 @@ struct LibWorld {
 enum Fake {
     Faithful,
     Wrong,
+    Short,
     Fail(String),
 }
 
@@ -78,6 +79,7 @@ impl lysis::archive::PluginSteps for FakePlugins {
                 v[0] ^= 1;
                 Ok(v)
             }
+            Fake::Short => Ok(input[..input.len() - 1].to_vec()),
             Fake::Fail(m) => Err(lysis::Error::Plugin(m.clone())),
         }
     }
@@ -102,6 +104,8 @@ struct CraftedFile {
     codec: CodecInfo,
     prep: Vec<PrepStep>,
     prepped_size: Option<u64>,
+    /// How much more (or less) the content says it holds than it does.
+    size_off: i64,
 }
 
 /// A reader that counts the bytes it hands out.
@@ -891,6 +895,32 @@ fn plugins_wrong(world: &mut LibWorld) {
     fake(world, Fake::Wrong);
 }
 
+#[given("the reader has plugins that drop the last octet of what they undo")]
+fn plugins_short(world: &mut LibWorld) {
+    fake(world, Fake::Short);
+}
+
+#[then(expr = "the plugins were asked {int} times")]
+fn plugins_asked_times(world: &mut LibWorld, n: usize) {
+    assert_eq!(
+        world
+            .plugins
+            .as_ref()
+            .expect("plugins")
+            .asked
+            .borrow()
+            .len(),
+        n
+    );
+}
+
+#[then(expr = "extracting {string} gives {string}")]
+fn extract_gives(world: &mut LibWorld, path: String, want: String) {
+    let mut out = Vec::new();
+    reader(world).extract(&path, &mut out).expect("extract");
+    assert_eq!(out, want.as_bytes());
+}
+
 #[given(expr = "the reader has plugins that fail, saying {string}")]
 fn plugins_fail(world: &mut LibWorld, m: String) {
     fake(world, Fake::Fail(m));
@@ -1330,6 +1360,7 @@ fn craft(world: &mut LibWorld) {
                 .expect("content");
             c.prep.clone_from(&f.prep);
             c.prepped_size = f.prepped_size;
+            c.original_size = c.original_size.saturating_add_signed(f.size_off);
         }
         let rec = encode_record(RecordKind::Manifest, &m).expect("manifest");
         let mut out = bytes[..usize::try_from(offset).expect("small")].to_vec();
@@ -1355,6 +1386,7 @@ fn add_crafted(world: &mut LibWorld, path: String, data: &[u8], codec: CodecInfo
         codec,
         prep: vec![],
         prepped_size: None,
+        size_off: 0,
     });
     craft(world);
 }
@@ -1574,6 +1606,41 @@ fn content_no_steps(world: &mut LibWorld) {
 #[given(expr = "that content has a built-in prep step with no implementation")]
 fn content_builtin_no_impl(world: &mut LibWorld) {
     crafted_file(world).prep[0].implementation = None;
+    craft(world);
+}
+
+#[given(expr = "that content is also prepped by the built-in prep value {int}")]
+fn content_also_builtin(world: &mut LibWorld, value: u32) {
+    let f = crafted_file(world);
+    let size = f.data.len() as u64;
+    f.prep = vec![PrepStep {
+        kind: StepId::Builtin(value),
+        implementation: Some("someday 1.0".into()),
+        reversible: true,
+        output_size: size,
+        params: None,
+    }];
+    f.prepped_size = Some(size);
+    craft(world);
+}
+
+#[given(expr = "that content is prepped again by plugin step {int}")]
+fn content_prepped_again(world: &mut LibWorld, index: u64) {
+    let f = crafted_file(world);
+    let mut step = f.prep[0].clone();
+    step.kind = StepId::Plugin(index);
+    f.prep.push(step);
+    craft(world);
+}
+
+#[given(expr = "that content says it is {int} octet {word}")]
+fn content_size_off(world: &mut LibWorld, n: u64, how: String) {
+    let f = crafted_file(world);
+    f.size_off = if how == "longer" {
+        n.cast_signed()
+    } else {
+        -n.cast_signed()
+    };
     craft(world);
 }
 
