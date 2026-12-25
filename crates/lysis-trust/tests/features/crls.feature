@@ -2,10 +2,14 @@ Feature: Revocation of plugin signers against the signing time
   Revocation comes from CRL files, without the network: those the manifest
   bundles and those Lysis is given (from the plugin's folder and the
   config). For each certificate on a path, the CRL from its issuer with the
-  highest cRLNumber decides. With a timestamp, that CRL must have been
-  issued at least the grace period (7 days) after the signing time, and a
-  certificate revoked before the signing time is refused. Only complete,
-  direct, version 2 CRLs are accepted.
+  highest cRLNumber decides. With a timestamp, a signer's CRL must have been
+  issued at least the grace period (7 days) after the signing time, and the
+  timestamp authority's CRL any time after it; a certificate revoked before
+  the signing time is refused, and one revoked after it isn't. A CRL past its
+  next update still counts, with a warning (Ronald, 2026-12-25: "I would
+  warn for staleness. I wouldn't put a limit on it, and I wouldn't refuse a
+  CRL because it's stale"). Only complete, direct, version 2 CRLs are
+  accepted.
 
   Background:
     Given the test roots, a main one and a spare
@@ -74,10 +78,20 @@ Feature: Revocation of plugin signers against the signing time
     When the plugin is checked
     Then it is accepted as "lysis-test-plugin" version 3
 
-  Scenario: A revoked timestamp authority is refused
+  Scenario: A timestamp authority revoked after the signing time still vouches for it
     Given the TSA CA revoked the timestamp authority's certificate 1 day after the signing time
     When the plugin is checked
-    Then it is refused because "is revoked"
+    Then it is accepted as "lysis-test-plugin" version 3
+
+  Scenario: A timestamp authority revoked before the signing time is refused
+    Given the TSA CA revoked the timestamp authority's certificate 1 day before the signing time
+    When the plugin is checked
+    Then it is refused because "revoked before the signature was made"
+
+  Scenario: A timestamp authority's key compromise without a date refuses every timestamp it made
+    Given the TSA CA revoked the timestamp authority's key as compromised 1 day after the signing time
+    When the plugin is checked
+    Then it is refused because "revoked before the signature was made"
 
   Scenario: A key compromise listed after the signer expired still counts
     Given the signer's certificate expired 2 days before now
@@ -100,6 +114,33 @@ Feature: Revocation of plugin signers against the signing time
     Then it is refused because "revoked before the signature was made"
 
   # Which CRLs count
+
+  Scenario: A current CRL gives no warning
+    When the plugin is checked
+    Then it is accepted as "lysis-test-plugin" version 3
+    And it gives no warning
+
+  Scenario: A signer's CRL past its next update still counts, with a warning
+    Given the issuing CA's only CRL, issued 8 days after the signing time, expired 1 day before now
+    When the plugin is checked
+    Then it is accepted as "lysis-test-plugin" version 3
+    And it warns that "a CRL for the signer's path is past its next update"
+
+  Scenario: A timestamp authority's CRL past its next update still counts, with a warning
+    Given the TSA CA's only CRL, issued 1 day after the signing time, expired 1 day before now
+    When the plugin is checked
+    Then it is accepted as "lysis-test-plugin" version 3
+    And it warns that "a CRL for the timestamp authority's path is past its next update"
+
+  Scenario: A timestamp authority's CRL issued just after the signing time counts
+    Given the TSA CA's only CRL was issued 1 hour after the signing time
+    When the plugin is checked
+    Then it is accepted as "lysis-test-plugin" version 3
+
+  Scenario: A timestamp authority's CRL issued before the signing time doesn't count
+    Given the TSA CA's only CRL was issued 1 hour before the signing time
+    When the plugin is checked
+    Then it is refused because "issued before the signing time"
 
   Scenario: A plugin without CRLs is refused
     Given the manifest bundles no CRLs
