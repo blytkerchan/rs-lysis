@@ -225,14 +225,16 @@ fn zip(file: &[u8], budget: &mut Budget, out: &mut Parts) {
         ) else {
             return;
         };
-        let data = at + HEADER + name + extra;
+        let Some(data) = (at + HEADER).checked_add(name + extra) else {
+            return;
+        };
         if data > file.len() {
             return;
         }
         // The stream ends within the entry's size, when the header gives it.
         let known = flags & DESCRIPTOR == 0 && size != UNKNOWN;
         let stream = if known {
-            &file[data..file.len().min(data + size as usize)]
+            &file[data..file.len().min(data.saturating_add(size as usize))]
         } else {
             &file[data..]
         };
@@ -258,9 +260,9 @@ fn zip(file: &[u8], budget: &mut Budget, out: &mut Parts) {
         if !known {
             return;
         }
-        at = data + size as usize;
-        if at > file.len() {
-            return;
+        match data.checked_add(size as usize) {
+            Some(next) if next <= file.len() => at = next,
+            _ => return,
         }
     }
 }

@@ -122,8 +122,14 @@ pub fn params(params: &[u8]) -> Result<Params, String> {
 /// When anything in it doesn't add up, or a stream doesn't rebuild.
 pub fn undo(params: &[u8], data: &[u8], output_size: u64) -> Result<Vec<u8>, String> {
     let p = self::params(params)?;
-    if p.prepped_size != data.len() as u64 || p.original_size != output_size {
-        return Err("the params don't match the prepped stream".into());
+    if p.prepped_size != data.len() as u64 {
+        return Err("the params give another size for the prepped stream".into());
+    }
+    if p.original_size != output_size {
+        return Err("the params give another size for the original".into());
+    }
+    if count_parts(data) != Some(p.parts) {
+        return Err("the params give another part count than the header".into());
     }
     let (header, body) =
         Header::from_der_partial(data).map_err(|e| format!("a damaged header: {e}"))?;
@@ -134,7 +140,7 @@ pub fn undo(params: &[u8], data: &[u8], output_size: u64) -> Result<Vec<u8>, Str
         ));
     }
     if header.parts() as u64 != p.parts {
-        return Err("the params don't match the prepped stream".into());
+        return Err("the params give another part count than the header".into());
     }
     check(&header, &p, body.len() as u64, output_size)?;
     let mut out = Vec::new();
@@ -149,6 +155,58 @@ pub fn undo(params: &[u8], data: &[u8], output_size: u64) -> Result<Vec<u8>, Str
         }
     }
     Ok(out)
+}
+
+/// One DER TLV at the start of `d`: its tag, its value and what follows.
+fn tlv(d: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+    let (&tag, rest) = d.split_first()?;
+    let (&first, rest) = rest.split_first()?;
+    let (len, rest) = if first < 0x80 {
+        (usize::from(first), rest)
+    } else {
+        let n = usize::from(first & 0x7f);
+        if n == 0 || n > 8 {
+            return None;
+        }
+        let (bytes, rest) = rest.split_at_checked(n)?;
+        let len = bytes.iter().try_fold(0usize, |a, &b| {
+            a.checked_mul(256)?.checked_add(usize::from(b))
+        })?;
+        (len, rest)
+    };
+    let (value, rest) = rest.split_at_checked(len)?;
+    Some((tag, value, rest))
+}
+
+/// How many elements a run of TLVs holds.
+fn elements(mut d: &[u8]) -> Option<u64> {
+    let mut n = 0;
+    while !d.is_empty() {
+        d = tlv(d)?.2;
+        n += 1;
+    }
+    Some(n)
+}
+
+/// The header's part count, as [`Header::parts`] counts them, found by
+/// walking its TLVs without decoding it: decoding builds every segment, so
+/// the count is checked against the params first.
+fn count_parts(data: &[u8]) -> Option<u64> {
+    const IDAT: u8 = 0xa2;
+    let (_, header, _) = tlv(data)?;
+    let (_, _version, rest) = tlv(header)?;
+    let (_, mut segments, _) = tlv(rest)?;
+    let mut n = 0u64;
+    while !segments.is_empty() {
+        let (tag, value, rest) = tlv(segments)?;
+        n += 1;
+        if tag == IDAT {
+            let (_, _chunks, inner) = tlv(value)?;
+            n = n.checked_add(elements(tlv(inner)?.1)?)?;
+        }
+        segments = rest;
+    }
+    Some(n)
 }
 
 /// Rebuild a run of IDAT chunks.
@@ -311,6 +369,21 @@ mod tests {
             Segment::Idat(i) => i,
             _ => panic!("not an IDAT run"),
         }
+    }
+
+    #[test]
+    fn parts_are_counted_without_decoding() {
+        let (file, parts) = idat_file();
+        let (_, data) = write(&file, &parts).expect("write");
+        let (h, _) = Header::from_der_partial(&data).expect("header");
+        assert_eq!(count_parts(&data), Some(h.parts() as u64));
+        assert_eq!(count_parts(&data[..3]), None);
+        assert_eq!(count_parts(&[0x30, 0x80]), None, "indefinite length");
+        assert_eq!(count_parts(&[0x30, 0x89]), None, "a length past 8 octets");
+        assert_eq!(count_parts(&[0x30, 0x81, 3, 2, 1, 1]), None, "no segments");
+        let huge = [0x30, 0x88, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
+        assert_eq!(count_parts(&huge), None);
+        assert_eq!(elements(&[4, 5]), None, "an element cut short");
     }
 
     #[test]

@@ -16,9 +16,12 @@ const MAX_CHAIN: u32 = 4096;
 
 /// Whether `corrections` start with parameters a deflate encoder could have
 /// used. preflate doesn't check the ones it reads back, and some make it
-/// loop for ever (no tokens per block) or fail on an out-of-range shift, so
-/// the plugin checks them before handing preflate anything, and checks the
-/// ones it writes the same way, so what it writes it always reads.
+/// loop (no tokens per block) or fail on an out-of-range shift, so the
+/// plugin checks them before handing preflate anything, and checks the ones
+/// it writes the same way, so what it writes it always reads. The coded
+/// corrections after them can't be checked before preflate reads them: a
+/// crafted stream can still make it loop or allocate, and the host's limits
+/// stop that.
 fn sane(corrections: &[u8]) -> bool {
     // The corrections are preflate's `ReconstructionData`, its parameters
     // and then the coded corrections, which bitcode encodes as this pair.

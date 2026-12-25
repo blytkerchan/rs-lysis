@@ -394,9 +394,10 @@ fn undone(w: &mut PrepWorld) {
     assert!(got == w.file, "undoing didn't give the original file");
 }
 
-#[then("undoing it fails")]
-fn undo_fails(w: &mut PrepWorld) {
-    assert!(w.undo().is_err(), "undoing a damaged stream succeeded");
+#[then(expr = "undoing it fails, saying {string}")]
+fn undo_fails(w: &mut PrepWorld, why: String) {
+    let e = w.undo().expect_err("undoing a damaged stream succeeded");
+    assert!(e.contains(&why), "{e}");
 }
 
 #[then("undoing it needs at least the prepped and original sizes together")]
@@ -470,7 +471,7 @@ fn damage(w: &mut PrepWorld, how: String) {
         }
         "changing the params" => {
             let mut p = Params::from_der(&params).expect("params");
-            p.original_size += 1;
+            p.largest_text -= 1;
             w.prepped = Some(Some((p.to_der().expect("der"), data)));
             return;
         }

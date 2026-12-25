@@ -139,8 +139,10 @@ jobs:
       - name: No LGPL code in Lysis
         shell: bash
         run: |
+          set -euo pipefail
           for p in lysis lysis-cli; do
-            if cargo tree -e normal -p "$p" --target ${{ matrix.target }} -i cabac 2> /dev/null | grep -q .; then
+            tree=$(cargo tree -e normal -p "$p" --target ${{ matrix.target }} --prefix none)
+            if grep -q '^cabac ' <<< "$tree"; then
               echo "$p depends on cabac (LGPL)"; exit 1
             fi
           done

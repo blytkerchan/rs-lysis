@@ -102,7 +102,7 @@ Feature: The preflate prep step
 
   Scenario: The memory the plugin asks for is enough for text that is all literals
     Given lysis-preflate installed and signed with the test roots
-    And a gzip file of 4000000 random letters compressed at level 6
+    And a gzip file of 40000000 random letters compressed at level 6
     When the file is prepped
     Then undoing it through the installed plugin with only the memory it asks for gives the original file
 
@@ -113,19 +113,19 @@ Feature: The preflate prep step
     Given a gzip file of 200000 octets of text compressed at level 6
     When the file is prepped
     And the prepped stream is damaged by <damage>
-    Then undoing it fails
+    Then undoing it fails, saying "<why>"
     Examples:
-      | damage                              |
-      | cutting its header short            |
-      | cutting its body short              |
-      | adding an octet to its body         |
-      | changing a part's text length       |
-      | changing its corrections            |
-      | changing its format version         |
-      | changing the original size          |
-      | changing the params                 |
-      | changing its part count             |
-      | changing its prepped size           |
+      | damage                        | why                                   |
+      | cutting its header short      | another part count than the header    |
+      | cutting its body short        | lengths don't add up                  |
+      | adding an octet to its body   | lengths don't add up                  |
+      | changing a part's text length | lengths don't add up                  |
+      | changing its corrections      | deflate stream                        |
+      | changing its format version   | which this plugin doesn't read        |
+      | changing the original size    | another size for the original         |
+      | changing the params           | past what the params say              |
+      | changing its part count       | another part count than the header    |
+      | changing its prepped size     | another size for the prepped stream   |
 
   Scenario: The signed plugin round-trips a file through the host in the sandbox
     Given lysis-preflate installed and signed with the test roots

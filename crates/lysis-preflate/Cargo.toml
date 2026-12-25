@@ -12,7 +12,11 @@ publish.workspace = true
 der.workspace = true
 lysis-plugin.workspace = true
 crc32fast.workspace = true
+# Read preflate's parameters back as it wrote them, and the coder of its
+# corrections: both pinned with preflate-rs, since format 1 is what they
+# write.
 bitcode = { version = "=0.6.9", default-features = false, features = ["derive"] }
+cabac = "=0.15.0"
 # Rebuilds a deflate stream exactly from its text and corrections. Pinned
 # exactly: it defines the corrections this plugin's format 1 records. Its
 # `cabac` dependency is LGPL-3.0-or-later, which is why this plugin is its

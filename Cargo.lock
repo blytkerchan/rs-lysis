@@ -1158,6 +1158,7 @@ name = "lysis-preflate"
 version = "0.0.0"
 dependencies = [
  "bitcode",
+ "cabac",
  "crc32fast",
  "cucumber",
  "der",
