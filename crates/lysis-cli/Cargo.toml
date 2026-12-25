@@ -16,8 +16,17 @@ path = "src/lib.rs"
 name = "lysis"
 path = "src/main.rs"
 
+[features]
+# Development builds only: trust plugin and timestamp roots that the config
+# file names (dev-plugin-roots, dev-tsa-roots). A release build refuses it.
+dev-roots = ["lysis-plugin/dev-roots"]
+
 [dependencies]
 lysis.workspace = true
+# Installed plugins, for reading archives that need one.
+lysis-plugin.workspace = true
+lysis-spawn.workspace = true
+der.workspace = true
 clap.workspace = true
 serde.workspace = true
 serde-saphyr.workspace = true
@@ -30,6 +39,7 @@ rustix = { workspace = true, features = ["fs"] }
 lysis-winacl.workspace = true
 
 [dev-dependencies]
+lysis-testkit.workspace = true
 cucumber.workspace = true
 tokio.workspace = true
 tempfile.workspace = true

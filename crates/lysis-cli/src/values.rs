@@ -2,6 +2,8 @@
 //! xz presets such as `9e`, hash and codec names. The config file and the
 //! command line take the same spellings.
 
+use std::time::Duration;
+
 use lysis::HashAlgorithm;
 use lysis::codec::{self, XzPreset};
 use lysis::format::Codec;
@@ -117,10 +119,78 @@ pub fn show_codecs(list: &[Codec]) -> String {
     format!("[{}]", names.join(", "))
 }
 
+const TIME_UNITS: [(&str, u64); 5] = [
+    ("d", 86_400_000),
+    ("h", 3_600_000),
+    ("m", 60_000),
+    ("s", 1_000),
+    ("ms", 1),
+];
+
+/// A length of time: a whole number with `ms`, `s`, `m`, `h` or `d`; a bare
+/// number is seconds.
+///
+/// # Errors
+/// A message for anything else, or a time too long to hold.
+pub fn parse_duration(s: &str) -> Result<Duration, String> {
+    let s = s.trim();
+    let split = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+    let (digits, unit) = (&s[..split], s[split..].trim());
+    let bad = || format!("{s:?} isn't a time; use ms, s, m, h or d, as in 60s");
+    let n: u64 = digits.parse().map_err(|_| bad())?;
+    let unit = if unit.is_empty() { "s" } else { unit };
+    let scale = TIME_UNITS
+        .iter()
+        .find(|(name, _)| *name == unit)
+        .map(|(_, scale)| *scale)
+        .ok_or_else(bad)?;
+    n.checked_mul(scale)
+        .map(Duration::from_millis)
+        .ok_or_else(|| format!("{s:?} is too long"))
+}
+
+/// A length of time as [`parse_duration`] reads it: in whole days or hours
+/// when it is one, else in seconds, or milliseconds when it isn't whole
+/// seconds.
+#[must_use]
+pub fn show_duration(d: Duration) -> String {
+    let ms = u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
+    let (name, scale) = TIME_UNITS
+        .iter()
+        .copied()
+        .filter(|(name, _)| *name != "m")
+        .find(|(_, scale)| ms >= *scale && ms.is_multiple_of(*scale))
+        .unwrap_or(("s", 1_000));
+    format!("{}{name}", ms / scale)
+}
+
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn times_take_units_and_seconds_by_default() {
+        assert_eq!(parse_duration("60"), Ok(Duration::from_secs(60)));
+        assert_eq!(parse_duration(" 5 m"), Ok(Duration::from_secs(300)));
+        assert_eq!(parse_duration("250ms"), Ok(Duration::from_millis(250)));
+        assert_eq!(parse_duration("7d"), Ok(Duration::from_secs(7 * 86_400)));
+        assert_eq!(parse_duration("2h"), Ok(Duration::from_secs(7200)));
+        for bad in ["", "s", "1.5s", "-1s", "5 minutes", "1w"] {
+            assert!(parse_duration(bad).is_err(), "{bad}");
+        }
+        assert!(
+            parse_duration("99999999999999999d")
+                .unwrap_err()
+                .contains("too long")
+        );
+        assert_eq!(show_duration(Duration::from_secs(60)), "60s");
+        assert_eq!(show_duration(Duration::from_secs(300)), "300s");
+        assert_eq!(show_duration(Duration::from_secs(7200)), "2h");
+        assert_eq!(show_duration(Duration::from_millis(1500)), "1500ms");
+        assert_eq!(show_duration(Duration::from_secs(7 * 86_400)), "7d");
+        assert_eq!(show_duration(Duration::ZERO), "0s");
+    }
 
     #[test]
     fn sizes_take_binary_units() {

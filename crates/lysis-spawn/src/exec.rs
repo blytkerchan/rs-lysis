@@ -321,6 +321,8 @@ mod linux {
         _envp: Vec<CString>,
         envp: Vec<*const c_char>,
         max_memory: libc::rlim_t,
+        /// The process that starts the child: the child dies with it.
+        parent: libc::pid_t,
         sandboxed: bool,
         ruleset: Option<OwnedFd>,
         filter: Option<BpfProgram>,
@@ -338,6 +340,18 @@ mod linux {
         // could be written; the sandbox scenarios test what it does.
         #[cfg_attr(coverage_nightly, coverage(off))]
         fn exec(&self) -> io::Result<()> {
+            // Killed when its parent goes, even by SIGKILL, so a plugin
+            // never outlives the lysis that started it; and if the parent
+            // went before this was set, stop now.
+            // SAFETY: plain system calls.
+            unsafe {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if libc::getppid() != self.parent {
+                    return Err(io::Error::other("the process that started it is gone"));
+                }
+            }
             let as_limit = libc::rlimit {
                 rlim_cur: self.max_memory,
                 rlim_max: self.max_memory,
@@ -407,6 +421,10 @@ mod linux {
         }
     }
 
+    /// The child is killed when the thread that starts it ends (Linux's
+    /// `PR_SET_PDEATHSIG` follows the thread, not the process), so start it
+    /// from a thread that outlives it, and stop it on that thread.
+    ///
     /// The command that starts the sealed copy `program` with `args` and
     /// only `env`, in `cwd`, held as `sandbox` says. The command's own program and
     /// environment are never used: the child runs the copy itself.
@@ -465,6 +483,8 @@ mod linux {
             envp: pointers(&envp),
             _envp: envp,
             max_memory: sandbox.max_memory.min(hard),
+            // SAFETY: a plain system call.
+            parent: unsafe { libc::getpid() },
             sandboxed: sandbox.enabled,
             ruleset,
             filter,

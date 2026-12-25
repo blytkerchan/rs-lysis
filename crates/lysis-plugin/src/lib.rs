@@ -25,3 +25,5 @@ pub mod serve;
 pub mod set;
 
 pub use error::{Error, ErrorKind, Result};
+/// The trust checks a plugin passes before it runs, for a host's settings.
+pub use lysis_trust as trust;

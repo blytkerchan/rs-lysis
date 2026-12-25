@@ -201,6 +201,20 @@ fn take_output(msg: &[u8], data: &mut Vec<u8>, limit: u64, exact: bool) -> Resul
     }
 }
 
+/// Where a plugin's output goes: for an inverse, whose size is known
+/// exactly, room for all of it at once, so it never grows by doubling; or
+/// a refusal when that memory isn't there, rather than an abort.
+fn output_buffer(limit: u64, exact: bool) -> Result<Vec<u8>> {
+    let mut data = Vec::new();
+    if exact {
+        usize::try_from(limit)
+            .ok()
+            .and_then(|n| data.try_reserve_exact(n).ok())
+            .ok_or_else(|| Plugin::refuse("no memory for the plugin's output"))?;
+    }
+    Ok(data)
+}
+
 /// Read a plugin's output from `out` up to its end, as the host does: at
 /// most `limit` octets, and exactly `limit` when `exact`. For the fuzz
 /// targets and hosts that read a pipe themselves.
@@ -275,6 +289,8 @@ impl Plugin {
     /// it can't be started (or, sandboxed, this system has no sandbox), or
     /// its hello breaks the protocol, doesn't match its signed manifest,
     /// comes too late or doesn't come; the plugin is then stopped.
+    // On Linux the plugin is killed when the thread that started it ends
+    // (see `lysis_spawn::command`): start, use and finish it on one thread.
     pub fn start(plugin: &InstalledPlugin, args: &[&OsStr], limits: PluginLimits) -> Result<Self> {
         let program = checked_copy(plugin)?;
         let mut p = Self::spawn(program, plugin.program(), args, limits)?;
@@ -460,7 +476,7 @@ impl Plugin {
 
     /// Read output up to its end; the deadline grows with what arrives.
     fn output(&mut self, d: &mut Deadline, limit: u64, exact: bool) -> Result<Vec<u8>> {
-        let mut data = Vec::new();
+        let mut data = output_buffer(limit, exact)?;
         loop {
             let m = self.recv(d)?;
             let before = data.len();
@@ -704,6 +720,14 @@ impl Drop for Plugin {
 mod tests {
     use super::*;
     use der::Encode;
+
+    #[test]
+    fn an_exact_output_is_reserved_whole_or_refused() {
+        assert_eq!(output_buffer(64, true).expect("small").capacity(), 64);
+        assert_eq!(output_buffer(64, false).expect("forward").capacity(), 0);
+        let e = output_buffer(u64::MAX, true).expect_err("huge");
+        assert!(e.to_string().contains("no memory"), "{e}");
+    }
 
     #[test]
     fn the_budget_counts_whole_mib_and_never_overflows() {

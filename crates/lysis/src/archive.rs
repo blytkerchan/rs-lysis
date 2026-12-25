@@ -388,7 +388,7 @@ impl<F: Read + Write + Seek> ArchiveWriter<F> {
             let mut src = ContainerReader::open(&mut file)?;
             let limits = ReaderLimits::default();
             for d in &written {
-                restore(&mut src, &limits, opts.temp_dir.as_deref(), d, None)?;
+                restore(&mut src, &limits, opts.temp_dir.as_deref(), None, d, None)?;
             }
             Ok(())
         })();
@@ -616,12 +616,67 @@ pub struct VerifyReport {
     pub bytes: u64,
 }
 
+/// Undoes plugin steps for a reader: the CLI gives one backed by the
+/// installed plugins ("Plugins" in `docs/design.md`). This crate runs no
+/// plugin itself.
+pub trait PluginSteps {
+    /// Undo `input`, written by the plugin step `step` (its id, format
+    /// version and `impl`, as the archive's table gives them) in `role` with
+    /// `params`, into exactly `output_size` octets.
+    ///
+    /// # Errors
+    /// [`Error::NeedsPlugin`] when no installed plugin reads that step, and
+    /// [`Error::Plugin`] when the plugin can't run or fails. What it gives
+    /// back is checked by the reader, never trusted.
+    fn undo(
+        &mut self,
+        step: &TransformUse,
+        role: Role,
+        params: &[u8],
+        input: &[u8],
+        output_size: u64,
+    ) -> Result<Vec<u8>>;
+
+    /// Whether `step` can be undone at all, asked for every plugin step of
+    /// a content before any plugin runs, so a missing plugin is found
+    /// before another is handed the archive's data. The default says yes.
+    ///
+    /// # Errors
+    /// As [`PluginSteps::undo`], for a step no plugin can undo.
+    fn check(&mut self, step: &TransformUse, role: Role) -> Result<()> {
+        let _ = (step, role);
+        Ok(())
+    }
+}
+
+/// An empty buffer that can hold `n` octets, or a refusal when the memory
+/// isn't there, rather than an abort.
+fn buffer(n: u64, what: &str) -> Result<Vec<u8>> {
+    let mut v = Vec::new();
+    usize::try_from(n)
+        .ok()
+        .and_then(|n| v.try_reserve_exact(n).ok())
+        .ok_or_else(|| Error::Limit(format!("no memory for {what} of {n} octets")))?;
+    Ok(v)
+}
+
 /// Reads an archive of files.
-#[derive(Debug)]
 pub struct ArchiveReader<R: Read + Seek> {
     inner: ContainerReader<R>,
     limits: ReaderLimits,
     temp_dir: Option<PathBuf>,
+    plugins: Option<Box<dyn PluginSteps>>,
+}
+
+impl<R: Read + Seek + std::fmt::Debug> std::fmt::Debug for ArchiveReader<R> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ArchiveReader")
+            .field("inner", &self.inner)
+            .field("limits", &self.limits)
+            .field("temp_dir", &self.temp_dir)
+            .field("plugins", &self.plugins.is_some())
+            .finish()
+    }
 }
 
 /// What the reader's logic needs from the container reader, as a trait
@@ -707,12 +762,18 @@ fn restore(
     src: &mut dyn Source,
     limits: &ReaderLimits,
     temp_dir: Option<&Path>,
+    plugins: Option<&mut (dyn PluginSteps + 'static)>,
     digest: &Digest,
     mut out: Option<&mut dyn Write>,
 ) -> Result<u64> {
     let content = content_of(src.manifest(), digest)
         .ok_or_else(|| Error::Usage("no such content in the archive".into()))?
         .clone();
+    if let Some(plugins) = plugins
+        && needs_plugins(src, &content)?
+    {
+        return restore_with_plugins(src, limits, plugins, &content, out);
+    }
     // This version runs no prep step. Damage in any step, or a failure to
     // read the table, is reported first; otherwise the step undone first
     // (the last) names what it needs.
@@ -770,6 +831,156 @@ fn restore(
     Ok(whole.len)
 }
 
+/// Whether restoring `content` takes a plugin: a prep step or a part's
+/// codec that is a plugin step.
+fn needs_plugins(src: &mut dyn Source, content: &Content) -> Result<bool> {
+    if content
+        .prep
+        .iter()
+        .any(|p| matches!(p.kind, StepId::Plugin(_)))
+    {
+        return Ok(true);
+    }
+    for part in &content.parts {
+        if matches!(src.blob_info(part)?.codec.codec, StepId::Plugin(_)) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Check that `size` octets fit in `max-plugin-stream`.
+fn within_stream(size: u64, limits: &ReaderLimits, what: &str) -> Result<usize> {
+    usize::try_from(size)
+        .ok()
+        .filter(|_| size <= limits.max_plugin_stream)
+        .ok_or_else(|| {
+            Error::Limit(format!(
+                "{what} is {size} octets, more than max-plugin-stream ({})",
+                limits.max_plugin_stream
+            ))
+        })
+}
+
+/// Restore `content` through `plugins`, in memory: every part decoded (a
+/// plugin codec's by its plugin) and checked against its key, then the prep
+/// steps undone in turn from the last, each checked against the size the
+/// archive records, then the whole file against its digest. Every step is
+/// resolved, and every size checked against `max-plugin-stream`, before any
+/// plugin is asked anything.
+fn restore_with_plugins(
+    src: &mut dyn Source,
+    limits: &ReaderLimits,
+    plugins: &mut (dyn PluginSteps + 'static),
+    content: &Content,
+    out: Option<&mut dyn Write>,
+) -> Result<u64> {
+    // Every step's table entry, and the damage checks, first.
+    let mut prep = Vec::with_capacity(content.prep.len());
+    for step in &content.prep {
+        // Opening the archive checked that a plugin prep step names no
+        // implementation, and that the last step's size is the prepped size.
+        let StepId::Plugin(i) = step.kind else {
+            return Err(refuse_step(src, &step.kind, Role::Prep));
+        };
+        prep.push(steps::resolve(src.transforms()?, i, Role::Prep)?.clone());
+    }
+    let mut parts = Vec::with_capacity(content.parts.len());
+    for key in &content.parts {
+        let info = src.blob_info(key)?;
+        let codec = match info.codec.codec {
+            StepId::Plugin(i) => {
+                if info.codec.implementation.is_some() {
+                    return format_err("a plugin codec's blob names an implementation");
+                }
+                Some(steps::resolve(src.transforms()?, i, Role::Codec)?.clone())
+            }
+            _ => {
+                codec::check_decodable(&info.codec, limits)?;
+                None
+            }
+        };
+        parts.push((key, info, codec));
+    }
+    // Every plugin the content needs can run, before any is asked anything.
+    for entry in &prep {
+        plugins.check(entry, Role::Prep)?;
+    }
+    for step in parts.iter().filter_map(|p| p.2.as_ref()) {
+        plugins.check(step, Role::Codec)?;
+    }
+    let streamed = content.prepped_size.unwrap_or(content.original_size);
+    within_stream(content.original_size, limits, "a file")?;
+    within_stream(streamed, limits, "a prepped stream")?;
+    for step in &content.prep {
+        within_stream(step.output_size, limits, "a prep step's output")?;
+    }
+    let mut total = 0u64;
+    for (_, info, _) in &parts {
+        within_stream(info.payload_len, limits, "a blob")?;
+        total = total
+            .checked_add(info.decoded_size)
+            .filter(|t| *t <= streamed)
+            .ok_or_else(|| {
+                Error::Format("a content's parts add up to more than its size".into())
+            })?;
+    }
+    if total != streamed {
+        return format_err("a content's parts add up to less than its size");
+    }
+    // The prepped stream, part by part: a built-in part decoded straight
+    // into it, a plugin part's payload read, undone and dropped.
+    let mut data = buffer(streamed, "a prepped stream")?;
+    for (key, _, codec) in &parts {
+        let Some(step) = codec else {
+            decode_part(src, limits, key, &mut data)?;
+            continue;
+        };
+        let hash = key.check_plain("a blob key")?;
+        let (info, mut payload) = src.open_payload(key)?;
+        let mut input = buffer(info.payload_len, "a blob")?;
+        payload.read_to_end(&mut input)?;
+        payload.finish()?;
+        let params = info.codec.params.as_ref().map_or(&[][..], |p| p.as_bytes());
+        let d = plugins.undo(step, Role::Codec, params, &input, info.decoded_size)?;
+        drop(input);
+        if d.len() as u64 != info.decoded_size || hash.digest(&d) != key.bytes() {
+            return Err(Error::DigestMismatch("a blob a plugin decoded".into()));
+        }
+        data.extend_from_slice(&d);
+    }
+    // The prep steps, undone from the last.
+    // Each step's input is the size it records: the last's is the prepped
+    // size, checked above, and each other's was checked as the output of
+    // the step after it.
+    for (i, (step, entry)) in content.prep.iter().zip(&prep).enumerate().rev() {
+        let want = if i == 0 {
+            content.original_size
+        } else {
+            content.prep[i - 1].output_size
+        };
+        let params = step.params.as_ref().map_or(&[][..], |p| p.as_bytes());
+        data = plugins.undo(entry, Role::Prep, params, &data, want)?;
+        if data.len() as u64 != want {
+            return Err(Error::DigestMismatch(
+                "a prep step a plugin undid gave the wrong size".into(),
+            ));
+        }
+    }
+    let digest = content
+        .restored_digest
+        .as_ref()
+        .unwrap_or(&content.original_digest);
+    let hash = digest.check_plain("a content digest")?;
+    if hash.digest(&data) != digest.bytes() {
+        return Err(Error::DigestMismatch("a restored file".into()));
+    }
+    if let Some(out) = out {
+        out.write_all(&data)?;
+    }
+    Ok(data.len() as u64)
+}
+
 /// Decode one blob straight from the archive into `out`, and check the
 /// payload against its digest and the decoded bytes against the key. A
 /// damaged payload is reported as a digest mismatch even when the decoder
@@ -810,6 +1021,7 @@ fn verify(
     src: &mut dyn Source,
     limits: &ReaderLimits,
     temp_dir: Option<&Path>,
+    mut plugins: Option<&mut (dyn PluginSteps + 'static)>,
 ) -> Result<VerifyReport> {
     let manifests = src.check_chain()?.len();
     let digests: Vec<Digest> = src
@@ -820,7 +1032,7 @@ fn verify(
         .collect();
     let mut bytes = 0;
     for d in &digests {
-        bytes += restore(src, limits, temp_dir, d, None)?;
+        bytes += restore(src, limits, temp_dir, plugins.as_deref_mut(), d, None)?;
     }
     Ok(VerifyReport {
         manifests,
@@ -839,7 +1051,14 @@ impl<R: Read + Seek> ArchiveReader<R> {
             inner: ContainerReader::open_with_limits(source, &limits)?,
             limits,
             temp_dir: None,
+            plugins: None,
         })
+    }
+
+    /// Undo plugin steps with `plugins` from now on. Without, a plugin step
+    /// is refused, naming the plugin it needs.
+    pub fn set_plugins(&mut self, plugins: Box<dyn PluginSteps>) {
+        self.plugins = Some(plugins);
     }
 
     /// Put the temp files [`Self::extract`] stages each part in under `dir`
@@ -882,6 +1101,16 @@ impl<R: Read + Seek> ArchiveReader<R> {
         describe_codec(&mut self.inner, codec)
     }
 
+    /// The plugin step at `index` in the chain's table, for a step in
+    /// `role`: its id, format version and `impl`, to name the plugin it
+    /// needs.
+    ///
+    /// # Errors
+    /// If the table can't be read, or the index or role is damaged.
+    pub fn plugin_step(&mut self, index: u64, role: Role) -> Result<TransformUse> {
+        steps::resolve(self.inner.transforms()?, index, role).cloned()
+    }
+
     /// The underlying container reader, for record-level access.
     #[must_use]
     pub fn container(&self) -> &ContainerReader<R> {
@@ -915,6 +1144,7 @@ impl<R: Read + Seek> ArchiveReader<R> {
             &mut self.inner,
             &self.limits,
             self.temp_dir.as_deref(),
+            self.plugins.as_deref_mut(),
             &entry,
             Some(out),
         )
@@ -926,7 +1156,12 @@ impl<R: Read + Seek> ArchiveReader<R> {
     /// # Errors
     /// The first problem found.
     pub fn verify(&mut self) -> Result<VerifyReport> {
-        verify(&mut self.inner, &self.limits, self.temp_dir.as_deref())
+        verify(
+            &mut self.inner,
+            &self.limits,
+            self.temp_dir.as_deref(),
+            self.plugins.as_deref_mut(),
+        )
     }
 }
 
@@ -959,6 +1194,40 @@ mod tests {
     use crate::format::{Codec, CodecInfo};
 
     type Mem = Cursor<Vec<u8>>;
+
+    #[test]
+    fn a_buffer_that_cant_be_had_is_refused_not_an_abort() {
+        assert_eq!(buffer(16, "a test").expect("small").capacity(), 16);
+        let e = buffer(u64::MAX, "a test").expect_err("huge");
+        assert!(e.to_string().contains("no memory for a test"), "{e}");
+    }
+
+    #[test]
+    fn plugins_say_yes_to_every_check_unless_they_know_better() {
+        struct Any;
+        impl PluginSteps for Any {
+            fn undo(
+                &mut self,
+                _: &TransformUse,
+                _: Role,
+                _: &[u8],
+                i: &[u8],
+                _: u64,
+            ) -> Result<Vec<u8>> {
+                Ok(i.to_vec())
+            }
+        }
+        let step = TransformUse {
+            id: "1.2.3".parse().expect("oid"),
+            format_version: 1,
+            implementation: "x 1".into(),
+        };
+        assert!(Any.check(&step, Role::Codec).is_ok());
+        assert_eq!(
+            Any.undo(&step, Role::Codec, &[], b"ab", 2).expect("undo"),
+            b"ab"
+        );
+    }
 
     fn text(n: usize) -> Vec<u8> {
         b"lorem ipsum dolor sit amet "
@@ -1336,7 +1605,17 @@ mod tests {
         assert!(open(&bytes).verify().is_err());
         let mut r = open(&bytes);
         let missing = Digest::of(HashAlgorithm::Sha2_256, b"nothing");
-        assert!(restore(&mut r.inner, &ReaderLimits::default(), None, &missing, None).is_err());
+        assert!(
+            restore(
+                &mut r.inner,
+                &ReaderLimits::default(),
+                None,
+                None,
+                &missing,
+                None
+            )
+            .is_err()
+        );
     }
 
     #[test]

@@ -276,11 +276,15 @@ impl TrustPolicy {
         self.crl_required
     }
 
-    pub(crate) const fn clock_skew(&self) -> u64 {
+    /// `plugin-clock-skew`, in seconds.
+    #[must_use]
+    pub const fn clock_skew(&self) -> u64 {
         self.clock_skew
     }
 
-    pub(crate) const fn crl_grace(&self) -> u64 {
+    /// `plugin-crl-grace`, in seconds.
+    #[must_use]
+    pub const fn crl_grace(&self) -> u64 {
         self.crl_grace
     }
 

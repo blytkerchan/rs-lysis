@@ -24,6 +24,12 @@ installed): the plugin tests run the test plugin in the plugin sandbox,
 which runs only statically linked programs, so a default glibc build of the
 test plugin is refused as "isn't statically linked".
 
+The CLI's plugin scenarios install the test plugin, signed under the test
+roots, which only a developer build trusts. Run them with
+`cargo test -p lysis-cli --features dev-roots --test bdd`, after a run that
+builds the test plugin (such as `cargo test --workspace --lib --bins`), and
+measure coverage with `--features lysis-cli/dev-roots`.
+
 CI runs both on Linux (static musl) and Windows (static CRT), plus `cargo fmt`
 and `cargo clippy -D warnings`. A pull request without tests for its change
 isn't ready for review.

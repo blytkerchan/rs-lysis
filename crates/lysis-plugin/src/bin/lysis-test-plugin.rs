@@ -305,7 +305,8 @@ fn main() {
     let mut o = std::io::stdout().lock();
     let h = good_hello();
     match mode.as_str() {
-        "good" | "env" | "stay" | "bad-exit" | "fork" | "probe-read" | "probe-list"
+        // No mode: how a host that passes no arguments (the CLI) runs it.
+        "" | "good" | "env" | "stay" | "bad-exit" | "fork" | "probe-read" | "probe-list"
         | "probe-write" | "probe-socket" | "probe-spawn" | "probe-fds" | "probe-alloc"
         | "probe-connect" | "probe-temp" => {
             let implementation = if mode.starts_with("probe-") {

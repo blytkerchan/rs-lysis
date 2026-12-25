@@ -9,6 +9,7 @@
 #![cfg_attr(coverage_nightly, feature(coverage_attribute))]
 
 pub mod perm;
+pub mod plugins;
 pub mod settings;
 pub mod values;
 
@@ -19,9 +20,12 @@ use std::path::{Path, PathBuf};
 
 use clap::{Parser, Subcommand};
 use lysis::archive::{ArchiveReader, ArchiveWriter, Outcome};
+use lysis::format::StepId;
+use lysis::steps::Role;
 
 use lysis::files::{self, ExtractOptions};
 
+use crate::plugins::{DEV_BUILD, Plugins};
 use crate::settings::{Env, SettingArgs, Settings};
 
 /// The command line.
@@ -128,7 +132,7 @@ pub fn run(args: Vec<OsString>, env: &dyn Env, out: &mut dyn Write, err: &mut dy
         }
     };
     let result = match cli.command {
-        _ if cli.version => writeln!(out, "{}", lysis::version_line()).map_err(failed),
+        _ if cli.version => version(out, DEV_BUILD),
         Some(command) => dispatch(command, env, out, err),
         None => Err(usage("a command is needed; see lysis --help")),
     };
@@ -141,6 +145,18 @@ pub fn run(args: Vec<OsString>, env: &dyn Env, out: &mut dyn Write, err: &mut dy
     }
 }
 
+fn version(out: &mut dyn Write, dev: bool) -> Done {
+    writeln!(out, "{}", lysis::version_line()).map_err(failed)?;
+    if dev {
+        writeln!(
+            out,
+            "This is a developer build: it trusts the plugin and timestamp roots that the config file names in dev-plugin-roots and dev-tsa-roots. Never use it for archives you didn't make."
+        )
+        .map_err(failed)?;
+    }
+    Ok(())
+}
+
 fn dispatch(command: Command, env: &dyn Env, out: &mut dyn Write, err: &mut dyn Write) -> Done {
     let resolve = |a: &SettingArgs| Settings::resolve(a, env).map_err(usage);
     match command {
@@ -150,7 +166,7 @@ fn dispatch(command: Command, env: &dyn Env, out: &mut dyn Write, err: &mut dyn 
             paths,
             settings,
         } => create(&resolve(&settings)?, &output, &directory, &paths, out, err),
-        Command::List { archive, settings } => list(&resolve(&settings)?, &archive, out),
+        Command::List { archive, settings } => list(&resolve(&settings)?, &archive, out, err),
         Command::Extract {
             archive,
             directory,
@@ -159,9 +175,9 @@ fn dispatch(command: Command, env: &dyn Env, out: &mut dyn Write, err: &mut dyn 
             settings,
         } => {
             let opts = ExtractOptions { paths, overwrite };
-            extract(&resolve(&settings)?, &archive, &directory, &opts, out)
+            extract(&resolve(&settings)?, &archive, &directory, &opts, out, err)
         }
-        Command::Verify { archive, settings } => verify(&resolve(&settings)?, &archive, out),
+        Command::Verify { archive, settings } => verify(&resolve(&settings)?, &archive, out, err),
         Command::Config { settings } => show_config(&resolve(&settings)?, out),
     }
 }
@@ -234,22 +250,104 @@ fn open(s: &Settings, archive: &Path) -> Result<ArchiveReader<BufReader<File>>, 
     Ok(r)
 }
 
-fn list(s: &Settings, archive: &Path, out: &mut dyn Write) -> Done {
+/// The installed plugins, if plugins are on: looked for only when a step
+/// needs one.
+fn plugins(s: &Settings) -> Option<Plugins> {
+    s.plugins.enabled.value.then(|| Plugins::new(&s.plugins))
+}
+
+fn say(notes: &[String], err: &mut dyn Write) -> Done {
+    for n in notes {
+        writeln!(err, "lysis: {n}").map_err(failed)?;
+    }
+    Ok(())
+}
+
+/// The notes the plugins made while reading.
+type Notes = Option<std::rc::Rc<std::cell::RefCell<Vec<String>>>>;
+
+/// The archive's reader, undoing plugin steps with the installed plugins
+/// if any, and the notes those plugins will make.
+fn reader(s: &Settings, archive: &Path) -> Result<(ArchiveReader<BufReader<File>>, Notes), Stop> {
     let mut r = open(s, archive)?;
+    let plugins = plugins(s);
+    let notes = plugins.as_ref().map(Plugins::notes);
+    if let Some(p) = plugins {
+        r.set_plugins(Box::new(p));
+    }
+    Ok((r, notes))
+}
+
+fn say_notes(notes: &Notes, err: &mut dyn Write) -> Done {
+    notes.as_ref().map_or(Ok(()), |n| say(&n.borrow(), err))
+}
+
+/// A content's steps, as `list` shows them: each prep step, then its codecs.
+fn steps_of(
+    r: &mut ArchiveReader<BufReader<File>>,
+    entry: &lysis::format::FileEntry,
+    plugins: &mut Option<Plugins>,
+) -> lysis::Result<String> {
+    let mut steps = Vec::new();
+    let prep: Vec<StepId> = r
+        .content(entry)
+        .map(|c| c.prep.iter().map(|p| p.kind.clone()).collect())
+        .unwrap_or_default();
+    for kind in prep {
+        steps.push(name_step(r, &kind, Role::Prep, plugins)?);
+    }
+    let mut codecs = Vec::new();
+    for part in r.parts(entry)? {
+        codecs.push(name_step(r, &part.codec.codec, Role::Codec, plugins)?);
+    }
+    if !codecs.is_empty() {
+        steps.push(codecs.join("+"));
+    }
+    Ok(if steps.is_empty() {
+        "-".to_owned()
+    } else {
+        steps.join(", then ")
+    })
+}
+
+fn name_step(
+    r: &mut ArchiveReader<BufReader<File>>,
+    id: &StepId,
+    role: Role,
+    plugins: &mut Option<Plugins>,
+) -> lysis::Result<String> {
+    match id {
+        StepId::Plugin(i) => {
+            let step = r.plugin_step(*i, role)?;
+            Ok(plugins
+                .as_mut()
+                .map_or_else(|| plugins::describe_off(&step), |p| p.describe(&step)))
+        }
+        _ => r.codec_name(id),
+    }
+}
+
+fn list(s: &Settings, archive: &Path, out: &mut dyn Write, err: &mut dyn Write) -> Done {
+    let mut r = open(s, archive)?;
+    let mut installed = plugins(s);
+    let notes = installed.as_ref().map(Plugins::notes);
+    let listed = list_entries(&mut r, &mut installed, out);
+    say_notes(&notes, err)?;
+    listed
+}
+
+fn list_entries(
+    r: &mut ArchiveReader<BufReader<File>>,
+    plugins: &mut Option<Plugins>,
+    out: &mut dyn Write,
+) -> Done {
     for entry in r.entries().to_vec() {
         let parts = r.parts(&entry).map_err(failed)?;
         let size: u64 = parts.iter().map(|p| p.decoded_size).sum();
-        let codecs = parts
-            .iter()
-            .map(|p| r.codec_name(&p.codec.codec))
-            .collect::<lysis::Result<Vec<_>>>()
-            .map_err(|e| failed(format!("{}: {e}", entry.path)))?;
-        let codecs = if codecs.is_empty() {
-            "-".to_owned()
-        } else {
-            codecs.join("+")
-        };
-        writeln!(out, "{}\t{size}\t{codecs}", entry.path).map_err(failed)?;
+        let size = r.content(&entry).map_or(size, |c| c.original_size);
+        let steps =
+            steps_of(r, &entry, plugins).map_err(|e| failed(format!("{}: {e}", entry.path)))?;
+        writeln!(out, "{}\t{size}\t{steps}", entry.path).map_err(failed)?;
     }
     Ok(())
 }
@@ -260,9 +358,12 @@ fn extract(
     dir: &Path,
     opts: &ExtractOptions,
     out: &mut dyn Write,
+    err: &mut dyn Write,
 ) -> Done {
-    let mut r = open(s, archive)?;
-    let report = r.extract_to(dir, opts).map_err(failed)?;
+    let (mut r, notes) = reader(s, archive)?;
+    let report = r.extract_to(dir, opts).map_err(failed);
+    say_notes(&notes, err)?;
+    let report = report?;
     writeln!(
         out,
         "extracted {} files, {} bytes",
@@ -271,11 +372,13 @@ fn extract(
     .map_err(failed)
 }
 
-fn verify(s: &Settings, archive: &Path, out: &mut dyn Write) -> Done {
-    let mut r = open(s, archive)?;
+fn verify(s: &Settings, archive: &Path, out: &mut dyn Write, err: &mut dyn Write) -> Done {
+    let (mut r, notes) = reader(s, archive)?;
     let v = r
         .verify()
-        .map_err(|e| failed(format!("{}: {e}", archive.display())))?;
+        .map_err(|e| failed(format!("{}: {e}", archive.display())));
+    say_notes(&notes, err)?;
+    let v = v?;
     writeln!(
         out,
         "{}: verified {} manifests, {} contents, {} bytes",
@@ -378,7 +481,10 @@ mod tests {
     #[test]
     fn version_help_and_bad_arguments() {
         let (code, out, _) = lysis(&["--version"]);
-        assert_eq!((code, out.trim()), (0, lysis::version_line().as_str()));
+        assert_eq!(
+            (code, out.lines().next()),
+            (0, Some(lysis::version_line().as_str()))
+        );
         let (code, out, _) = lysis(&["--help"]);
         assert_eq!(code, 0);
         assert!(out.contains("create"), "{out}");
@@ -391,6 +497,35 @@ mod tests {
         let (code, _, err) = lysis(&["list", "x.lys", "--hash", "md5"]);
         assert_eq!(code, USAGE);
         assert!(err.contains("md5"), "{err}");
+    }
+
+    /// Takes `left` writes, then fails.
+    struct FailsAfter(usize);
+    impl Write for FailsAfter {
+        fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+            if self.0 == 0 {
+                return Err(io::Error::other("closed"));
+            }
+            self.0 -= 1;
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_developer_build_says_so_in_its_version() {
+        let mut out = Vec::new();
+        assert!(version(&mut out, true).is_ok());
+        let text = String::from_utf8(out).expect("utf-8");
+        assert!(text.contains("developer build"), "{text}");
+        let mut out = Vec::new();
+        assert!(version(&mut out, false).is_ok());
+        assert_eq!(out.iter().filter(|b| **b == b'\n').count(), 1);
+        // The version line written, the note not.
+        assert!(version(&mut FailsAfter(2), true).is_err());
+        assert!(say(&["a note".into()], &mut Broken).is_err());
     }
 
     #[test]

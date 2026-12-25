@@ -76,7 +76,10 @@ workspace member, and `cargo build --release --workspace` fails by design.
    on changed Markdown. CI runs them on Linux and Windows on the latest stable
    Rust. On Linux, test with `--target x86_64-unknown-linux-musl` (and
    measure coverage the same way): the plugin tests run the test plugin in
-   the sandbox, which runs only statically linked programs.
+   the sandbox, which runs only statically linked programs. The CLI's plugin
+   scenarios need a developer build: `cargo test -p lysis-cli --features
+   dev-roots --test bdd`, after `cargo test --workspace --lib --bins` has
+   built the test plugin; coverage adds `--features lysis-cli/dev-roots`.
 6. **Conventional Commits.** Format changes are breaking unless they only add
    a codec or prep kind.
 

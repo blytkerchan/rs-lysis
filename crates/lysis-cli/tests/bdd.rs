@@ -4,15 +4,25 @@
 //! `LYSIS_*` variables cleared, so a developer's own config never applies.
 
 use std::fs;
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use cucumber::{World, given, then, when};
+use der::asn1::{GeneralizedTime, OctetString};
+use lysis::HashAlgorithm;
+use lysis::container::{ContainerReader, ContainerWriter};
+use lysis::format::{
+    ArchiveHeader, Codec, CodecInfo, Content, Digest, FileEntry, Manifest, PrepStep, RecordKind,
+    StepId, Trailer, TransformUse, VERSION_V1, encode_record,
+};
 
 #[derive(Debug, Default, World)]
 struct CliWorld {
     dir: Option<tempfile::TempDir>,
     output: Option<Output>,
+    /// The bytes of the crafted file in the last crafted archive.
+    crafted: Vec<u8>,
 }
 
 impl CliWorld {
@@ -42,19 +52,25 @@ impl CliWorld {
     }
 
     fn run(&mut self, args: &[&str]) {
+        self.run_with(args, None);
+    }
+
+    /// Run lysis, with `LYSIS_CONFIG` set to `config` if given.
+    fn run_with(&mut self, args: &[&str], config: Option<&Path>) {
         let dir = self.dir();
         let home = self.home();
         fs::create_dir_all(&home).expect("home");
-        let output = Command::new(env!("CARGO_BIN_EXE_lysis"))
-            .args(args)
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_lysis"));
+        cmd.args(args)
             .current_dir(&dir)
             .env("HOME", &home)
             .env("USERPROFILE", &home)
             .env_remove("LYSIS_CONFIG")
-            .env_remove("LYSIS_HOME")
-            .output()
-            .expect("failed to start lysis");
-        self.output = Some(output);
+            .env_remove("LYSIS_HOME");
+        if let Some(c) = config {
+            cmd.env("LYSIS_CONFIG", c);
+        }
+        self.output = Some(cmd.output().expect("failed to start lysis"));
     }
 }
 
@@ -124,6 +140,12 @@ fn private(_path: &Path, _mode: u32) {}
 #[when(expr = "I run lysis with {string}")]
 fn run_lysis(world: &mut CliWorld, args: String) {
     world.run(&args.split_whitespace().collect::<Vec<_>>());
+}
+
+#[when(expr = "I run lysis with {string} and LYSIS_CONFIG naming the config file")]
+fn run_lysis_named(world: &mut CliWorld, args: String) {
+    let config = world.config_file();
+    world.run_with(&args.split_whitespace().collect::<Vec<_>>(), Some(&config));
 }
 
 #[when("I run lysis with no arguments")]
@@ -220,17 +242,223 @@ fn does_not_exist(world: &mut CliWorld, name: String) {
     assert!(!world.dir().join(&name).exists(), "{name} exists");
 }
 
+/// The test plugin, which `cargo test --workspace` builds beside lysis.
+fn test_plugin() -> PathBuf {
+    let p = Path::new(env!("CARGO_BIN_EXE_lysis")).with_file_name(format!(
+        "lysis-test-plugin{}",
+        lysis_plugin::set::EXE_SUFFIX
+    ));
+    assert!(
+        p.exists(),
+        "{} is missing: build lysis-plugin's test plugin for this target first",
+        p.display()
+    );
+    p
+}
+
+/// The plugin folder, and the folder for the test roots, in the scenario's
+/// home.
+fn plugin_dirs(world: &mut CliWorld) -> (PathBuf, PathBuf) {
+    let lysis = world.home().join(".lysis");
+    (lysis.join("plugins"), lysis.join("roots"))
+}
+
+fn write_config(world: &mut CliWorld, text: &str) {
+    let path = world.config_file();
+    fs::write(&path, text).expect("write");
+    private(&path, 0o600);
+}
+
+#[given("the test plugin is installed and its roots are in the config file")]
+fn plugin_installed(world: &mut CliWorld) {
+    let (plugins, roots) = plugin_dirs(world);
+    for d in [world.home().join(".lysis"), plugins.clone(), roots.clone()] {
+        fs::create_dir_all(&d).expect("mkdir");
+        private(&d, 0o700);
+    }
+    let folder = lysis_testkit::install(
+        &plugins,
+        "lysis-test-plugin",
+        &test_plugin(),
+        lysis_plugin::set::PLATFORM,
+        lysis_plugin::set::EXE_SUFFIX,
+        |m| lysis_testkit::signed_der(m, 0),
+    );
+    private(&folder, 0o700);
+    let mut names = Vec::new();
+    for (i, der) in lysis_testkit::root_ders().iter().enumerate() {
+        let path = roots.join(format!("root{i}.der"));
+        fs::write(&path, der).expect("root");
+        names.push(path.display().to_string());
+    }
+    let list = names.join(", ");
+    // The test CRLs are made for the test clock, not today's, so the CRL
+    // check is off; the timestamps still count.
+    write_config(
+        world,
+        &format!(
+            "dev-plugin-roots: [{list}]\ndev-tsa-roots: [{list}]\nplugin-crl-required: false\n"
+        ),
+    );
+}
+
+#[given("the config file trusts no developer roots")]
+fn no_dev_roots(world: &mut CliWorld) {
+    write_config(world, "plugin-crl-required: false\n");
+}
+
+#[given("other users can write to the plugin folder")]
+fn plugin_dir_open(world: &mut CliWorld) {
+    let (plugins, _) = plugin_dirs(world);
+    private(&plugins, 0o777);
+}
+
+const TEST_PLUGIN: &str = "1.3.6.1.4.1.49974.1.0.1.2.99";
+
+/// Write an archive holding one file, `path`, with these bytes in its blob
+/// and this codec, then give its manifest a table naming the test plugin's
+/// `step` and `prep` for its content, as a writer with the plugin would.
+/// A file to put in a crafted archive: its bytes, and its blob's bytes.
+struct Crafted<'a> {
+    path: &'a str,
+    data: &'a [u8],
+    blob: &'a [u8],
+}
+
+fn craft(
+    world: &mut CliWorld,
+    archive: &str,
+    file: &Crafted<'_>,
+    codec: CodecInfo,
+    step: &str,
+    prep: Vec<PrepStep>,
+) {
+    let header = ArchiveHeader {
+        version: VERSION_V1,
+        digest_algorithm: HashAlgorithm::default(),
+        created: GeneralizedTime::from_system_time(std::time::SystemTime::now()).expect("time"),
+        tool: Some(lysis::version_line()),
+    };
+    let mut w = ContainerWriter::create(Cursor::new(Vec::new()), &header).expect("create");
+    let Crafted { path, data, blob } = *file;
+    let key = Digest::of(w.hash(), data);
+    w.write_blob(
+        key.clone(),
+        codec,
+        data.len() as u64,
+        &mut Cursor::new(blob),
+    )
+    .expect("blob");
+    let prepped = (!prep.is_empty()).then_some(data.len() as u64);
+    w.add_content(Content {
+        original_digest: key.clone(),
+        original_size: data.len() as u64,
+        prep: vec![],
+        parts: vec![key.clone()],
+        restored_digest: None,
+        prepped_size: None,
+    })
+    .expect("content");
+    w.add_file(FileEntry {
+        path: path.into(),
+        content: key,
+        modified: None,
+        mode: None,
+    })
+    .expect("file");
+    let bytes = w.finish().expect("finish").into_inner();
+    let r = ContainerReader::open(Cursor::new(bytes.clone())).expect("open");
+    let offset = r.manifest_offset();
+    let hash = r.header().digest_algorithm;
+    let mut m: Manifest = r.manifest().clone();
+    m.transforms_used = Some(vec![TransformUse {
+        id: step.parse().expect("oid"),
+        format_version: 1,
+        implementation: "lysis-test-plugin 1.0.0".into(),
+    }]);
+    m.contents[0].prep = prep;
+    m.contents[0].prepped_size = prepped;
+    let rec = encode_record(RecordKind::Manifest, &m).expect("manifest");
+    let mut out = bytes[..usize::try_from(offset).expect("small")].to_vec();
+    out.extend(&rec);
+    out.extend(Trailer::record(offset, Digest::of(hash, &rec)).expect("trailer"));
+    let dir = world.dir();
+    fs::write(dir.join(archive), out).expect("archive");
+    world.crafted = data.to_vec();
+}
+
+#[given(expr = "an archive {string} holding {string} made by the test plugin's codec")]
+fn archive_by_codec(world: &mut CliWorld, archive: String, path: String) {
+    let data = format!("the bytes of {path}").into_bytes();
+    // The test plugin's codec xors with 0x5a when its params say so.
+    let blob: Vec<u8> = data.iter().map(|b| b ^ 0x5a).collect();
+    let codec = CodecInfo {
+        codec: StepId::Plugin(0),
+        implementation: None,
+        params: Some(OctetString::new(b"x5a".to_vec()).expect("params")),
+    };
+    let file = Crafted {
+        path: &path,
+        data: &data,
+        blob: &blob,
+    };
+    craft(
+        world,
+        &archive,
+        &file,
+        codec,
+        &format!("{TEST_PLUGIN}.1.1"),
+        vec![],
+    );
+}
+
+#[given(expr = "an archive {string} holding {string} prepped by the test plugin")]
+fn archive_prepped(world: &mut CliWorld, archive: String, path: String) {
+    let data = format!("the bytes of {path}").into_bytes();
+    // The test plugin's prep step passes its stream through.
+    let prep = vec![PrepStep {
+        kind: StepId::Plugin(0),
+        implementation: None,
+        reversible: true,
+        output_size: data.len() as u64,
+        params: None,
+    }];
+    let codec = CodecInfo::builtin(Codec::Stored, lysis::version_line(), None);
+    let blob = data.clone();
+    let file = Crafted {
+        path: &path,
+        data: &data,
+        blob: &blob,
+    };
+    craft(
+        world,
+        &archive,
+        &file,
+        codec,
+        &format!("{TEST_PLUGIN}.2.1"),
+        prep,
+    );
+}
+
+#[then(expr = "{string} holds what was crafted")]
+fn holds_crafted(world: &mut CliWorld, name: String) {
+    let got = fs::read(world.dir().join(&name)).expect("read");
+    assert_eq!(got, world.crafted);
+}
+
 #[tokio::main]
 async fn main() {
     CliWorld::cucumber()
         .fail_on_skipped()
         .filter_run_and_exit("tests/features", |feature, _, scenario| {
-            let unix_only = feature
-                .tags
-                .iter()
-                .chain(&scenario.tags)
-                .any(|t| t == "unix");
-            cfg!(unix) || !unix_only
+            let has = |tag: &str| feature.tags.iter().chain(&scenario.tags).any(|t| t == tag);
+            let dev = cfg!(feature = "dev-roots");
+            // Plugins run sandboxed, which Lysis offers on Linux and Windows.
+            let sandbox = cfg!(any(target_os = "linux", windows));
+            (cfg!(unix) || !has("unix"))
+                && (dev || !has("dev-build"))
+                && (!dev || !has("release-build"))
+                && ((dev && sandbox) || !has("plugins"))
         })
         .await;
 }

@@ -102,6 +102,11 @@ jobs:
         run: cargo test --workspace --target ${{ matrix.target }} --lib --bins
       - name: Acceptance tests (BDD)
         run: cargo test --workspace --target ${{ matrix.target }} --test bdd
+      # A developer build reads plugin roots from the config, so these
+      # scenarios install the test plugin, signed under the test roots, and
+      # read archives with it. The unit tests above built the test plugin.
+      - name: Acceptance tests with plugins (developer build)
+        run: cargo test -p lysis-cli --features dev-roots --target ${{ matrix.target }} --test bdd
       - name: Sandbox tests (system call probes)
         run: cargo test -p lysis-spawn --target ${{ matrix.target }} --test sandbox
       - name: Property tests (proptest)
@@ -154,6 +159,7 @@ jobs:
           PROPTEST_RNG_SEED: "1"
         run: >-
           cargo llvm-cov --branch --workspace
+          --features lysis-cli/dev-roots
           --target x86_64-unknown-linux-musl
           --json --output-path coverage.json
           --fail-under-lines 95
