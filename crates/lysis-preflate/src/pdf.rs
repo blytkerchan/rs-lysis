@@ -2,8 +2,8 @@
 //! reading its cross-reference table, so a damaged or incrementally updated
 //! PDF still works.
 //!
-//! A lexer walks the file once, skipping comments and strings, and notes
-//! each dictionary. A `stream` keyword right after a dictionary starts a
+//! A lexer walks the file twice, once to look for `/Encrypt` and once to
+//! prep, skipping comments and strings, and notes each dictionary. A `stream` keyword right after a dictionary starts a
 //! stream; when that dictionary's filter is FlateDecode (alone, or first in
 //! an array), the stream is zlib: its two header octets and its checksum are
 //! kept, and the deflate stream between them is rebuilt. The stream's data

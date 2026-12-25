@@ -200,8 +200,23 @@ mod tests {
     #[test]
     fn other_steps_and_formats_are_refused() {
         let other = ObjectIdentifier::new_unwrap("1.3.6.1.4.1.49974.1.0.1.2.1.2.3");
+        let params = der::Encode::to_der(&format::Params {
+            prepped_size: 1,
+            original_size: 1,
+            largest_text: 0,
+            largest_compressed: 0,
+            largest_run: 0,
+            parts: 1,
+        })
+        .expect("der");
+        for step in [PREP, PDF] {
+            assert!(Preflate.memory(&step, FORMAT, &params).is_ok());
+        }
         for (step, format) in [(other, FORMAT), (PREP, 2), (PDF, 0)] {
-            assert!(Preflate.memory(&step, format, &[]).is_err());
+            let e = Preflate
+                .memory(&step, format, &params)
+                .expect_err("another step");
+            assert!(e.contains("doesn't read format"), "{e}");
             let e = Preflate
                 .inverse(&step, format, &[], vec![], 0)
                 .expect_err("another step");
