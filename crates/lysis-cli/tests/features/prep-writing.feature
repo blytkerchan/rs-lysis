@@ -165,3 +165,22 @@ Feature: Writing with plugins
     When I run lysis with "extract -C out p.lys"
     Then it succeeds
     And "out/in/notes.txt.gz" holds the same bytes as "in/notes.txt.gz"
+
+  @plugins @preflate
+  Scenario: A PDF is prepped by the preflate plugin's PDF step and read back byte for byte
+    Given lysis-preflate is installed and its roots are in the config file
+    And a folder "in" holding the PDF file "report.pdf" of 200000 bytes of words
+    And a folder "in" holding the gzip file "notes.txt.gz" of 100000 bytes of words
+    When I run lysis with "create --plugin lysis-preflate -o p.lys in"
+    Then it succeeds
+    And the output mentions "2 prepped by a plugin"
+    And the output mentions "reading this archive needs the plugin step 1.3.6.1.4.1.49974.1.0.1.2.1.2.2 format 1"
+    When I run lysis with "list p.lys"
+    Then the output lists "in/report.pdf" prepped by "1.3.6.1.4.1.49974.1.0.1.2.1.2.2 format 1 by lysis-preflate"
+    And the output lists "in/notes.txt.gz" prepped by "1.3.6.1.4.1.49974.1.0.1.2.1.2.1 format 1 by lysis-preflate"
+    When I run lysis with "verify p.lys"
+    Then it succeeds
+    When I run lysis with "extract -C out p.lys"
+    Then it succeeds
+    And "out/in/report.pdf" holds the same bytes as "in/report.pdf"
+    And "out/in/notes.txt.gz" holds the same bytes as "in/notes.txt.gz"

@@ -537,6 +537,25 @@ fn a_folder_gzip(world: &mut CliWorld, folder: String, name: String, n: usize) {
     write_in(world, &folder, &name, &data);
 }
 
+#[given(expr = "a folder {string} holding the PDF file {string} of {int} bytes of words")]
+fn a_folder_pdf(world: &mut CliWorld, folder: String, name: String, n: usize) {
+    use std::io::Write as _;
+    let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    z.write_all(&words(n)).expect("zlib");
+    let data = z.finish().expect("zlib");
+    let mut pdf = b"%PDF-1.7\n1 0 obj\n<< /Type /Catalog >>\nendobj\n".to_vec();
+    pdf.extend_from_slice(
+        format!(
+            "2 0 obj\n<< /Length {} /Filter /FlateDecode >>\nstream\n",
+            data.len()
+        )
+        .as_bytes(),
+    );
+    pdf.extend_from_slice(&data);
+    pdf.extend_from_slice(b"\nendstream\nendobj\ntrailer\n<< /Root 1 0 R >>\n%%EOF\n");
+    write_in(world, &folder, &name, &pdf);
+}
+
 #[given(expr = "the config file also holds {string}")]
 fn config_also(world: &mut CliWorld, line: String) {
     let path = world.config_file();
@@ -595,12 +614,16 @@ fn preflate_installed(world: &mut CliWorld) {
         lysis_plugin::set::EXE_SUFFIX,
         |m| {
             m.plugin_id = PREFLATE.parse().expect("oid");
-            m.transforms = vec![lysis_trust::asn1::TransformOffer {
-                id: format!("{PREFLATE}.2.1").parse().expect("oid"),
-                writes: 1,
-                max_expansion: Some(1032),
-                reads: vec![1],
-            }];
+            // The deflate step and the PDF step.
+            m.transforms = ["2.1", "2.2"]
+                .into_iter()
+                .map(|step| lysis_trust::asn1::TransformOffer {
+                    id: format!("{PREFLATE}.{step}").parse().expect("oid"),
+                    writes: 1,
+                    max_expansion: Some(1032),
+                    reads: vec![1],
+                })
+                .collect();
             lysis_testkit::signed_der_wide(m, PREFLATE)
         },
     );
