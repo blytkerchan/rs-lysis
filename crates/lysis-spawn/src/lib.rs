@@ -53,7 +53,8 @@ pub struct Sandbox {
     pub max_memory: u64,
     /// Whether the sandbox adds Landlock where the kernel has it: always,
     /// in Lysis. Off only to test the seccomp filter on its own, as on a
-    /// kernel without Landlock.
+    /// kernel without Landlock; never off outside tests.
+    #[doc(hidden)]
     pub landlock: bool,
 }
 

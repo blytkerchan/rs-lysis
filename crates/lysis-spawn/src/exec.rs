@@ -59,6 +59,8 @@ fn cloexec_each() {
     } else {
         1 << 16
     };
+    // At most 2^20, the kernel's default `nr_open`; a system that raised it
+    // and runs a kernel before 5.11 could leave higher descriptors open.
     let max = libc::c_int::try_from(max.min(1 << 20)).unwrap_or(1 << 20);
     for fd in 3..max {
         // SAFETY: setting a flag on a descriptor number, open or not, only
