@@ -302,6 +302,22 @@ fn plugin_installed(world: &mut CliWorld) {
     );
 }
 
+#[given("a CRL past its next update from the test timestamp authority's CA is beside the plugin")]
+fn stale_tsa_crl(world: &mut CliWorld) {
+    let (plugins, _) = plugin_dirs(world);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_secs();
+    let mut crl = lysis_testkit::CrlSpec::new(lysis_testkit::TSA_CA_CN[0]);
+    crl.number = Some(vec![2]);
+    crl.this_update = lysis_testkit::SIGNED_AT + lysis_testkit::DAY;
+    crl.next_update = Some(now - lysis_testkit::DAY);
+    let path = plugins.join("lysis-test-plugin").join("tsa.crl");
+    fs::write(&path, crl.issue(&lysis_testkit::tsa_ca(0).key)).expect("crl");
+    private(&path, 0o600);
+}
+
 #[given("the config file trusts no developer roots")]
 fn no_dev_roots(world: &mut CliWorld) {
     write_config(world, "plugin-crl-required: false\n");

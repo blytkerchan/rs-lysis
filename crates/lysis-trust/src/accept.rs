@@ -35,6 +35,7 @@ pub struct AcceptedPlugin {
     digest: DigestAlgorithm,
     signers: Vec<[u8; 32]>,
     ignored: Vec<String>,
+    warnings: Vec<String>,
 }
 
 impl AcceptedPlugin {
@@ -99,6 +100,13 @@ impl AcceptedPlugin {
     #[must_use]
     pub fn signer_certificates(&self) -> &[[u8; 32]] {
         &self.signers
+    }
+
+    /// Warnings for the user about an accepted plugin's checks, such as a
+    /// CRL past its next update.
+    #[must_use]
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
     }
 
     /// Why any signature whose path reaches no built-in root was ignored.
@@ -168,6 +176,7 @@ pub fn accept(
     }
     let mut signers = Vec::new();
     let mut ignored = Vec::new();
+    let warnings = std::cell::RefCell::new(Vec::new());
     for s in &signed.signatures {
         let ctx = Context {
             bundle: &bundle,
@@ -176,6 +185,7 @@ pub fn accept(
             policy,
             limits,
             now,
+            warnings: &warnings,
         };
         match signature(s, m, digest, &ctx)? {
             Ok(signer) => signers.push(signer),
@@ -198,6 +208,7 @@ pub fn accept(
         digest,
         signers,
         ignored,
+        warnings: warnings.into_inner(),
     })
 }
 
@@ -262,6 +273,19 @@ struct Context<'a> {
     policy: &'a TrustPolicy,
     limits: &'a TrustLimits,
     now: u64,
+    /// Warnings found so far, each once.
+    warnings: &'a std::cell::RefCell<Vec<String>>,
+}
+
+impl Context<'_> {
+    fn warn(&self, found: Vec<String>) {
+        let mut w = self.warnings.borrow_mut();
+        for f in found {
+            if !w.contains(&f) {
+                w.push(f);
+            }
+        }
+    }
 }
 
 /// Parse the carried certificates and refuse an ambiguous bundle: two with
@@ -305,6 +329,7 @@ fn signature(
         policy,
         limits,
         now,
+        warnings: _,
     } = *ctx;
     let roots = &store.roots;
     let info = &s.signer_info;
@@ -338,7 +363,7 @@ fn signature(
             let der = token
                 .to_der()
                 .or_else(|e| damaged(format!("a timestamp doesn't re-encode: {e}")))?;
-            let stamp = tsp::check(
+            let (stamp, found) = tsp::check(
                 &der,
                 info.signature.as_bytes(),
                 &store.tsa_roots,
@@ -347,8 +372,12 @@ fn signature(
                 limits,
                 now,
             )?;
+            ctx.warn(found);
             path.check(policy, chain::At::Stamped(stamp.lo, stamp.hi))?;
-            crl::When::Signed(stamp.hi)
+            crl::When::Signed {
+                at: stamp.hi,
+                grace: policy.crl_grace(),
+            }
         }
         None if policy.timestamp_required() => {
             return refused(format!(
@@ -361,7 +390,14 @@ fn signature(
             crl::When::Now(now)
         }
     };
-    crl::check(&path, crls, when, policy)?;
+    ctx.warn(crl::check(
+        &path,
+        crls,
+        when,
+        crl::Role::Signer,
+        policy,
+        now,
+    )?);
     let alg = SignatureAlgorithm::from_identifier(&info.algorithm);
     if alg != Some(signer.key_alg) {
         return refused("a signature's algorithm isn't its signer's key algorithm");

@@ -617,6 +617,15 @@ pub fn load(s: &PluginSettings, notes: &mut Vec<String>) -> Result<Option<Plugin
             escape(why.as_bytes())
         ));
     }
+    for p in set.plugins() {
+        for w in p.accepted().warnings() {
+            notes.push(format!(
+                "warning: the plugin {}: {}",
+                p.accepted().name(),
+                escape(w.as_bytes())
+            ));
+        }
+    }
     Ok(Some(set))
 }
 
