@@ -540,20 +540,22 @@ impl Drop for Attributes {
 /// Start `cmd` with `stdio` (the child's ends of its pipes) as its standard
 /// input, output and error.
 pub(crate) fn start(cmd: &Command, stdio: [&OwnedHandle; 3]) -> io::Result<Child> {
+    let ctx =
+        |what: &'static str| move |e: io::Error| io::Error::new(e.kind(), format!("{what}: {e}"));
     let pipes = [
-        inheritable(stdio[0])?,
-        inheritable(stdio[1])?,
-        inheritable(stdio[2])?,
+        inheritable(stdio[0]).map_err(ctx("handing on its pipes"))?,
+        inheritable(stdio[1]).map_err(ctx("handing on its pipes"))?,
+        inheritable(stdio[2]).map_err(ctx("handing on its pipes"))?,
     ];
     let handles: [HANDLE; 3] = [
         pipes[0].as_raw_handle(),
         pipes[1].as_raw_handle(),
         pipes[2].as_raw_handle(),
     ];
-    let job = job(cmd.max_memory, cmd.sandboxed)?;
+    let job = job(cmd.max_memory, cmd.sandboxed).map_err(ctx("making its job object"))?;
     let jobs: [HANDLE; 1] = [job.as_raw_handle()];
     let sid = if cmd.sandboxed {
-        Some(container()?)
+        Some(container().map_err(ctx("finding its AppContainer"))?)
     } else {
         None
     };
@@ -563,10 +565,11 @@ pub(crate) fn start(cmd: &Command, stdio: [&OwnedHandle; 3]) -> io::Result<Child
         CapabilityCount: 0,
         Reserved: 0,
     };
-    let mut attrs = Attributes::new(if cmd.sandboxed { 3 } else { 2 })?;
+    let mut attrs = Attributes::new(if cmd.sandboxed { 3 } else { 2 })
+        .map_err(ctx("listing its attributes"))?;
     // SAFETY: each value is the type its attribute takes and lives until
     // the end of this function, after CreateProcessW.
-    unsafe {
+    let set = unsafe {
         attrs.set(
             PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
             handles.as_ptr().cast(),
@@ -584,7 +587,9 @@ pub(crate) fn start(cmd: &Command, stdio: [&OwnedHandle; 3]) -> io::Result<Child
                 size_of_val(&caps),
             )?;
         }
-    }
+        Ok::<(), io::Error>(())
+    };
+    set.map_err(ctx("setting its attributes"))?;
     let mut si = STARTUPINFOEXW::default();
     si.StartupInfo.cb = u32::try_from(size_of::<STARTUPINFOEXW>()).unwrap_or(u32::MAX);
     si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
@@ -617,7 +622,9 @@ pub(crate) fn start(cmd: &Command, stdio: [&OwnedHandle; 3]) -> io::Result<Child
     if ok == 0 {
         // SAFETY: reading the calling thread's last error.
         let code = unsafe { GetLastError() };
-        return Err(io::Error::from_raw_os_error(code.cast_signed()));
+        return Err(ctx("CreateProcessW")(io::Error::from_raw_os_error(
+            code.cast_signed(),
+        )));
     }
     // SAFETY: CreateProcessW gave us both handles, owned by nothing else.
     let (process, thread) = unsafe {
@@ -657,6 +664,11 @@ pub fn command(
     cmd.max_memory = Some(usize::try_from(sandbox.max_memory).unwrap_or(usize::MAX));
     cmd.sandboxed = sandbox.enabled;
     if sandbox.enabled {
+        // CreateProcessW sets an AppContainer's own LOCALAPPDATA from the
+        // one it is given, and fails without it (ERROR_ENVVAR_NOT_FOUND).
+        if let (Some(vars), Some(v)) = (cmd.env.as_mut(), std::env::var_os("LOCALAPPDATA")) {
+            vars.push(("LOCALAPPDATA".into(), v));
+        }
         let sid = container()?;
         let folder = program.path().parent().unwrap_or(program.path());
         grant(folder, &sid)?;
