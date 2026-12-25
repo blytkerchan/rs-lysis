@@ -77,8 +77,21 @@ pub const MAX_PLUGIN_STEPS: LimitSpec = LimitSpec {
     ceiling: 1 << 24,
 };
 
+/// `max-plugin-stream`: the most octets a plugin step is given or gives
+/// back at once. A plugin undoes a whole part or prepped stream in memory,
+/// so this bounds what reading an archive with plugins holds.
+pub const MAX_PLUGIN_STREAM: LimitSpec = LimitSpec {
+    name: "max-plugin-stream",
+    floor: KIB,
+    default: GIB,
+    ceiling: 64 * GIB,
+};
+
+/// How many limits there are.
+pub const COUNT: usize = 8;
+
 /// Every limit, for listing and for checking a configuration.
-pub const ALL: [LimitSpec; 7] = [
+pub const ALL: [LimitSpec; COUNT] = [
     MAX_HEADER,
     MAX_BLOB_PREFIX,
     MAX_MANIFEST,
@@ -86,6 +99,7 @@ pub const ALL: [LimitSpec; 7] = [
     MAX_ZSTD_WINDOW_LOG,
     MAX_XZ_MEMORY,
     MAX_PLUGIN_STEPS,
+    MAX_PLUGIN_STREAM,
 ];
 
 /// The limits a reader applies.
@@ -105,6 +119,8 @@ pub struct ReaderLimits {
     pub max_xz_memory: u64,
     /// See [`MAX_PLUGIN_STEPS`].
     pub max_plugin_steps: u64,
+    /// See [`MAX_PLUGIN_STREAM`].
+    pub max_plugin_stream: u64,
 }
 
 impl Default for ReaderLimits {
@@ -117,6 +133,7 @@ impl Default for ReaderLimits {
             max_zstd_window_log: MAX_ZSTD_WINDOW_LOG.default,
             max_xz_memory: MAX_XZ_MEMORY.default,
             max_plugin_steps: MAX_PLUGIN_STEPS.default,
+            max_plugin_stream: MAX_PLUGIN_STREAM.default,
         }
     }
 }
@@ -124,7 +141,7 @@ impl Default for ReaderLimits {
 impl ReaderLimits {
     /// Each limit with its spec, in the order of [`ALL`].
     #[must_use]
-    pub fn values(&self) -> [(LimitSpec, u64); 7] {
+    pub fn values(&self) -> [(LimitSpec, u64); COUNT] {
         [
             (MAX_HEADER, self.max_header),
             (MAX_BLOB_PREFIX, self.max_blob_prefix),
@@ -133,13 +150,14 @@ impl ReaderLimits {
             (MAX_ZSTD_WINDOW_LOG, self.max_zstd_window_log),
             (MAX_XZ_MEMORY, self.max_xz_memory),
             (MAX_PLUGIN_STEPS, self.max_plugin_steps),
+            (MAX_PLUGIN_STREAM, self.max_plugin_stream),
         ]
     }
 
     /// Limits from values in the order of [`ALL`], the inverse of
     /// [`Self::values`].
     #[must_use]
-    pub const fn from_values(v: [u64; 7]) -> Self {
+    pub const fn from_values(v: [u64; COUNT]) -> Self {
         Self {
             max_header: v[0],
             max_blob_prefix: v[1],
@@ -148,6 +166,7 @@ impl ReaderLimits {
             max_zstd_window_log: v[4],
             max_xz_memory: v[5],
             max_plugin_steps: v[6],
+            max_plugin_stream: v[7],
         }
     }
 
@@ -181,9 +200,9 @@ mod tests {
 
     #[test]
     fn values_round_trip() {
-        let l = ReaderLimits::from_values([1, 2, 3, 4, 5, 6, 7]);
+        let l = ReaderLimits::from_values([1, 2, 3, 4, 5, 6, 7, 8]);
         let v: Vec<u64> = l.values().iter().map(|x| x.1).collect();
-        assert_eq!(v, [1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(v, [1, 2, 3, 4, 5, 6, 7, 8]);
         for (i, (spec, _)) in l.values().iter().enumerate() {
             assert_eq!(*spec, ALL[i]);
         }

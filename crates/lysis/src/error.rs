@@ -24,6 +24,8 @@ pub enum Error {
     Limit(String),
     /// The content needs a plugin step that no installed plugin offers.
     NeedsPlugin(String),
+    /// A plugin that undoes a step failed, or couldn't be run.
+    Plugin(String),
 }
 
 impl fmt::Display for Error {
@@ -37,6 +39,7 @@ impl fmt::Display for Error {
             Self::Usage(m) => write!(f, "{m}"),
             Self::Limit(m) => write!(f, "over a reader limit: {m}"),
             Self::NeedsPlugin(m) => write!(f, "needs a plugin: {m}"),
+            Self::Plugin(m) => write!(f, "a plugin failed: {m}"),
         }
     }
 }
@@ -55,6 +58,7 @@ impl Error {
             Self::Usage(m) => Self::Usage(m.clone()),
             Self::Limit(m) => Self::Limit(m.clone()),
             Self::NeedsPlugin(m) => Self::NeedsPlugin(m.clone()),
+            Self::Plugin(m) => Self::Plugin(m.clone()),
         }
     }
 }
@@ -120,6 +124,7 @@ mod tests {
             Error::NeedsPlugin("p".into()).to_string(),
             "needs a plugin: p"
         );
+        assert_eq!(Error::Plugin("q".into()).to_string(), "a plugin failed: q");
         assert!(format_err::<()>("m").is_err());
         for e in [
             io,
@@ -130,6 +135,7 @@ mod tests {
             Error::Usage("u".into()),
             Error::Limit("l".into()),
             Error::NeedsPlugin("p".into()),
+            Error::Plugin("q".into()),
         ] {
             assert_eq!(e.again().to_string(), e.to_string());
         }

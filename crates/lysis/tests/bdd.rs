@@ -911,13 +911,27 @@ fn extract_crafted(world: &mut LibWorld, path: String) {
 #[then(expr = "the plugins were asked to undo {string} format {int} as {string} into {int} octets")]
 fn plugins_asked(world: &mut LibWorld, id: String, format: u64, role: String, size: u64) {
     let want = format!("{id} format {format} as {role} into {size} octets");
-    let asked = world.plugins.as_ref().expect("plugins").asked.borrow().clone();
+    let asked = world
+        .plugins
+        .as_ref()
+        .expect("plugins")
+        .asked
+        .borrow()
+        .clone();
     assert!(asked.contains(&want), "{asked:?}");
 }
 
 #[then("the plugins were asked nothing")]
 fn plugins_asked_nothing(world: &mut LibWorld) {
-    assert!(world.plugins.as_ref().expect("plugins").asked.borrow().is_empty());
+    assert!(
+        world
+            .plugins
+            .as_ref()
+            .expect("plugins")
+            .asked
+            .borrow()
+            .is_empty()
+    );
 }
 
 #[then("verifying the archive with the plugins succeeds")]
