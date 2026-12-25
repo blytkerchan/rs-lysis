@@ -171,8 +171,14 @@ Feature: Running a plugin as a separate program
 
   Scenario: A plugin starts with an empty environment
     Given the host's own environment is not empty
+    And the sandbox is off
     And the test plugin in mode "env"
-    Then the plugin's impl is "env 0"
+    Then the plugin's impl is "env "
+
+  Scenario: A sandboxed plugin's environment holds only what its sandbox sets
+    Given the host's own environment is not empty
+    And the test plugin in mode "env"
+    Then the plugin's environment holds only what its sandbox sets
 
   @linux
   Scenario: A plugin that allocates past its memory limit fails

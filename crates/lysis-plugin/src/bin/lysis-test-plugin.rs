@@ -299,14 +299,18 @@ fn main() {
             } else if mode == "fork" {
                 format!("child {}", spawn_self("sleep", false, false))
             } else if mode == "env" {
-                let n = std::env::vars_os()
-                    .filter(|(k, _)| {
+                let mut names: Vec<String> = std::env::vars_os()
+                    .map(|(k, _)| k.to_string_lossy().into_owned())
+                    .filter(|k| {
                         // Coverage's own: the host passes the first under
                         // coverage only, and the profiler sets the second.
-                        !k.to_string_lossy().contains("LLVM_PROFILE")
+                        !k.contains("LLVM_PROFILE")
                     })
-                    .count();
-                format!("env {n}")
+                    .collect();
+                names.sort();
+                let mut said = format!("env {}", names.join(","));
+                said.truncate(120);
+                said
             } else {
                 h.implementation
             };

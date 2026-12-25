@@ -369,6 +369,22 @@ fn speaks(w: &mut HostWorld, v: u64) {
     assert_eq!(plugin(w).hello().version, v);
 }
 
+/// On Windows an AppContainer's start sets its own `LOCALAPPDATA`, `TEMP`
+/// and `TMP` (folders of its own); Linux's sandbox sets nothing.
+#[then("the plugin's environment holds only what its sandbox sets")]
+fn sandbox_env(w: &mut HostWorld) {
+    let allowed: &[&str] = if cfg!(windows) && HAS_SANDBOX {
+        &["LOCALAPPDATA", "TEMP", "TMP"]
+    } else {
+        &[]
+    };
+    let said = plugin(w).hello().implementation.clone();
+    let names = said.strip_prefix("env ").expect("env");
+    for n in names.split(',').filter(|n| !n.is_empty()) {
+        assert!(allowed.contains(&n), "{n} in {said}");
+    }
+}
+
 #[then(expr = "the plugin's impl is {string}")]
 fn impl_is(w: &mut HostWorld, s: String) {
     assert_eq!(plugin(w).hello().implementation, s);
