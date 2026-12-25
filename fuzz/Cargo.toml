@@ -38,6 +38,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "preflate_pdf_forward"
+path = "fuzz_targets/preflate_pdf_forward.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "trailer"
 path = "fuzz_targets/trailer.rs"
 test = false
