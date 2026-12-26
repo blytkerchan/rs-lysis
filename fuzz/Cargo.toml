@@ -11,8 +11,10 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4.10"
+der = { version = "0.8.3", features = ["derive", "oid", "std"] }
 lysis = { path = "../crates/lysis" }
 lysis-plugin = { path = "../crates/lysis-plugin" }
+lysis-preflate = { path = "../crates/lysis-preflate" }
 lysis-trust = { path = "../crates/lysis-trust", features = ["dev-roots"] }
 # Test roots for the plugin_manifest target, made from fixed seeds.
 lysis-testkit = { path = "../crates/lysis-testkit" }
@@ -20,6 +22,20 @@ lysis-testkit = { path = "../crates/lysis-testkit" }
 # Not part of the main workspace: the targets need nightly and libFuzzer,
 # and every other build uses stable on Linux and Windows.
 [workspace]
+
+[[bin]]
+name = "preflate_undo"
+path = "fuzz_targets/preflate_undo.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "preflate_forward"
+path = "fuzz_targets/preflate_forward.rs"
+test = false
+doc = false
+bench = false
 
 [[bin]]
 name = "trailer"
