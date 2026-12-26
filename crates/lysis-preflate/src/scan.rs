@@ -1,6 +1,7 @@
 //! Finding the deflate streams in a gzip, ZIP or PNG file by reading the
 //! format's own structure, never by looking for a stream's first octets in
-//! the middle of the file.
+//! the middle of the file; and, through [`crate::pdf`], a PDF's FlateDecode
+//! streams.
 //!
 //! Whatever the parsing finds, every octet of the file ends up in a part, in
 //! order, and every deflate part is one preflate rebuilds exactly; so a file
@@ -48,6 +49,8 @@ pub enum Kind {
     Zip,
     /// PNG.
     Png,
+    /// PDF, which only the PDF step takes.
+    Pdf,
 }
 
 const GZIP: &[u8] = &[0x1f, 0x8b, 8];
@@ -63,6 +66,8 @@ pub fn kind(head: &[u8]) -> Option<Kind> {
         Some(Kind::Zip)
     } else if head.starts_with(PNG) {
         Some(Kind::Png)
+    } else if crate::pdf::is_pdf(head) {
+        Some(Kind::Pdf)
     } else {
         None
     }
@@ -93,7 +98,7 @@ impl Budget {
     }
 
     /// The deflate stream at the start of `data`, within what's left.
-    fn take(&mut self, data: &[u8]) -> Option<Stream> {
+    pub(crate) fn take(&mut self, data: &[u8]) -> Option<Stream> {
         if data.len() > self.look {
             self.look = 0;
             return None;
@@ -117,13 +122,14 @@ pub fn parts(file: &[u8], kind: Kind, budget: &mut Budget) -> Vec<Part> {
         Kind::Gzip => gzip(file, budget, &mut out),
         Kind::Zip => zip(file, budget, &mut out),
         Kind::Png => png(file, budget, &mut out),
+        Kind::Pdf => crate::pdf::pdf(file, budget, &mut out),
     }
     out.finish(file.len())
 }
 
 /// Parts as they're found: kept octets accumulate until the next stream.
 #[derive(Debug, Default)]
-struct Parts {
+pub(crate) struct Parts {
     parts: Vec<Part>,
     /// Where the kept octets not yet in a part start.
     kept: usize,
@@ -131,7 +137,7 @@ struct Parts {
 
 impl Parts {
     /// Keep everything up to `at`, then add `p`, which ends at `end`.
-    fn add(&mut self, at: usize, p: Part, end: usize) {
+    pub(crate) fn add(&mut self, at: usize, p: Part, end: usize) {
         if at > self.kept {
             self.parts.push(Part::Raw(self.kept..at));
         }
@@ -139,7 +145,7 @@ impl Parts {
         self.kept = end;
     }
 
-    fn finish(mut self, len: usize) -> Vec<Part> {
+    pub(crate) fn finish(mut self, len: usize) -> Vec<Part> {
         if len > self.kept {
             self.parts.push(Part::Raw(self.kept..len));
         }
@@ -331,6 +337,7 @@ mod tests {
         assert_eq!(kind(b"PK\x03\x04"), Some(Kind::Zip));
         assert_eq!(kind(PNG), Some(Kind::Png));
         assert_eq!(kind(b"\x1f\x8b"), None);
+        assert_eq!(kind(b"%PDF-1.7"), Some(Kind::Pdf));
     }
 
     #[test]
