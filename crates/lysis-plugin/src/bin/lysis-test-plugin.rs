@@ -31,13 +31,37 @@ fn offers() -> Vec<Offer> {
             id: P,
             writes: 1,
             reads: vec![1],
-            max_expansion: Some(1),
+            max_expansion: Some(4),
         },
     ]
 }
 
+/// The keystream P undoes: the same every run, and the same as the CLI's
+/// scenarios use to hide text in a file P takes.
+fn keystream(n: usize) -> impl Iterator<Item = u8> {
+    let mut x: u64 = 0x2545_f491_4f6c_dd1d;
+    (0..n).map(move |_| {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        (x >> 32) as u8
+    })
+}
+
+/// "PK" and then the rest xored with the keystream: P's forward with the
+/// params "ks", and its own inverse.
+fn unhide(input: &[u8]) -> Vec<u8> {
+    let (head, rest) = input.split_at(input.len().min(2));
+    let mut v = head.to_vec();
+    v.extend(rest.iter().zip(keystream(rest.len())).map(|(a, b)| a ^ b));
+    v
+}
+
 /// X xors every octet with 0x5a; P takes streams that start with "PK" and
-/// passes them through.
+/// undoes the keystream on what follows, except for a stream that starts
+/// "PKfail" (fails), "PKdecline" (declined), "PKgrow" (twice as long,
+/// within P's bound of 4) or "PKhuge" (five times as long, past it). A stream P is given that doesn't start with "PK"
+/// passes through.
 struct Test {
     implementation: String,
 }
@@ -52,10 +76,10 @@ impl Transform for Test {
     }
 
     fn memory(&mut self, _: &ObjectIdentifier, _: u64, params: &[u8]) -> Result<u64, String> {
-        if params == b"fail" {
-            Err("can't say".into())
-        } else {
-            Ok(4096)
+        match params {
+            b"fail" => Err("can't say".into()),
+            b"ksbig" => Ok(2 << 30),
+            _ => Ok(4096),
         }
     }
 
@@ -76,6 +100,27 @@ impl Transform for Test {
                     data: v[..1].to_vec(),
                 })
             }
+            i if *id == P && i.starts_with(b"PKfail") => Err("asked to fail".into()),
+            i if *id == P && i.starts_with(b"PKdecline") => Ok(Forwarded::Declined),
+            i if *id == P && i.starts_with(b"PKgrow") => Ok(Forwarded::Output {
+                params: vec![],
+                data: [i, i].concat(),
+            }),
+            i if *id == P && i.starts_with(b"PKhuge") => Ok(Forwarded::Output {
+                params: vec![],
+                data: [i, i, i, i, i].concat(),
+            }),
+            i if *id == P && i.starts_with(b"PK") => {
+                // A stream whose text starts "big" says undoing it needs
+                // 2 GiB, more than a default reader allows.
+                let data = unhide(i);
+                let params = if data[2..].starts_with(b"big") {
+                    b"ksbig".to_vec()
+                } else {
+                    b"ks".to_vec()
+                };
+                Ok(Forwarded::Output { params, data })
+            }
             _ if *id == P => Ok(Forwarded::Output {
                 params: vec![],
                 data: input,
@@ -95,10 +140,10 @@ impl Transform for Test {
         input: Vec<u8>,
         _: u64,
     ) -> Result<Vec<u8>, String> {
-        if params == b"x5a" {
-            Ok(input.iter().map(|b| b ^ 0x5a).collect())
-        } else {
-            Ok(input)
+        match params {
+            b"x5a" => Ok(input.iter().map(|b| b ^ 0x5a).collect()),
+            b"ks" | b"ksbig" => Ok(unhide(&input)),
+            _ => Ok(input),
         }
     }
 }

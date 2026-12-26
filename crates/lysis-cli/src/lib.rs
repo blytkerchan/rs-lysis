@@ -19,9 +19,10 @@ use std::io::{BufReader, Write};
 use std::path::{Path, PathBuf};
 
 use clap::{Parser, Subcommand};
-use lysis::archive::{ArchiveReader, ArchiveWriter, Outcome};
-use lysis::format::StepId;
+use lysis::archive::{ArchiveReader, ArchiveWriter, Outcome, PrepOutcome};
+use lysis::format::{StepId, TransformUse};
 use lysis::steps::Role;
+use lysis_plugin::error::escape;
 
 use lysis::files::{self, ExtractOptions};
 
@@ -159,6 +160,17 @@ fn version(out: &mut dyn Write, dev: bool) -> Done {
 
 fn dispatch(command: Command, env: &dyn Env, out: &mut dyn Write, err: &mut dyn Write) -> Done {
     let resolve = |a: &SettingArgs| Settings::resolve(a, env).map_err(usage);
+    // --plugin turns plugins on even with --no-config, so only the
+    // commands that write (or show settings) take it.
+    let reading = |a: &SettingArgs| {
+        if a.plugin.iter().any(Option::is_some) {
+            Err(usage(
+                "--plugin names a plugin to write with; only create and config take it",
+            ))
+        } else {
+            resolve(a)
+        }
+    };
     match command {
         Command::Create {
             output,
@@ -166,7 +178,7 @@ fn dispatch(command: Command, env: &dyn Env, out: &mut dyn Write, err: &mut dyn 
             paths,
             settings,
         } => create(&resolve(&settings)?, &output, &directory, &paths, out, err),
-        Command::List { archive, settings } => list(&resolve(&settings)?, &archive, out, err),
+        Command::List { archive, settings } => list(&reading(&settings)?, &archive, out, err),
         Command::Extract {
             archive,
             directory,
@@ -175,9 +187,9 @@ fn dispatch(command: Command, env: &dyn Env, out: &mut dyn Write, err: &mut dyn 
             settings,
         } => {
             let opts = ExtractOptions { paths, overwrite };
-            extract(&resolve(&settings)?, &archive, &directory, &opts, out, err)
+            extract(&reading(&settings)?, &archive, &directory, &opts, out, err)
         }
-        Command::Verify { archive, settings } => verify(&resolve(&settings)?, &archive, out, err),
+        Command::Verify { archive, settings } => verify(&reading(&settings)?, &archive, out, err),
         Command::Config { settings } => show_config(&resolve(&settings)?, out),
     }
 }
@@ -205,6 +217,107 @@ fn create(
             "nothing to archive: no regular files under those paths",
         ));
     }
+    // A plugin named for writing must be there before anything is written.
+    let mut prep = (s.plugins.enabled.value && !s.plugins.write_with.value.is_empty())
+        .then(|| Plugins::for_writing(&s.plugins));
+    let notes = prep.as_ref().map(Plugins::notes);
+    if let Some(p) = prep.as_mut()
+        && let Err(e) = p.check_writing()
+    {
+        say_notes(&notes, err)?;
+        return Err(failed(e));
+    }
+    let prepping = prep.is_some();
+    let written = write_archive(s, output, &found.files, prep);
+    say_notes(&notes, err)?;
+    let (size, report) = written?;
+    let mut needs: Vec<TransformUse> = Vec::new();
+    let mut prepped = 0usize;
+    for f in &report.files {
+        let Outcome::Written { prep: Some(p), .. } = &f.outcome else {
+            continue;
+        };
+        match &p.outcome {
+            PrepOutcome::Won { .. } => {
+                prepped += 1;
+                if let Some(step) = &p.step
+                    && !needs.contains(step)
+                {
+                    needs.push(step.clone());
+                }
+            }
+            PrepOutcome::NotUsed(why) => {
+                writeln!(
+                    err,
+                    "lysis: note: {}: not prepped: {}",
+                    f.path,
+                    escape(why.as_bytes())
+                )
+                .map_err(failed)?;
+            }
+            // A prepped candidate that was smaller but didn't round-trip.
+            PrepOutcome::Lost { .. } => {
+                if let Outcome::Written { fallbacks, .. } = &f.outcome
+                    && let Some((_, why)) =
+                        fallbacks.iter().find(|(_, w)| w.starts_with("prepped: "))
+                {
+                    writeln!(
+                        err,
+                        "lysis: note: {}: not prepped: {}",
+                        f.path,
+                        escape(why.as_bytes())
+                    )
+                    .map_err(failed)?;
+                }
+            }
+        }
+    }
+    let written = report
+        .files
+        .iter()
+        .filter(|f| matches!(f.outcome, Outcome::Written { .. }))
+        .count();
+    let bytes: u64 = report.files.iter().map(|f| f.size).sum();
+    let prepped = if prepping {
+        format!(", {prepped} prepped by a plugin")
+    } else {
+        String::new()
+    };
+    writeln!(
+        out,
+        "{}: {} files, {written} compressed{prepped}, {} already in the archive; {bytes} bytes in, {size} bytes written",
+        output.display(),
+        report.files.len(),
+        report.files.len() - written,
+    )
+    .map_err(failed)?;
+    for step in &needs {
+        writeln!(out, "reading this archive needs {}", need_line(step)).map_err(failed)?;
+    }
+    if !found.skipped.is_empty() {
+        writeln!(out, "skipped {} paths (see above)", found.skipped.len()).map_err(failed)?;
+    }
+    Ok(())
+}
+
+/// A plugin step an archive needs, as create and list name it.
+fn need_line(step: &TransformUse) -> String {
+    format!(
+        "the plugin step {} format {} ({})",
+        step.id,
+        step.format_version,
+        escape(step.implementation.as_bytes())
+    )
+}
+
+/// Write the archive at `output` from `files`, prepping them with `prep`
+/// when it is given, and return its size and the writer's report.
+fn write_archive(
+    s: &Settings,
+    output: &Path,
+    files: &[files::SourceFile],
+    prep: Option<Plugins>,
+) -> Result<(u64, lysis::archive::Report), Stop> {
     let folder = match output.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
@@ -212,7 +325,10 @@ fn create(
     let tmp = tempfile::NamedTempFile::new_in(folder)
         .map_err(|e| failed(format!("{}: {e}", folder.display())))?;
     let mut writer = ArchiveWriter::create(tmp, s.options()).map_err(failed)?;
-    for f in &found.files {
+    if let Some(p) = prep {
+        writer.set_prep_plugins(Box::new(p));
+    }
+    for f in files {
         writer
             .add_file(&f.archive_path, &f.path, f.meta)
             .map_err(|e| failed(format!("{}: {e}", f.path.display())))?;
@@ -222,24 +338,7 @@ fn create(
     let size = tmp.as_file().metadata().map_err(failed)?.len();
     tmp.persist_noclobber(output)
         .map_err(|e| failed(format!("{}: {}", output.display(), e.error)))?;
-    let written = report
-        .files
-        .iter()
-        .filter(|f| matches!(f.outcome, Outcome::Written { .. }))
-        .count();
-    let bytes: u64 = report.files.iter().map(|f| f.size).sum();
-    writeln!(
-        out,
-        "{}: {} files, {written} compressed, {} already in the archive; {bytes} bytes in, {size} bytes written",
-        output.display(),
-        report.files.len(),
-        report.files.len() - written,
-    )
-    .map_err(failed)?;
-    if !found.skipped.is_empty() {
-        writeln!(out, "skipped {} paths (see above)", found.skipped.len()).map_err(failed)?;
-    }
-    Ok(())
+    Ok((size, report))
 }
 
 fn open(s: &Settings, archive: &Path) -> Result<ArchiveReader<BufReader<File>>, Stop> {
@@ -287,6 +386,7 @@ fn steps_of(
     r: &mut ArchiveReader<BufReader<File>>,
     entry: &lysis::format::FileEntry,
     plugins: &mut Option<Plugins>,
+    needs: &mut Vec<TransformUse>,
 ) -> lysis::Result<String> {
     let mut steps = Vec::new();
     let prep: Vec<StepId> = r
@@ -294,11 +394,17 @@ fn steps_of(
         .map(|c| c.prep.iter().map(|p| p.kind.clone()).collect())
         .unwrap_or_default();
     for kind in prep {
-        steps.push(name_step(r, &kind, Role::Prep, plugins)?);
+        steps.push(name_step(r, &kind, Role::Prep, plugins, needs)?);
     }
     let mut codecs = Vec::new();
     for part in r.parts(entry)? {
-        codecs.push(name_step(r, &part.codec.codec, Role::Codec, plugins)?);
+        codecs.push(name_step(
+            r,
+            &part.codec.codec,
+            Role::Codec,
+            plugins,
+            needs,
+        )?);
     }
     if !codecs.is_empty() {
         steps.push(codecs.join("+"));
@@ -315,10 +421,14 @@ fn name_step(
     id: &StepId,
     role: Role,
     plugins: &mut Option<Plugins>,
+    needs: &mut Vec<TransformUse>,
 ) -> lysis::Result<String> {
     match id {
         StepId::Plugin(i) => {
             let step = r.plugin_step(*i, role)?;
+            if !needs.contains(&step) {
+                needs.push(step.clone());
+            }
             Ok(plugins
                 .as_mut()
                 .map_or_else(|| plugins::describe_off(&step), |p| p.describe(&step)))
@@ -331,22 +441,36 @@ fn list(s: &Settings, archive: &Path, out: &mut dyn Write, err: &mut dyn Write) 
     let mut r = open(s, archive)?;
     let mut installed = plugins(s);
     let notes = installed.as_ref().map(Plugins::notes);
-    let listed = list_entries(&mut r, &mut installed, out);
+    let mut needs = Vec::new();
+    let listed = list_entries(&mut r, &mut installed, &mut needs, out);
     say_notes(&notes, err)?;
-    listed
+    listed?;
+    // An archive a plugin helped write says so, since a reader without
+    // that plugin can't read those files.
+    for step in &needs {
+        writeln!(
+            err,
+            "lysis: note: reading this archive needs {}",
+            need_line(step)
+        )
+        .map_err(failed)?;
+    }
+    Ok(())
 }
 
+/// List every entry, and gather in `needs` the plugin steps they use.
 fn list_entries(
     r: &mut ArchiveReader<BufReader<File>>,
     plugins: &mut Option<Plugins>,
+    needs: &mut Vec<TransformUse>,
     out: &mut dyn Write,
 ) -> Done {
     for entry in r.entries().to_vec() {
         let parts = r.parts(&entry).map_err(failed)?;
         let size: u64 = parts.iter().map(|p| p.decoded_size).sum();
         let size = r.content(&entry).map_or(size, |c| c.original_size);
-        let steps =
-            steps_of(r, &entry, plugins).map_err(|e| failed(format!("{}: {e}", entry.path)))?;
+        let steps = steps_of(r, &entry, plugins, needs)
+            .map_err(|e| failed(format!("{}: {e}", entry.path)))?;
         writeln!(out, "{}\t{size}\t{steps}", entry.path).map_err(failed)?;
     }
     Ok(())
