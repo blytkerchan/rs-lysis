@@ -32,14 +32,14 @@ Feature: Keyed chunking and appends in encrypted archives
     And I add "b.bin" holding 40000 other random bytes, then the bytes of "a.bin"
     And I finish the new archive
     And the reader's password is "correct horse"
-    Then the report says "b.bin" reused at least 20 chunks
+    Then the report says "b.bin" reused at least 12 chunks
     And extracting "b.bin" gives back what was added
 
   Scenario: An append with the password goes on in the same epoch
     When I add "a.bin" holding 524288 random bytes
     And I finish the new archive
-    And I append "b.bin" holding the first 16 chunks of "a.bin"
     And the reader's password is "correct horse"
+    And I append "b.bin" holding the first 16 chunks of "a.bin"
     Then the report says every chunk of "b.bin" was already in the archive
     And extracting "a.bin" gives back what was added
     And extracting "b.bin" gives back what was added

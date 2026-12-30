@@ -9,7 +9,7 @@ use der::{Decode, Encode, Reader, SliceReader};
 
 use crate::crypt::{
     Aead, BlobAad, Decryption, EpochContext, EpochKeys, KeyEpoch, ManifestAad, OpenReader,
-    PasswordBudget, Sealed, Sealing, record_key,
+    PasswordBudget, PreviousRecord, Sealed, Sealing, record_key,
 };
 use crate::error::{Error, Result, format_err};
 use crate::format::{
@@ -368,6 +368,13 @@ fn check_manifest(
     header_digest: &Digest,
     keyed: Option<&Digester>,
 ) -> Result<()> {
+    // Only an encrypted archive cuts with an epoch's own gear tables, and it
+    // never cuts with the public ones.
+    if let Some(c) = &m.chunking
+        && (c.algorithm == crate::format::ChunkingAlgorithm::FastCdc2020Keyed) != keyed.is_some()
+    {
+        return format_err("a manifest's chunker doesn't match whether it is sealed");
+    }
     m.header_digest
         .check(hash, "the manifest's header digest")?;
     if m.header_digest != *header_digest {
@@ -437,8 +444,8 @@ fn check_manifest(
 fn check_previous(
     r: &mut dyn ReadSeek,
     offset: u64,
-    lo: u64,
-    hi: u64,
+    (lo, hi): (u64, u64),
+    sealed: bool,
 ) -> Result<(u64, u64, Digest, u64)> {
     if offset < lo || offset >= hi {
         return format_err("the previous manifest's offset is out of bounds");
@@ -446,10 +453,18 @@ fn check_previous(
     r.seek(SeekFrom::Start(offset))?;
     let mut tag = [0u8; 1];
     r.read_exact(&mut tag)?;
-    if tag[0] == RecordKind::SealedManifest.tag_byte() {
+    let kind = if sealed {
+        RecordKind::SealedManifest
+    } else {
+        RecordKind::Manifest
+    };
+    if tag[0] == RecordKind::SealedManifest.tag_byte() && !sealed {
         return format_err("a plain manifest can't follow a sealed one");
     }
-    let (hdr, len) = read_record_head_at(r, offset, RecordKind::Manifest)?;
+    if tag[0] == RecordKind::Manifest.tag_byte() && sealed {
+        return format_err("a sealed manifest can't follow a plain one");
+    }
+    let (hdr, len) = read_record_head_at(r, offset, kind)?;
     let mend = offset
         .checked_add(hdr)
         .and_then(|e| e.checked_add(len))
@@ -482,6 +497,7 @@ fn check_between(
     (from, to): (u64, u64),
     records: &mut usize,
     max: usize,
+    key_epoch: Option<u64>,
 ) -> Result<()> {
     let mut offset = from;
     r.seek(SeekFrom::Start(offset))?;
@@ -501,8 +517,9 @@ fn check_between(
             })?;
         match kind {
             RecordKind::Blob => {}
-            RecordKind::KeyEpoch | RecordKind::SealedManifest => {
-                return Err(Error::Unsupported("encrypted records".into()));
+            RecordKind::KeyEpoch if key_epoch == Some(offset) => {}
+            RecordKind::KeyEpoch => {
+                return format_err(format!("a key epoch record at {offset} is out of place"));
             }
             _ => {
                 return format_err(
@@ -515,6 +532,18 @@ fn check_between(
         offset = end;
     }
     Ok(())
+}
+
+/// An append's open error: a password given for a plain archive says what
+/// the append would do.
+fn append_open_error(e: Error) -> Error {
+    match e {
+        Error::Usage(m) if m == PLAIN_WITH_PASSWORD => Error::Usage(
+            "an encrypted append to a plain archive would leave its earlier files in the clear"
+                .into(),
+        ),
+        e => e,
+    }
 }
 
 /// A manifest's `previous` and `previousDigest` come together: both or
@@ -614,65 +643,114 @@ fn open_sealed_manifest(
     let (_, keys) =
         opened.ok_or_else(|| Error::Usage("no password given opens this archive".into()))?;
     let hash = header_hash_or(&epoch, header)?;
-    let aead = Aead::from_oid(&epoch.aead)?;
-    let aad = ManifestAad {
-        record_type: 5,
-        header_digest: header_digest.clone(),
-        key_epoch_offset: at,
-        key_epoch_digest: Digest::from_bytes(
-            header_digest.check_plain("the header digest")?,
-            record_digest(
-                header_digest.check_plain("the header digest")?,
-                RecordKind::KeyEpoch,
-                &kvalue,
-            ),
-        ),
+    let header_hash = header_digest.check_plain("the header digest")?;
+    let state = OpenState {
         epoch: epoch.epoch,
-        segment_size: sealed.segment_size,
-        offset,
-        previous: None,
-    }
-    .to_der()?;
-    let salt: [u8; 32] = sealed
-        .salt
-        .as_bytes()
-        .try_into()
-        .expect("checked: 32 octets");
-    let key = record_key(
+        aead: Aead::from_oid(&epoch.aead)?,
         hash,
-        keys.manifest_master.bytes(),
-        &salt,
-        b"Lysis manifest",
-        &aad,
-    )?;
-    let ct = sealed.ciphertext.as_bytes();
-    let mut src = ct;
-    let mut open = OpenReader::new(
-        &mut src,
-        aead,
-        &key,
-        &aad,
-        sealed.segment_size,
-        ct.len() as u64,
-    )?;
-    let mut plain = zeroize::Zeroizing::new(Vec::with_capacity(ct.len()));
-    open.read_to_end(&mut plain)?;
-    if plain.len() as u64 > limits.max_manifest {
-        return format_err("the manifest is too large");
+        digester: Digester::keyed(hash, keys.index_key.bytes()),
+        keys,
+        key_epoch: (at, end),
+        key_epoch_digest: Digest::from_bytes(
+            header_hash,
+            record_digest(header_hash, RecordKind::KeyEpoch, &kvalue),
+        ),
+        segment: sealed.segment_size,
+        header_digest: header_digest.clone(),
+    };
+    // The associated data names the manifest before this one, which the
+    // sealed record names in the clear, and its digest, from its trailer.
+    let previous = match sealed.previous_offset {
+        None => None,
+        Some(at) => {
+            let (_, _, digest, _) = check_previous(inner, at, (header_end, offset), true)?;
+            Some(PreviousRecord { offset: at, digest })
+        }
+    };
+    let manifest = state.unseal(&sealed, offset, previous, limits.max_manifest)?;
+    Ok(OpenedManifest { manifest, state })
+}
+
+impl OpenState {
+    /// Open `sealed`, the sealed manifest at `offset`, under this epoch's
+    /// keys, with associated data that names `previous`, which the
+    /// manifest must name too. A record that names another manifest in the
+    /// clear than `previous` fails the AEAD check, as the associated data
+    /// differs.
+    fn unseal(
+        &self,
+        sealed: &Sealed,
+        offset: u64,
+        previous: Option<PreviousRecord>,
+        max_manifest: u64,
+    ) -> Result<Manifest> {
+        if sealed.epoch != self.epoch
+            || sealed.key_epoch_offset != self.key_epoch.0
+            || offset < self.key_epoch.1
+        {
+            return format_err(format!(
+                "the sealed manifest at {offset} names another epoch than the archive's"
+            ));
+        }
+        // Open and the table of plugin steps take `previous` from the clear
+        // offset, so they agree with it; the chain check walks forward and
+        // passes the manifest it walked past.
+        if sealed.previous_offset != previous.as_ref().map(|p| p.offset) {
+            return format_err(format!(
+                "the sealed manifest at {offset} names another manifest before it"
+            ));
+        }
+        check_sealing(&Sealing {
+            epoch: sealed.epoch,
+            salt: sealed.salt.clone(),
+            segment_size: sealed.segment_size,
+        })?;
+        let aad = ManifestAad {
+            record_type: 5,
+            header_digest: self.header_digest.clone(),
+            key_epoch_offset: self.key_epoch.0,
+            key_epoch_digest: self.key_epoch_digest.clone(),
+            epoch: self.epoch,
+            segment_size: sealed.segment_size,
+            offset,
+            previous: previous.clone(),
+        }
+        .to_der()?;
+        let salt: [u8; 32] = sealed
+            .salt
+            .as_bytes()
+            .try_into()
+            .expect("checked: 32 octets");
+        let key = record_key(
+            self.hash,
+            self.keys.manifest_master.bytes(),
+            &salt,
+            b"Lysis manifest",
+            &aad,
+        )?;
+        let ct = sealed.ciphertext.as_bytes();
+        let mut src = ct;
+        let mut open = OpenReader::new(
+            &mut src,
+            self.aead,
+            &key,
+            &aad,
+            sealed.segment_size,
+            ct.len() as u64,
+        )?;
+        let mut plain = zeroize::Zeroizing::new(Vec::with_capacity(ct.len()));
+        open.read_to_end(&mut plain)?;
+        if plain.len() as u64 > max_manifest {
+            return format_err("the manifest is too large");
+        }
+        let m = Manifest::from_der(&plain)?;
+        if m.previous != previous.as_ref().map(|p| p.offset)
+            || m.previous_digest.as_ref() != previous.as_ref().map(|p| &p.digest)
+        {
+            return format_err("a sealed manifest's previous manifest isn't the one before it");
+        }
+        Ok(m)
     }
-    let manifest = Manifest::from_der(&plain)?;
-    let digester = Digester::keyed(hash, keys.index_key.bytes());
-    Ok(OpenedManifest {
-        manifest,
-        state: OpenState {
-            epoch: epoch.epoch,
-            aead,
-            hash,
-            keys,
-            digester,
-            key_epoch: (at, end),
-        },
-    })
 }
 
 /// The hash an epoch uses: its own, or the header's when it names none.
@@ -722,16 +800,8 @@ struct ReaderState {
 /// What opening an encrypted archive with no password says.
 const ENCRYPTED_NEEDS_PASSWORD: &str = "this archive is encrypted: give its password";
 
-/// What an append says when its archive doesn't open: an encrypted one
-/// can't be appended to yet.
-fn append_open_error(e: Error) -> Error {
-    match e {
-        Error::Usage(m) if m == ENCRYPTED_NEEDS_PASSWORD => {
-            Error::Unsupported("appending to an encrypted archive".into())
-        }
-        e => e,
-    }
-}
+/// What opening a plain archive with a password says.
+const PLAIN_WITH_PASSWORD: &str = "this archive isn't encrypted, but a password was given for it";
 
 /// What a reader holds of an encrypted archive's one epoch.
 #[derive(Debug)]
@@ -745,6 +815,12 @@ struct OpenState {
     digester: Digester,
     /// Where the epoch's `KeyEpoch` record starts and ends.
     key_epoch: (u64, u64),
+    /// That record's digest, for each sealed manifest's associated data.
+    key_epoch_digest: Digest,
+    /// The newest sealed manifest's segment size, which an append keeps.
+    segment: u64,
+    /// The header's digest.
+    header_digest: Digest,
 }
 
 /// What a sealed manifest gives a reader: the manifest and the epoch it
@@ -824,9 +900,7 @@ impl ReaderState {
             ));
         }
         if kind == RecordKind::Manifest && !dec.passwords.is_empty() {
-            return Err(Error::Usage(
-                "this archive isn't encrypted, but a password was given for it".into(),
-            ));
+            return Err(Error::Usage(PLAIN_WITH_PASSWORD.into()));
         }
         let mvalue = read_value(inner, mlen)?;
         if record_digest(hash, kind, &mvalue) != trailer.manifest_digest.bytes() {
@@ -850,15 +924,10 @@ impl ReaderState {
             &header_digest,
             sealed.as_ref().map(|s| &s.digester),
         )?;
-        if let Some(s) = &sealed {
-            if manifest.previous.is_some() {
-                return Err(Error::Unsupported(
-                    "an encrypted archive that was appended to".into(),
-                ));
-            }
-            if manifest.blobs.iter().any(|b| b.offset < s.key_epoch.1) {
-                return format_err("a sealed blob lies before its epoch's key epoch record");
-            }
+        if let Some(s) = &sealed
+            && manifest.blobs.iter().any(|b| b.offset < s.key_epoch.1)
+        {
+            return format_err("a sealed blob lies before its epoch's key epoch record");
         }
         if manifest
             .blobs
@@ -868,7 +937,8 @@ impl ReaderState {
             return format_err("a blob offset points outside the records before the manifest");
         }
         if let Some(prev) = manifest.previous {
-            let (_, _, digest, tend) = check_previous(inner, prev, header_end, manifest_offset)?;
+            let (_, _, digest, tend) =
+                check_previous(inner, prev, (header_end, manifest_offset), sealed.is_some())?;
             // The whole digest, so the trailer must also name the header's
             // hash, which the pair check holds the newest manifest's to.
             if manifest.previous_digest.as_ref() != Some(&digest) {
@@ -879,7 +949,7 @@ impl ReaderState {
             // Relative to that manifest only: the walk back to the first
             // manifest, and `verify`, anchor the chain at the header.
             let max = usize::try_from(limits.max_records).unwrap_or(usize::MAX);
-            check_between(inner, (tend, manifest_offset), &mut 0, max)?;
+            check_between(inner, (tend, manifest_offset), &mut 0, max, None)?;
         }
         let blob_index = manifest
             .blobs
@@ -919,6 +989,8 @@ impl ReaderState {
     }
 
     fn read_chain_table(&self, inner: &mut dyn ReadSeek) -> Result<Vec<TransformUse>> {
+        let sealed = self.sealed.as_ref();
+        let key_epoch = sealed.map(|s| s.key_epoch.0);
         let hash = self.header.digest_algorithm;
         let newest = self.manifest.transforms_used.clone().unwrap_or_default();
         let mut count = newest.len() as u64;
@@ -934,20 +1006,51 @@ impl ReaderState {
             if records > self.max_records {
                 return format_err(format!("more than {} records", self.max_records));
             }
-            let (hdr, len, digest, tend) = check_previous(inner, offset, self.header_end, hi)?;
-            check_between(inner, (tend, hi), &mut records, self.max_records)?;
+            let (hdr, len, digest, tend) =
+                check_previous(inner, offset, (self.header_end, hi), sealed.is_some())?;
+            check_between(inner, (tend, hi), &mut records, self.max_records, None)?;
             digest.check(hash, "a trailer's manifest digest")?;
-            if len > self.max_manifest {
+            let most = match sealed {
+                Some(_) => max_sealed_manifest(self.max_manifest),
+                None => self.max_manifest,
+            };
+            if len > most {
                 return format_err("the manifest is too large");
             }
             inner.seek(SeekFrom::Start(offset + hdr))?;
             let value = read_value(inner, len)?;
-            let actual = record_digest(hash, RecordKind::Manifest, &value);
+            let kind = if sealed.is_some() {
+                RecordKind::SealedManifest
+            } else {
+                RecordKind::Manifest
+            };
+            let actual = record_digest(hash, kind, &value);
             if actual != digest.bytes() {
                 return Err(Error::DigestMismatch(format!("the manifest at {offset}")));
             }
             check_previous_digest(want.as_ref(), &actual)?;
-            let m = Manifest::from_der(&value)?;
+            let m = match sealed {
+                // Its associated data names the manifest before it: the
+                // offset is in the clear, the digest in that one's trailer.
+                Some(st) => {
+                    let sm = Sealed::from_der(&value)?;
+                    let before = match sm.previous_offset {
+                        None => None,
+                        Some(at) => {
+                            let (_, _, d, _) =
+                                check_previous(inner, at, (self.header_end, offset), true)?;
+                            Some(PreviousRecord {
+                                offset: at,
+                                digest: d,
+                            })
+                        }
+                    };
+                    let m = st.unseal(&sm, offset, before, self.max_manifest)?;
+                    check_manifest(&m, hash, &self.header_digest, Some(&st.digester))?;
+                    m
+                }
+                None => Manifest::from_der(&value)?,
+            };
             if m.header_digest != self.header_digest {
                 return Err(Error::DigestMismatch(format!(
                     "the header digest of the manifest at {offset}"
@@ -966,7 +1069,13 @@ impl ReaderState {
         // The first manifest of the chain must be the file's first: only
         // blobs before it. This anchors every hop at the file's real
         // records, so no manifest hidden in a blob's value can stand in.
-        check_between(inner, (self.header_end, hi), &mut records, self.max_records)?;
+        check_between(
+            inner,
+            (self.header_end, hi),
+            &mut records,
+            self.max_records,
+            key_epoch,
+        )?;
         tables.reverse();
         crate::steps::join_tables(tables, self.max_plugin_steps)
     }
@@ -983,6 +1092,12 @@ impl ReaderState {
     /// The walk keeps one entry per blob record (its offset and key), not
     /// one per record, and stops after `max_records` records.
     fn check_chain(&self, inner: &mut dyn ReadSeek) -> Result<Vec<u64>> {
+        self.walk_chain(inner).map(|(manifests, _)| manifests)
+    }
+
+    /// Walk every record, as [`Self::check_chain`] says, and give the
+    /// manifests' offsets and the chain's joined table of plugin steps.
+    fn walk_chain(&self, inner: &mut dyn ReadSeek) -> Result<(Vec<u64>, Vec<TransformUse>)> {
         let end = inner.seek(SeekFrom::End(0))?;
         let (hhdr, hlen) = read_record_head_at(inner, 0, RecordKind::ArchiveHeader)?;
         if hhdr.checked_add(hlen) != Some(self.header_end) {
@@ -1042,11 +1157,6 @@ impl ReaderState {
                             "the manifest at {offset} isn't sealed the way the newest one is"
                         ));
                     }
-                    if sealed && offset != self.manifest_offset {
-                        return Err(Error::Unsupported(
-                            "an encrypted archive that was appended to".into(),
-                        ));
-                    }
                     let trailer = span_at(inner, offset + span.len, end)
                         .ok()
                         .map(|(t, _)| t)
@@ -1080,8 +1190,8 @@ impl ReaderState {
         if manifests.last() != Some(&self.manifest_offset) || !last_was_group {
             return format_err("the archive doesn't end with the newest manifest and its trailer");
         }
-        crate::steps::join_tables(tables, self.max_plugin_steps)?;
-        Ok(manifests)
+        let table = crate::steps::join_tables(tables, self.max_plugin_steps)?;
+        Ok((manifests, table))
     }
 
     /// Check one manifest and the trailer after it, for [`Self::check_chain`].
@@ -1119,16 +1229,39 @@ impl ReaderState {
             &self.manifest
         } else {
             let mlen = manifest.len - hdr;
-            if mlen > self.max_manifest {
+            let most = match &self.sealed {
+                Some(_) => max_sealed_manifest(self.max_manifest),
+                None => self.max_manifest,
+            };
+            if mlen > most {
                 return format_err("the manifest is too large");
             }
             inner.seek(SeekFrom::Start(offset + hdr))?;
             let mvalue = read_value(inner, mlen)?;
-            if record_digest(hash, RecordKind::Manifest, &mvalue) != t.manifest_digest.bytes() {
+            if record_digest(hash, manifest.kind, &mvalue) != t.manifest_digest.bytes() {
                 return Err(Error::DigestMismatch(format!("the manifest at {offset}")));
             }
-            decoded = Manifest::from_der(&mvalue)?;
-            check_manifest(&decoded, hash, &self.header_digest, None)?;
+            decoded = match &self.sealed {
+                Some(s) => {
+                    let previous = before.map(|(o, d)| PreviousRecord {
+                        offset: *o,
+                        digest: d.clone(),
+                    });
+                    s.unseal(
+                        &Sealed::from_der(&mvalue)?,
+                        offset,
+                        previous,
+                        self.max_manifest,
+                    )?
+                }
+                None => Manifest::from_der(&mvalue)?,
+            };
+            check_manifest(
+                &decoded,
+                hash,
+                &self.header_digest,
+                self.sealed.as_ref().map(|s| &s.digester),
+            )?;
             &decoded
         };
         for b in &m.blobs {
@@ -1943,7 +2076,10 @@ impl WriterState {
                     epoch: seal.epoch,
                     segment_size: seal.segment,
                     offset: manifest_offset,
-                    previous: None,
+                    previous: manifest
+                        .previous
+                        .zip(manifest.previous_digest.clone())
+                        .map(|(offset, digest)| PreviousRecord { offset, digest }),
                 }
                 .to_der()?;
                 let rk = record_key(
@@ -1963,6 +2099,7 @@ impl WriterState {
                     key_epoch_offset: seal.key_epoch.0,
                     salt: OctetString::new(salt)?,
                     segment_size: seal.segment,
+                    previous_offset: manifest.previous,
                     ciphertext: OctetString::new(ct)?,
                 };
                 encode_record(RecordKind::SealedManifest, &sealed)?
@@ -1983,6 +2120,15 @@ impl WriterState {
     }
 
     fn for_append(mut reader: ReaderState, pos: u64) -> Self {
+        let seal = reader.sealed.as_ref().map(|s| SealState {
+            epoch: s.epoch,
+            aead: s.aead,
+            hash: s.hash,
+            segment: s.segment,
+            keys: s.keys.clone(),
+            digester: s.digester.clone(),
+            key_epoch: (s.key_epoch.0, s.key_epoch_digest.clone()),
+        });
         let m = Manifest {
             blobs: std::mem::take(&mut reader.manifest.blobs),
             contents: std::mem::take(&mut reader.manifest.contents),
@@ -2008,7 +2154,7 @@ impl WriterState {
             max_manifest: MAX_MANIFEST_RECORD,
             prior: Some(Box::new(reader)),
             new_steps: Vec::new(),
-            seal: None,
+            seal,
         }
     }
 
@@ -2190,6 +2336,18 @@ impl<W: Write + Seek> ContainerWriter<W> {
         self.state.seal.is_some()
     }
 
+    /// The gear tables streams are cut with: the epoch's own, from its
+    /// chunker key, in an encrypted archive; `fastcdc`'s otherwise.
+    ///
+    /// # Errors
+    /// If the tables can't be derived, which no supported hash refuses.
+    pub(crate) fn gear(&self) -> Result<crate::chunk::Gear> {
+        match &self.state.seal {
+            Some(s) => crate::chunk::Gear::keyed(s.hash, s.keys.chunker_key.bytes()),
+            None => Ok(crate::chunk::Gear::plain()),
+        }
+    }
+
     /// The header's hash. Structure digests use it; it is also the natural
     /// default for new keys, though each blob, content and file digest may
     /// use any supported hash.
@@ -2290,10 +2448,22 @@ impl<F: Read + Write + Seek> ContainerWriter<F> {
     ///
     /// # Errors
     /// If the archive can't be read, or its chain of manifests is broken.
-    pub fn append(mut file: F) -> Result<Self> {
-        let mut reader =
-            ReaderState::open(&mut file, &ReaderLimits::default(), &Decryption::default())
-                .map_err(append_open_error)?;
+    pub fn append(file: F) -> Result<Self> {
+        Self::append_decrypting(file, &Decryption::default())
+    }
+
+    /// Open an archive to add to it as [`Self::append`] does, opening an
+    /// encrypted one with one of `dec`'s passwords. The append goes on in
+    /// the archive's epoch: its blobs and its manifest are sealed under the
+    /// same keys, and its digests keyed the same way.
+    ///
+    /// # Errors
+    /// As [`Self::append`] and [`ContainerReader::open_decrypting`];
+    /// [`Error::Usage`] when `dec` holds a password and the archive is
+    /// plain, since the append would leave the earlier files in the clear.
+    pub fn append_decrypting(mut file: F, dec: &Decryption) -> Result<Self> {
+        let mut reader = ReaderState::open(&mut file, &ReaderLimits::default(), dec)
+            .map_err(append_open_error)?;
         // Walk the chain back to the first manifest, checking every hop's
         // digest, so an append never extends a chain that is already broken.
         reader.chain_table(&mut file)?;
@@ -3118,7 +3288,7 @@ mod tests {
             .map(|_| ())
             .expect_err("epoch")
             .to_string();
-        assert!(e.contains("encrypted records"), "{e}");
+        assert!(e.contains("out of place"), "{e}");
         // A trailer two hops back that names another hash for the right
         // octets passes open, and is caught by the walk.
         let spans = walk_records(&mut Cursor::new(&bytes[..])).expect("walk");
@@ -4324,7 +4494,7 @@ mod tests {
         let m = usize::try_from(r.state.manifest_offset).expect("s");
         let twice = [&bytes[..m], &bytes[m..], &bytes[m..]].concat();
         let err = chain(&twice);
-        assert!(err.contains("appended to"), "{err}");
+        assert!(err.contains("doesn't point at its manifest"), "{err}");
         // A plain manifest where a sealed one belongs, and the other way.
         let empty =
             ContainerWriter::create(Cursor::new(Vec::new()), &header(HashAlgorithm::Sha2_256))
@@ -4522,6 +4692,11 @@ mod tests {
         let st = &r.state;
         let s = st.sealed.as_ref().expect("sealed");
         let mut m = r.manifest().clone();
+        // The associated data keeps the manifest the original names.
+        let previous = m
+            .previous
+            .zip(m.previous_digest.clone())
+            .map(|(offset, digest)| PreviousRecord { offset, digest });
         f(&mut m);
         let (ke_at, ke_end) = s.key_epoch;
         let ke = &bytes[usize::try_from(ke_at).expect("s")..usize::try_from(ke_end).expect("s")];
@@ -4534,7 +4709,7 @@ mod tests {
             epoch: s.epoch,
             segment_size: 4096,
             offset: at,
-            previous: None,
+            previous: previous.clone(),
         }
         .to_der()
         .expect("aad");
@@ -4556,6 +4731,7 @@ mod tests {
             key_epoch_offset: ke_at,
             salt: OctetString::new(salt.to_vec()).expect("salt"),
             segment_size: 4096,
+            previous_offset: previous.as_ref().map(|p| p.offset),
             ciphertext: OctetString::new(ct).expect("ct"),
         };
         let rec = encode_record(RecordKind::SealedManifest, &sealed).expect("record");
@@ -4571,6 +4747,51 @@ mod tests {
         let limits = ReaderLimits::default();
         // Resealed as it was, it opens.
         open_sealed(reseal_manifest(&bytes, |_| {}), &limits).expect("resealed as it was");
+        // Its plaintext is held to max-manifest, though the sealed record
+        // fits the sealed limit.
+        let mut w =
+            ContainerWriter::append_decrypting(Cursor::new(bytes.clone()), &pw()).expect("append");
+        for i in 0..40 {
+            add_stored(
+                &mut w,
+                &format!("file-{i:02}"),
+                format!("body {i}").as_bytes(),
+            );
+        }
+        let many = w.finish().expect("finish").into_inner();
+        let plain = open_sealed(many.clone(), &limits)
+            .expect("open")
+            .manifest()
+            .to_der()
+            .expect("der")
+            .len() as u64;
+        let tight = ReaderLimits {
+            max_manifest: plain - 1,
+            ..ReaderLimits::default()
+        };
+        let err = open_sealed(many, &tight)
+            .map(|_| ())
+            .expect_err("plaintext")
+            .to_string();
+        assert!(err.contains("too large"), "{err}");
+        // A sealed manifest never names the public chunker.
+        let err = open_sealed(
+            reseal_manifest(&bytes, |m| {
+                m.chunking = Some(crate::format::ChunkingParams {
+                    algorithm: crate::format::ChunkingAlgorithm::FastCdc2020,
+                    implementation: crate::chunk::CHUNKER_IMPL.into(),
+                    threshold: 1,
+                    min_size: 64,
+                    avg_size: 256,
+                    max_size: 1024,
+                });
+            }),
+            &limits,
+        )
+        .map(|_| ())
+        .expect_err("public chunker")
+        .to_string();
+        assert!(err.contains("whether it is sealed"), "{err}");
         let err = open_sealed(
             reseal_manifest(&bytes, |m| {
                 m.previous = Some(49);
@@ -4580,7 +4801,7 @@ mod tests {
         )
         .expect_err("previous")
         .to_string();
-        assert!(err.contains("appended to"), "{err}");
+        assert!(err.contains("isn't the one before it"), "{err}");
         let err = open_sealed(reseal_manifest(&bytes, |m| m.blobs[0].offset = 49), &limits)
             .expect_err("before the epoch")
             .to_string();
@@ -4621,10 +4842,111 @@ mod tests {
         let err = ContainerWriter::append(Cursor::new(sealed_sample()))
             .expect_err("append")
             .to_string();
-        assert!(err.contains("appending to an encrypted archive"), "{err}");
-        assert!(matches!(
-            append_open_error(Error::Usage("other".into())),
-            Error::Usage(_)
-        ));
+        assert!(err.contains("give its password"), "{err}");
+    }
+
+    #[test]
+    fn an_append_with_the_password_goes_on_in_the_same_epoch() {
+        let bytes = sealed_sample();
+        let mut w =
+            ContainerWriter::append_decrypting(Cursor::new(bytes.clone()), &pw()).expect("append");
+        assert!(w.is_encrypted());
+        add_stored(&mut w, "c", b"gamma");
+        add_stored(&mut w, "a2", b"alpha");
+        let two = w.finish().expect("finish").into_inner();
+        let mut r = open_sealed(two.clone(), &ReaderLimits::default()).expect("open");
+        assert_eq!(r.check_chain().expect("chain").len(), 2);
+        assert_eq!(r.transforms().expect("table").len(), 0);
+        assert_eq!(r.manifest().files.len(), 4);
+        // A third append reads the chain of two sealed manifests.
+        let mut w =
+            ContainerWriter::append_decrypting(Cursor::new(two.clone()), &pw()).expect("third");
+        add_stored(&mut w, "d", b"delta");
+        let three = w.finish().expect("finish").into_inner();
+        let mut r = open_sealed(three, &ReaderLimits::default()).expect("open");
+        assert_eq!(r.check_chain().expect("chain").len(), 3);
+        // An older sealed manifest past the reader's limit is refused by the
+        // table of plugin steps and by the chain check.
+        let mut r = open_sealed(two.clone(), &ReaderLimits::default()).expect("open");
+        r.state.max_manifest = 16;
+        let err = r.transforms().expect_err("table").to_string();
+        assert!(err.contains("too large"), "{err}");
+        let mut r = open_sealed(two.clone(), &ReaderLimits::default()).expect("open");
+        r.state.max_manifest = 16;
+        let err = r.check_chain().expect_err("walk").to_string();
+        assert!(err.contains("too large"), "{err}");
+        // A plain archive with a password is refused for an append.
+        let err =
+            ContainerWriter::append_decrypting(Cursor::new(sample(HashAlgorithm::Sha2_256)), &pw())
+                .expect_err("plain")
+                .to_string();
+        assert!(err.contains("plain archive"), "{err}");
+        // The newest manifest's previous must be the group before it: one
+        // resealed with no previous, or another, is refused.
+        let bad = reseal_manifest(&two, |m| m.previous = None);
+        let err = open_sealed(bad, &ReaderLimits::default())
+            .expect_err("no previous")
+            .to_string();
+        assert!(err.contains("isn't the one before it"), "{err}");
+        // An older sealed manifest resealed is caught by the next one.
+        let t = read_trailer(&mut Cursor::new(&bytes[..])).expect("first trailer");
+        let mut changed = two.clone();
+        let at = usize::try_from(t.trailer_offset - 1).expect("small");
+        changed[at - 1] ^= 1;
+        // One whose clear offset names no manifest before it, or another,
+        // with its trailer made to match, fails the AEAD check: the
+        // associated data then names another manifest.
+        let newest = open_sealed(two.clone(), &ReaderLimits::default()).expect("open");
+        let at = newest.state.manifest_offset;
+        let s = newest.state.sealed.as_ref().expect("sealed");
+        let mut c = Cursor::new(&two[..]);
+        let (hdr, len) = read_record_head_at(&mut c, at, RecordKind::SealedManifest).expect("head");
+        c.seek(SeekFrom::Start(at + hdr)).expect("seek");
+        let sealed = Sealed::from_der(&read_value(&mut c, len).expect("value")).expect("sealed");
+        let first = sealed.previous_offset.expect("previous");
+        for clear in [None, Some(first + 1)] {
+            let moved = Sealed {
+                previous_offset: clear,
+                ..sealed.clone()
+            };
+            let rec = encode_record(RecordKind::SealedManifest, &moved).expect("record");
+            let mut out = two[..usize::try_from(at).expect("small")].to_vec();
+            out.extend(&rec);
+            out.extend(Trailer::record(at, Digest::of(s.hash, &rec)).expect("trailer"));
+            assert!(
+                open_sealed(out, &ReaderLimits::default()).is_err(),
+                "{clear:?}"
+            );
+        }
+        // Unsealed with another manifest before it than its clear offset
+        // names, or at an offset before its key epoch, it is refused.
+        let wrong = PreviousRecord {
+            offset: first + 1,
+            digest: Digest::of(s.hash, b"x"),
+        };
+        let err = s
+            .unseal(&sealed, at, Some(wrong), u64::MAX)
+            .expect_err("previous")
+            .to_string();
+        assert!(err.contains("names another manifest before it"), "{err}");
+        let err = s
+            .unseal(&sealed, s.key_epoch.0, None, u64::MAX)
+            .expect_err("before")
+            .to_string();
+        assert!(err.contains("another epoch"), "{err}");
+        let r = open_sealed(changed.clone(), &ReaderLimits::default()).expect("still opens");
+        let err = r
+            .state
+            .check_chain(&mut Cursor::new(changed))
+            .expect_err("caught")
+            .to_string();
+        assert!(err.contains("digest mismatch"), "{err}");
+        // A newer sealed manifest that names another manifest before it
+        // inside than its associated data does is refused.
+        let bad = reseal_manifest(&two, |m| m.previous = Some(0));
+        let err = open_sealed(bad, &ReaderLimits::default())
+            .expect_err("moved")
+            .to_string();
+        assert!(err.contains("isn't the one before it"), "{err}");
     }
 }

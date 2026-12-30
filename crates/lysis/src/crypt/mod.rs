@@ -261,7 +261,7 @@ pub fn epoch_keys(
         blob_master: expand(&[b"Lysis blob master key"], KEY_LEN)?,
         manifest_master: expand(&[b"Lysis manifest master key"], KEY_LEN)?,
         index_key: expand(&[b"Lysis index key"], hash.output_len())?,
-        chunker_key: expand(&[b"Lysis chunker key"], KEY_LEN)?,
+        chunker_key: expand(&[b"Lysis chunker key"], hash.output_len())?,
     })
 }
 
@@ -721,6 +721,17 @@ impl Encryption {
             limits: PasswordLimits::default(),
             aead: Aead::Aes256GcmSiv,
             segment_size: SEGMENT_DEFAULT,
+        }
+    }
+
+    /// What a reader opens an archive this encrypts with: every password,
+    /// under the same limits. A password already refuses a plain archive.
+    #[must_use]
+    pub fn decryption(&self) -> Decryption {
+        Decryption {
+            passwords: self.passwords.iter().map(|p| p.password.clone()).collect(),
+            limits: self.limits,
+            required: false,
         }
     }
 
