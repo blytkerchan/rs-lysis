@@ -176,6 +176,9 @@ pub struct SettingArgs {
     /// Reader limit: most a plugin step is given or gives back at once.
     #[arg(long, value_name = "SIZE", value_parser = parse_size)]
     pub max_plugin_stream: Option<u64>,
+    /// Reader limit: largest key epoch record of an encrypted archive.
+    #[arg(long, value_name = "SIZE", value_parser = parse_size)]
+    pub max_key_epoch: Option<u64>,
     /// Use no plugins, even installed ones.
     #[arg(long)]
     pub no_plugins: bool,
@@ -232,6 +235,7 @@ impl SettingArgs {
             self.max_xz_memory,
             self.max_plugin_steps,
             self.max_plugin_stream,
+            self.max_key_epoch,
         ]
     }
 
@@ -341,6 +345,7 @@ struct FileSettings {
     max_xz_memory: Option<SizeValue>,
     max_plugin_steps: Option<CountValue>,
     max_plugin_stream: Option<SizeValue>,
+    max_key_epoch: Option<SizeValue>,
     plugin_dir: Option<PathBuf>,
     plugin_max_memory: Option<SizeValue>,
     plugin_max_memory_ceiling: Option<SizeValue>,
@@ -399,6 +404,7 @@ impl FileSettings {
             self.max_xz_memory.as_ref().map(|v| v.0),
             self.max_plugin_steps.as_ref().map(|v| v.0),
             self.max_plugin_stream.as_ref().map(|v| v.0),
+            self.max_key_epoch.as_ref().map(|v| v.0),
         ]
     }
 }
@@ -638,6 +644,7 @@ impl Settings {
                 .max_plugin_stream
                 .min(limits::MAX_PLUGIN_STREAM.default),
             chunking: self.chunking.options(),
+            encryption: None,
         }
     }
 

@@ -143,6 +143,21 @@ test = false
 doc = false
 bench = false
 
+
+[[bin]]
+name = "encrypted_archive"
+path = "fuzz_targets/encrypted_archive.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "keyed_manifest"
+path = "fuzz_targets/keyed_manifest.rs"
+test = false
+doc = false
+bench = false
+
 # The seed tests sign with SLH-DSA, which is slow unoptimised.
 [profile.dev.package.lysis-testkit]
 opt-level = 3

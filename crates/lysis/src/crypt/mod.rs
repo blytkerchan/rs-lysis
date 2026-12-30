@@ -646,9 +646,139 @@ impl PasswordSpec {
     }
 }
 
+impl PasswordSpec {
+    /// A password with `profile`'s costs and a fresh random salt.
+    ///
+    /// # Errors
+    /// If the random generator fails.
+    pub fn with_profile(password: &[u8], profile: Argon2Profile) -> Result<Self> {
+        Ok(Self::new(password, profile.params(random_salt()?)))
+    }
+
+    /// The Argon2id parameters its slot is made with.
+    #[must_use]
+    pub fn params(&self) -> &Argon2idParams {
+        &self.params
+    }
+
+    /// The password itself.
+    pub(crate) fn password(&self) -> &[u8] {
+        &self.password
+    }
+
+    /// The same password and costs with a fresh random salt, so two
+    /// epochs never share a slot's salt.
+    ///
+    /// # Errors
+    /// If the random generator fails.
+    pub fn fresh(&self) -> Result<Self> {
+        let mut params = self.params.clone();
+        params.salt = OctetString::new(random_salt()?)?;
+        Ok(Self {
+            password: self.password.clone(),
+            params,
+        })
+    }
+}
+
 impl fmt::Debug for PasswordSpec {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "PasswordSpec({:?})", self.params)
+    }
+}
+
+impl PartialEq for PasswordSpec {
+    /// The passwords compare in constant time.
+    fn eq(&self, other: &Self) -> bool {
+        self.params == other.params && bool::from(self.password.ct_eq(&other.password))
+    }
+}
+
+impl Eq for PasswordSpec {}
+
+/// What a writer encrypts a new archive with: a password slot for each of
+/// `passwords`, held to `limits` as a reader with the same limits holds
+/// them, and sealed records in segments of `segment_size` with `aead`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Encryption {
+    /// One to sixteen passwords, each with its Argon2id parameters. Their
+    /// salts are made afresh for every epoch.
+    pub passwords: Vec<PasswordSpec>,
+    /// The limits the epoch must fit, so a reader with them opens it.
+    pub limits: PasswordLimits,
+    /// The AEAD of the sealed records.
+    pub aead: Aead,
+    /// Plaintext octets per segment of a sealed record.
+    pub segment_size: u64,
+}
+
+impl Encryption {
+    /// `passwords`, with the default limits, AEAD and segment size.
+    #[must_use]
+    pub fn new(passwords: Vec<PasswordSpec>) -> Self {
+        Self {
+            passwords,
+            limits: PasswordLimits::default(),
+            aead: Aead::Aes256GcmSiv,
+            segment_size: SEGMENT_DEFAULT,
+        }
+    }
+
+    /// Check what can be checked before anything is written.
+    ///
+    /// # Errors
+    /// `Usage` for no passwords, more than 16 or a segment size the format
+    /// doesn't allow; `Limit` when the slots pass `limits`; what
+    /// [`Argon2idParams::check`] refuses.
+    pub fn check(&self) -> Result<()> {
+        if !(1..=MAX_PASSWORD_SLOTS).contains(&self.passwords.len()) {
+            return Err(Error::Usage(format!(
+                "an epoch takes 1 to {MAX_PASSWORD_SLOTS} passwords"
+            )));
+        }
+        stream::segment_size(self.segment_size, Error::Usage)?;
+        let mut budget = PasswordBudget::new(self.limits);
+        for p in &self.passwords {
+            p.params.check()?;
+            budget.charge(&p.params)?;
+        }
+        Ok(())
+    }
+}
+
+/// What a reader opens an encrypted archive with, and whether it requires
+/// one.
+#[derive(Clone, Default)]
+pub struct Decryption {
+    /// The passwords to try, in order; every slot is tried with each.
+    pub passwords: Vec<Zeroizing<Vec<u8>>>,
+    /// The limits every slot is checked against before any is tried.
+    pub limits: PasswordLimits,
+    /// Refuse an archive that isn't encrypted, rather than read it.
+    pub required: bool,
+}
+
+impl Decryption {
+    /// Try `passwords`, with the default limits, not requiring encryption.
+    #[must_use]
+    pub fn new(passwords: &[&[u8]]) -> Self {
+        Self {
+            passwords: passwords
+                .iter()
+                .map(|p| Zeroizing::new(p.to_vec()))
+                .collect(),
+            ..Self::default()
+        }
+    }
+}
+
+impl fmt::Debug for Decryption {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Decryption")
+            .field("passwords", &self.passwords.len())
+            .field("limits", &self.limits)
+            .field("required", &self.required)
+            .finish()
     }
 }
 
@@ -810,6 +940,22 @@ pub fn open_epoch(
     password: &[u8],
     budget: &mut PasswordBudget,
 ) -> Result<Option<(ContentKey, EpochKeys)>> {
+    open_epoch_with(header, epoch, &[password], budget)
+}
+
+/// As [`open_epoch`], trying each of `passwords` on every slot. Every slot
+/// is charged to `budget` once for each password before any Argon2id runs,
+/// so whether the epoch opens doesn't depend on the order of the
+/// passwords.
+///
+/// # Errors
+/// As [`open_epoch`].
+pub fn open_epoch_with(
+    header: &[u8],
+    epoch: &KeyEpoch,
+    passwords: &[&[u8]],
+    budget: &mut PasswordBudget,
+) -> Result<Option<(ContentKey, EpochKeys)>> {
     epoch.check()?;
     let header_hash = ArchiveHeader::from_der(header)?.digest_algorithm;
     let hash = match &epoch.hash {
@@ -830,18 +976,26 @@ pub fn open_epoch(
         aead: Aead::from_oid(&epoch.aead)?,
         hash,
     };
-    for c in candidates(epoch, budget)? {
-        let p = argon2id(password, &c.params)?;
-        let kek = password_kek(
-            hash,
-            &p,
-            &c.kek_salt,
-            &ctx.kek_context(&c.slot.kdf, &c.kek_salt)?,
-        )?;
-        if let Some(ck) = unwrap_key(&kek, c.slot.wrapped_key.as_bytes()) {
-            let keys = epoch_keys_for(&ctx, epoch, &ck)?;
-            check_commitment(&keys, epoch.ck_commitment.as_bytes())?;
-            return Ok(Some((ck, keys)));
+    let candidates = candidates(epoch, budget)?;
+    for _ in 1..passwords.len() {
+        for c in &candidates {
+            budget.charge(&c.params)?;
+        }
+    }
+    for password in passwords {
+        for c in &candidates {
+            let p = argon2id(password, &c.params)?;
+            let kek = password_kek(
+                hash,
+                &p,
+                &c.kek_salt,
+                &ctx.kek_context(&c.slot.kdf, &c.kek_salt)?,
+            )?;
+            if let Some(ck) = unwrap_key(&kek, c.slot.wrapped_key.as_bytes()) {
+                let keys = epoch_keys_for(&ctx, epoch, &ck)?;
+                check_commitment(&keys, epoch.ck_commitment.as_bytes())?;
+                return Ok(Some((ck, keys)));
+            }
         }
     }
     Ok(None)
@@ -1249,8 +1403,11 @@ mod tests {
         std::io::Read::read_exact(&mut r, &mut buf).expect("first segment");
         let e = std::io::Read::read(&mut r, &mut buf).expect_err("second");
         assert!(e.to_string().contains("failed its check"), "{e}");
+        // Every later read says the first error again, and releases
+        // nothing.
         let e = std::io::Read::read(&mut r, &mut buf).expect_err("poisoned");
-        assert!(e.to_string().contains("earlier error"), "{e}");
+        assert!(e.to_string().contains("segment 1 failed its check"), "{e}");
+        assert_eq!(e.kind(), std::io::ErrorKind::InvalidData);
     }
 
     #[test]
@@ -1298,5 +1455,16 @@ mod tests {
         )
         .expect("reader");
         assert!(std::io::Read::read_to_end(&mut r, &mut Vec::new()).is_err());
+    }
+
+    #[test]
+    fn password_specs_compare_their_passwords_and_costs() {
+        let a = PasswordSpec::with_profile(b"a", Argon2Profile::Owasp12Mib).expect("a");
+        assert_eq!(a, a.clone());
+        let b = PasswordSpec::new(b"b", a.params().clone());
+        assert_ne!(a, b);
+        let fresh = a.fresh().expect("fresh");
+        assert_ne!(a, fresh, "a fresh spec has a new salt");
+        assert!(!format!("{:?}", Decryption::new(&[b"secret"])).contains("secret"));
     }
 }

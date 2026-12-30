@@ -5,13 +5,18 @@ use std::collections::BTreeMap;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 
 use der::asn1::OctetString;
-use der::{Decode, Encode, Reader, SliceReader, Tag};
+use der::{Decode, Encode, Reader, SliceReader};
 
+use crate::crypt::{
+    Aead, BlobAad, Decryption, EpochContext, EpochKeys, KeyEpoch, ManifestAad, OpenReader,
+    PasswordBudget, Sealed, Sealing, record_key,
+};
 use crate::error::{Error, Result, format_err};
 use crate::format::{
     ArchiveHeader, BlobLocation, Codec, CodecInfo, Content, Digest, FileEntry, ID_LYSIS_ARCHIVE,
     Manifest, RecordKind, StepId, Trailer, TransformUse, encode_length, encode_record, wrap_record,
 };
+use crate::hash::Digester;
 use crate::hash::HashAlgorithm;
 
 use crate::limits::{self, ReaderLimits};
@@ -138,48 +143,74 @@ fn parse_trailer_record(rec: &[u8]) -> Result<Trailer> {
     Ok(t)
 }
 
-/// A blob's payload, read straight from the archive and hashed as it is
-/// read. The bytes are unverified until [`PayloadReader::finish`] returns
-/// `Ok`.
+/// A blob's payload, read straight from the archive. A plain payload is
+/// hashed as it is read, and its bytes are unverified until
+/// [`PayloadReader::finish`] returns `Ok`. A sealed payload is opened
+/// segment by segment, and no octet of a segment is given out before its tag
+/// is checked; its payload digest is left to [`ContainerReader::check_payload`].
 pub struct PayloadReader<'a> {
-    inner: &'a mut dyn ReadSeek,
-    left: u64,
-    hasher: crate::hash::Hasher,
-    want: Vec<u8>,
+    inner: Payload<'a>,
+}
+
+enum Payload<'a> {
+    Plain {
+        inner: &'a mut dyn ReadSeek,
+        left: u64,
+        hasher: Box<crate::hash::Hasher>,
+        want: Vec<u8>,
+    },
+    Sealed(Box<OpenReader<'a>>),
 }
 
 impl std::fmt::Debug for PayloadReader<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PayloadReader")
-            .field("left", &self.left)
-            .finish_non_exhaustive()
+        match &self.inner {
+            Payload::Plain { left, .. } => f
+                .debug_struct("PayloadReader")
+                .field("left", left)
+                .finish_non_exhaustive(),
+            Payload::Sealed(_) => f.write_str("PayloadReader(sealed)"),
+        }
     }
 }
 
 impl Read for PayloadReader<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let n = usize::try_from(self.left).map_or(buf.len(), |l| l.min(buf.len()));
-        let n = self.inner.read(&mut buf[..n])?;
-        if n == 0 && self.left > 0 {
+        let (inner, left, hasher) = match &mut self.inner {
+            Payload::Sealed(open) => return open.read(buf),
+            Payload::Plain {
+                inner,
+                left,
+                hasher,
+                ..
+            } => (inner, left, hasher),
+        };
+        let n = usize::try_from(*left).map_or(buf.len(), |l| l.min(buf.len()));
+        let n = inner.read(&mut buf[..n])?;
+        if n == 0 && *left > 0 {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "the payload ends early",
             ));
         }
-        self.hasher.update(&buf[..n]);
-        self.left -= n as u64;
+        hasher.update(&buf[..n]);
+        *left -= n as u64;
         Ok(n)
     }
 }
 
 impl PayloadReader<'_> {
-    /// Read whatever the caller left unread, then check the payload digest.
+    /// Read whatever the caller left unread, then check the payload digest
+    /// of a plain payload, or every remaining segment's tag of a sealed one.
     ///
     /// # Errors
-    /// [`Error::DigestMismatch`] when the payload doesn't match its digest.
+    /// [`Error::DigestMismatch`] when a plain payload doesn't match its
+    /// digest; an I/O error when a sealed segment fails its check.
     pub fn finish(mut self) -> Result<()> {
         io::copy(&mut self, &mut io::sink())?;
-        if self.hasher.finalize() != self.want {
+        if let Payload::Plain { hasher, want, .. } = self.inner
+            && hasher.finalize() != want
+        {
             return Err(Error::DigestMismatch("blob payload".into()));
         }
         Ok(())
@@ -201,6 +232,9 @@ pub struct BlobInfo {
     pub payload_offset: u64,
     /// Payload length.
     pub payload_len: u64,
+    /// How the payload is sealed, when it is: then `payload_digest` covers
+    /// the sealed octets and the key is keyed.
+    pub sealing: Option<Sealing>,
 }
 
 /// Read a record's identifier and length octets from a stream.
@@ -316,7 +350,24 @@ fn sorted_unique(keys: &[Vec<u8>]) -> bool {
 /// the form of every digest, and that every reference resolves. Digests are
 /// compared as whole values (the DER of the `Digest`), so the same octets
 /// under two hashes never match.
-fn check_manifest(m: &Manifest, hash: HashAlgorithm, header_digest: &Digest) -> Result<()> {
+/// Check a content or blob digest: plain, with any supported hash, in a
+/// plain manifest; keyed, with the epoch's HMAC, in a sealed one.
+fn check_content_digest(d: &Digest, keyed: Option<&Digester>, what: &str) -> Result<()> {
+    match keyed {
+        None => d.check_plain(what).map(|_| ()),
+        Some(k) if d.algorithm == k.identifier() && d.bytes().len() == k.hash().output_len() => {
+            Ok(())
+        }
+        Some(_) => format_err(format!("{what} must be keyed with its epoch's hash")),
+    }
+}
+
+fn check_manifest(
+    m: &Manifest,
+    hash: HashAlgorithm,
+    header_digest: &Digest,
+    keyed: Option<&Digester>,
+) -> Result<()> {
     m.header_digest
         .check(hash, "the manifest's header digest")?;
     if m.header_digest != *header_digest {
@@ -341,18 +392,18 @@ fn check_manifest(m: &Manifest, hash: HashAlgorithm, header_digest: &Digest) -> 
         }
     }
     for b in &m.blobs {
-        b.key.check_plain("a blob key")?;
+        check_content_digest(&b.key, keyed, "a blob key")?;
     }
     for c in &m.contents {
-        c.original_digest.check_plain("a content digest")?;
+        check_content_digest(&c.original_digest, keyed, "a content digest")?;
         for p in &c.parts {
-            p.check_plain("a content part")?;
+            check_content_digest(p, keyed, "a content part")?;
             if blob_keys.binary_search(&p.der_key()).is_err() {
                 return format_err("a content refers to a blob the manifest doesn't list");
             }
         }
         if let Some(r) = &c.restored_digest {
-            r.check_plain("a restored digest")?;
+            check_content_digest(r, keyed, "a restored digest")?;
         }
     }
     if m.chunking.as_ref().is_some_and(|c| !c.sizes_ok()) {
@@ -367,7 +418,7 @@ fn check_manifest(m: &Manifest, hash: HashAlgorithm, header_digest: &Digest) -> 
     }
     for f in &m.files {
         check_path(&f.path)?;
-        f.content.check_plain("a file entry")?;
+        check_content_digest(&f.content, keyed, "a file entry")?;
         if content_keys.binary_search(&f.content.der_key()).is_err() {
             return format_err(format!(
                 "file {:?} refers to a content the manifest doesn't list",
@@ -519,6 +570,119 @@ fn record_digest(hash: HashAlgorithm, kind: RecordKind, value: &[u8]) -> Vec<u8>
     h.finalize()
 }
 
+/// Open the sealed manifest whose record value is `value`: read its epoch's
+/// `KeyEpoch` record, open a slot with one of the passwords, and open the
+/// sealed manifest under the epoch's keys. `header` is the header's DER,
+/// its digest, where it ends, and where the sealed manifest starts.
+fn open_sealed_manifest(
+    inner: &mut dyn ReadSeek,
+    value: &[u8],
+    (header, header_digest, header_end, offset): (&[u8], &Digest, u64, u64),
+    limits: &ReaderLimits,
+    dec: &Decryption,
+) -> Result<OpenedManifest> {
+    let sealed = Sealed::from_der(value)?;
+    check_sealing(&Sealing {
+        epoch: sealed.epoch,
+        salt: sealed.salt.clone(),
+        segment_size: sealed.segment_size,
+    })?;
+    let at = sealed.key_epoch_offset;
+    if at < header_end || at >= offset {
+        return format_err("a sealed manifest's key epoch offset is out of bounds");
+    }
+    let (khdr, klen) = read_record_head_at(inner, at, RecordKind::KeyEpoch)?;
+    if klen > limits.max_key_epoch {
+        return Err(Error::Limit(format!(
+            "a key epoch of {klen} octets, over max-key-epoch's {}",
+            limits.max_key_epoch
+        )));
+    }
+    let end = at
+        .checked_add(khdr)
+        .and_then(|e| e.checked_add(klen))
+        .filter(|e| *e <= offset)
+        .ok_or_else(|| Error::Format("the key epoch runs into the manifest".into()))?;
+    let kvalue = read_value(inner, klen)?;
+    let epoch = KeyEpoch::from_der(&kvalue)?;
+    if epoch.epoch != sealed.epoch {
+        return format_err("a sealed manifest names another epoch than its key epoch record");
+    }
+    let mut budget = PasswordBudget::new(dec.limits);
+    let passwords: Vec<&[u8]> = dec.passwords.iter().map(|p| p.as_slice()).collect();
+    let opened = crate::crypt::open_epoch_with(header, &epoch, &passwords, &mut budget)?;
+    let (_, keys) =
+        opened.ok_or_else(|| Error::Usage("no password given opens this archive".into()))?;
+    let hash = header_hash_or(&epoch, header)?;
+    let aead = Aead::from_oid(&epoch.aead)?;
+    let aad = ManifestAad {
+        record_type: 5,
+        header_digest: header_digest.clone(),
+        key_epoch_offset: at,
+        key_epoch_digest: Digest::from_bytes(
+            header_digest.check_plain("the header digest")?,
+            record_digest(
+                header_digest.check_plain("the header digest")?,
+                RecordKind::KeyEpoch,
+                &kvalue,
+            ),
+        ),
+        epoch: epoch.epoch,
+        segment_size: sealed.segment_size,
+        offset,
+        previous: None,
+    }
+    .to_der()?;
+    let salt: [u8; 32] = sealed
+        .salt
+        .as_bytes()
+        .try_into()
+        .expect("checked: 32 octets");
+    let key = record_key(
+        hash,
+        keys.manifest_master.bytes(),
+        &salt,
+        b"Lysis manifest",
+        &aad,
+    )?;
+    let ct = sealed.ciphertext.as_bytes();
+    let mut src = ct;
+    let mut open = OpenReader::new(
+        &mut src,
+        aead,
+        &key,
+        &aad,
+        sealed.segment_size,
+        ct.len() as u64,
+    )?;
+    let mut plain = zeroize::Zeroizing::new(Vec::with_capacity(ct.len()));
+    open.read_to_end(&mut plain)?;
+    if plain.len() as u64 > limits.max_manifest {
+        return format_err("the manifest is too large");
+    }
+    let manifest = Manifest::from_der(&plain)?;
+    let digester = Digester::keyed(hash, keys.index_key.bytes());
+    Ok(OpenedManifest {
+        manifest,
+        state: OpenState {
+            epoch: epoch.epoch,
+            aead,
+            hash,
+            keys,
+            digester,
+            key_epoch: (at, end),
+        },
+    })
+}
+
+/// The hash an epoch uses: its own, or the header's when it names none.
+fn header_hash_or(epoch: &KeyEpoch, header: &[u8]) -> Result<HashAlgorithm> {
+    match &epoch.hash {
+        Some(id) => HashAlgorithm::from_identifier(id),
+        None => Ok(ArchiveHeader::from_der(header)?.digest_algorithm),
+    }
+}
+
 /// Reads an existing archive.
 #[derive(Debug)]
 pub struct ContainerReader<R> {
@@ -551,10 +715,55 @@ struct ReaderState {
     chain_table: Option<Result<Vec<TransformUse>>>,
     /// Most entries the chain's table may have.
     max_plugin_steps: u64,
+    /// The keys of an encrypted archive, once a password has opened it.
+    sealed: Option<OpenState>,
+}
+
+/// What opening an encrypted archive with no password says.
+const ENCRYPTED_NEEDS_PASSWORD: &str = "this archive is encrypted: give its password";
+
+/// What an append says when its archive doesn't open: an encrypted one
+/// can't be appended to yet.
+fn append_open_error(e: Error) -> Error {
+    match e {
+        Error::Usage(m) if m == ENCRYPTED_NEEDS_PASSWORD => {
+            Error::Unsupported("appending to an encrypted archive".into())
+        }
+        e => e,
+    }
+}
+
+/// What a reader holds of an encrypted archive's one epoch.
+#[derive(Debug)]
+struct OpenState {
+    epoch: u64,
+    aead: Aead,
+    /// The epoch's hash.
+    hash: HashAlgorithm,
+    keys: EpochKeys,
+    /// HMAC with the epoch's hash under its index key.
+    digester: Digester,
+    /// Where the epoch's `KeyEpoch` record starts and ends.
+    key_epoch: (u64, u64),
+}
+
+/// What a sealed manifest gives a reader: the manifest and the epoch it
+/// opened.
+struct OpenedManifest {
+    manifest: Manifest,
+    state: OpenState,
+}
+
+/// Room for a sealed manifest's tags over the plaintext limit: 16 octets in
+/// every 4 KiB segment at most, and its fields.
+fn max_sealed_manifest(max_manifest: u64) -> u64 {
+    max_manifest
+        .saturating_add(max_manifest / 256)
+        .saturating_add(1024)
 }
 
 impl ReaderState {
-    fn open(inner: &mut dyn ReadSeek, limits: &ReaderLimits) -> Result<Self> {
+    fn open(inner: &mut dyn ReadSeek, limits: &ReaderLimits, dec: &Decryption) -> Result<Self> {
         limits.check()?;
         let max_manifest = limits.max_manifest;
         let end = inner.seek(SeekFrom::End(0))?;
@@ -585,19 +794,72 @@ impl ReaderState {
         if manifest_offset < header_end {
             return format_err("the trailer points outside the file's records");
         }
-        let (mhdr, mlen) = read_record_head_at(inner, manifest_offset, RecordKind::Manifest)?;
+        inner.seek(SeekFrom::Start(manifest_offset))?;
+        let mut tag = [0u8; 1];
+        inner.read_exact(&mut tag)?;
+        let kind = if tag[0] == RecordKind::SealedManifest.tag_byte() {
+            RecordKind::SealedManifest
+        } else {
+            RecordKind::Manifest
+        };
+        let (mhdr, mlen) = read_record_head_at(inner, manifest_offset, kind)?;
         if mhdr.checked_add(mlen) != Some(tstart - manifest_offset) {
             return format_err("the manifest doesn't end where the trailer starts");
         }
-        if mlen > max_manifest {
+        let most = match kind {
+            RecordKind::SealedManifest => max_sealed_manifest(max_manifest),
+            _ => max_manifest,
+        };
+        if mlen > most {
             return format_err("the manifest is too large");
         }
+        if kind == RecordKind::SealedManifest && dec.passwords.is_empty() {
+            return Err(Error::Usage(ENCRYPTED_NEEDS_PASSWORD.into()));
+        }
+        // A reader given a password never reads a plain archive in its
+        // place: whoever could swap the file could write a plain one.
+        if kind == RecordKind::Manifest && dec.required {
+            return Err(Error::Usage(
+                "this archive isn't encrypted, and encryption is required".into(),
+            ));
+        }
+        if kind == RecordKind::Manifest && !dec.passwords.is_empty() {
+            return Err(Error::Usage(
+                "this archive isn't encrypted, but a password was given for it".into(),
+            ));
+        }
         let mvalue = read_value(inner, mlen)?;
-        if record_digest(hash, RecordKind::Manifest, &mvalue) != trailer.manifest_digest.bytes() {
+        if record_digest(hash, kind, &mvalue) != trailer.manifest_digest.bytes() {
             return Err(Error::DigestMismatch("manifest".into()));
         }
-        let manifest = Manifest::from_der(&mvalue)?;
-        check_manifest(&manifest, hash, &header_digest)?;
+        let (manifest, sealed) = if kind == RecordKind::SealedManifest {
+            let opened = open_sealed_manifest(
+                inner,
+                &mvalue,
+                (&value, &header_digest, header_end, manifest_offset),
+                limits,
+                dec,
+            )?;
+            (opened.manifest, Some(opened.state))
+        } else {
+            (Manifest::from_der(&mvalue)?, None)
+        };
+        check_manifest(
+            &manifest,
+            hash,
+            &header_digest,
+            sealed.as_ref().map(|s| &s.digester),
+        )?;
+        if let Some(s) = &sealed {
+            if manifest.previous.is_some() {
+                return Err(Error::Unsupported(
+                    "an encrypted archive that was appended to".into(),
+                ));
+            }
+            if manifest.blobs.iter().any(|b| b.offset < s.key_epoch.1) {
+                return format_err("a sealed blob lies before its epoch's key epoch record");
+            }
+        }
         if manifest
             .blobs
             .iter()
@@ -637,6 +899,7 @@ impl ReaderState {
             max_blob_prefix: limits.max_blob_prefix,
             chain_table: None,
             max_plugin_steps: limits.max_plugin_steps,
+            sealed,
         })
     }
 
@@ -734,6 +997,7 @@ impl ReaderState {
         let mut offset = self.header_end;
         let mut records = 1usize;
         let mut last_was_group = false;
+        let mut saw_key_epoch = false;
         while offset < end {
             if records >= self.max_records {
                 return format_err(format!("more than {} records", self.max_records));
@@ -745,9 +1009,44 @@ impl ReaderState {
                 RecordKind::Blob => {
                     let buf = read_value(inner, (span.len - hdr).min(self.max_blob_prefix))?;
                     let info = parse_blob_prefix(&buf, span.len - hdr)?;
+                    // Once anything is sealed, every blob is, in the
+                    // epoch whose key epoch record came before it.
+                    match (&self.sealed, &info.sealing) {
+                        (None, None) => {}
+                        (Some(s), Some(b)) if b.epoch == s.epoch && saw_key_epoch => {}
+                        _ => {
+                            return format_err(format!(
+                                "the blob at {offset} isn't sealed the way the archive is"
+                            ));
+                        }
+                    }
                     blobs.insert(offset, info.key.der_key());
                 }
-                RecordKind::Manifest => {
+                RecordKind::KeyEpoch => match &self.sealed {
+                    Some(s) if s.key_epoch == (offset, offset + span.len) => saw_key_epoch = true,
+                    Some(_) => {
+                        return Err(Error::Unsupported(
+                            "an encrypted archive with more than one key epoch".into(),
+                        ));
+                    }
+                    None => {
+                        return format_err(format!(
+                            "a key epoch record at {offset} in a plain archive"
+                        ));
+                    }
+                },
+                RecordKind::Manifest | RecordKind::SealedManifest => {
+                    let sealed = span.kind == RecordKind::SealedManifest;
+                    if sealed != self.sealed.is_some() {
+                        return format_err(format!(
+                            "the manifest at {offset} isn't sealed the way the newest one is"
+                        ));
+                    }
+                    if sealed && offset != self.manifest_offset {
+                        return Err(Error::Unsupported(
+                            "an encrypted archive that was appended to".into(),
+                        ));
+                    }
                     let trailer = span_at(inner, offset + span.len, end)
                         .ok()
                         .map(|(t, _)| t)
@@ -774,9 +1073,6 @@ impl ReaderState {
                         "a {:?} record at {offset} is out of place",
                         span.kind
                     ));
-                }
-                RecordKind::KeyEpoch | RecordKind::SealedManifest => {
-                    return Err(Error::Unsupported("encrypted records".into()));
                 }
             }
             offset += span.len;
@@ -832,7 +1128,7 @@ impl ReaderState {
                 return Err(Error::DigestMismatch(format!("the manifest at {offset}")));
             }
             decoded = Manifest::from_der(&mvalue)?;
-            check_manifest(&decoded, hash, &self.header_digest)?;
+            check_manifest(&decoded, hash, &self.header_digest, None)?;
             &decoded
         };
         for b in &m.blobs {
@@ -890,6 +1186,15 @@ impl ReaderState {
         if info.key != *key {
             return format_err("blob record's key doesn't match the manifest");
         }
+        match (&self.sealed, &info.sealing) {
+            (None, None) => {}
+            (Some(s), Some(b)) if b.epoch == s.epoch => {}
+            (Some(_), Some(_)) => return format_err("a sealed blob names another epoch"),
+            (Some(_), None) => {
+                return format_err("a sealed manifest lists a blob that isn't sealed");
+            }
+            (None, Some(_)) => return format_err("a plain manifest lists a sealed blob"),
+        }
         info.payload_offset += offset + rhdr;
         Ok(info)
     }
@@ -912,17 +1217,68 @@ impl ReaderState {
     ) -> Result<(BlobInfo, PayloadReader<'a>)> {
         let info = self.blob_info(inner, key)?;
         inner.seek(SeekFrom::Start(info.payload_offset))?;
+        if let (Some(s), Some(sealing)) = (&self.sealed, &info.sealing) {
+            let aad = BlobAad {
+                record_type: 1,
+                header_digest: self.header_digest.clone(),
+                epoch: s.epoch,
+                key: info.key.clone(),
+                codec: info.codec.clone(),
+                decoded_size: info.decoded_size,
+                segment_size: sealing.segment_size,
+            }
+            .to_der()?;
+            let salt: [u8; 32] = sealing
+                .salt
+                .as_bytes()
+                .try_into()
+                .expect("checked: 32 octets");
+            let rk = record_key(
+                s.hash,
+                s.keys.blob_master.bytes(),
+                &salt,
+                b"Lysis blob",
+                &aad,
+            )?;
+            let open = OpenReader::new(
+                inner,
+                s.aead,
+                &rk,
+                &aad,
+                sealing.segment_size,
+                info.payload_len,
+            )?;
+            return Ok((
+                info,
+                PayloadReader {
+                    inner: Payload::Sealed(Box::new(open)),
+                },
+            ));
+        }
         let hasher = info
             .payload_digest
             .check_plain("a payload digest")?
             .hasher();
         let reader = PayloadReader {
-            inner,
-            left: info.payload_len,
-            hasher,
-            want: info.payload_digest.bytes().to_vec(),
+            inner: Payload::Plain {
+                inner,
+                left: info.payload_len,
+                hasher: Box::new(hasher),
+                want: info.payload_digest.bytes().to_vec(),
+            },
         };
         Ok((info, reader))
+    }
+
+    /// `read_payload` hands out a payload's octets as they are, so it
+    /// refuses an encrypted archive, whose payloads are sealed.
+    fn refuse_sealed_read(&self) -> Result<()> {
+        if self.sealed.is_some() {
+            return Err(Error::Usage(
+                "a sealed payload is read with open_payload, which checks its tags".into(),
+            ));
+        }
+        Ok(())
     }
 
     fn read_payload(
@@ -974,9 +1330,47 @@ impl<R: Read + Seek> ContainerReader<R> {
     /// # Errors
     /// As [`Self::open`], and [`Error::Usage`] when a limit is above its
     /// ceiling.
-    pub fn open_with_limits(mut inner: R, limits: &ReaderLimits) -> Result<Self> {
-        let state = ReaderState::open(&mut inner, limits)?;
+    pub fn open_with_limits(inner: R, limits: &ReaderLimits) -> Result<Self> {
+        Self::open_decrypting(inner, limits, &Decryption::default())
+    }
+
+    /// Open an archive as [`Self::open_with_limits`] does, decrypting an
+    /// encrypted one with one of `dec`'s passwords, and refusing a plain one
+    /// when `dec` requires encryption.
+    ///
+    /// # Errors
+    /// As [`Self::open_with_limits`]; [`Error::Usage`] for an encrypted
+    /// archive with no password given, one that no password given opens, or
+    /// a plain one when encryption is required; [`Error::Limit`] when its
+    /// slots pass `dec`'s limits.
+    pub fn open_decrypting(mut inner: R, limits: &ReaderLimits, dec: &Decryption) -> Result<Self> {
+        let state = ReaderState::open(&mut inner, limits, dec)?;
         Ok(Self { inner, state })
+    }
+
+    /// Whether the archive is encrypted.
+    #[must_use]
+    pub fn is_encrypted(&self) -> bool {
+        self.state.sealed.is_some()
+    }
+
+    /// How the archive's content and blob digests are made: keyed with the
+    /// epoch's index key in an encrypted archive, `None` in a plain one,
+    /// where each digest names its own hash.
+    #[must_use]
+    pub fn digester(&self) -> Option<&Digester> {
+        self.state.sealed.as_ref().map(|s| &s.digester)
+    }
+
+    /// Read a blob's whole payload and check it against its payload digest,
+    /// sealed or not.
+    ///
+    /// # Errors
+    /// [`Error::DigestMismatch`] when it doesn't match, or if it can't be
+    /// read.
+    pub fn check_payload(&mut self, key: &Digest) -> Result<BlobInfo> {
+        self.state
+            .read_payload(&mut self.inner, key, &mut io::sink())
     }
 
     #[cfg(test)]
@@ -1059,11 +1453,14 @@ impl<R: Read + Seek> ContainerReader<R> {
     /// treat them as unverified until this returns `Ok`. For a stored blob
     /// the payload digest is the blob key, so `Ok` ties the bytes to the
     /// manifest. For other codecs the caller must check the decoded bytes
-    /// against the key.
+    /// against the key. A sealed payload is read with [`Self::open_payload`],
+    /// which checks its tags, and its digest with [`Self::check_payload`].
     ///
     /// # Errors
-    /// If reading fails or the payload digest doesn't match.
+    /// If reading fails or the payload digest doesn't match; [`Error::Usage`]
+    /// in an encrypted archive, whose payloads are sealed.
     pub fn read_payload(&mut self, key: &Digest, out: &mut impl Write) -> Result<BlobInfo> {
+        self.state.refuse_sealed_read()?;
         self.state.read_payload(&mut self.inner, key, out)
     }
 
@@ -1114,6 +1511,45 @@ struct WriterState {
     prior: Option<Box<ReaderState>>,
     /// The plugin steps this manifest adds to the chain's table.
     new_steps: Vec<TransformUse>,
+    /// The epoch every record is sealed in, when the archive is encrypted.
+    seal: Option<SealState>,
+}
+
+/// What an encrypting writer keeps of its epoch.
+#[derive(Debug)]
+struct SealState {
+    epoch: u64,
+    aead: Aead,
+    hash: HashAlgorithm,
+    segment: u64,
+    keys: EpochKeys,
+    digester: Digester,
+    /// The `KeyEpoch` record's offset and digest, for the manifest's
+    /// associated data.
+    key_epoch: (u64, Digest),
+}
+
+/// A writer that hashes what goes through it and counts it, and passes it
+/// on to `out` when there is one.
+struct HashSink<'a> {
+    out: Option<&'a mut dyn Write>,
+    hasher: crate::hash::Hasher,
+    len: u64,
+}
+
+impl Write for HashSink<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if let Some(out) = self.out.as_mut() {
+            out.write_all(buf)?;
+        }
+        self.hasher.update(buf);
+        self.len += buf.len() as u64;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.out.as_mut().map_or(Ok(()), |o| o.flush())
+    }
 }
 
 impl WriterState {
@@ -1151,7 +1587,65 @@ impl WriterState {
             max_manifest: MAX_MANIFEST_RECORD,
             prior: None,
             new_steps: Vec::new(),
+            seal: None,
         })
+    }
+
+    /// Start an encrypted archive's one epoch, right after its header: a
+    /// fresh content key, a password slot for each of `enc`'s passwords
+    /// with fresh salts, and its `KeyEpoch` record.
+    fn start_epoch(
+        &mut self,
+        out: &mut dyn Write,
+        header: &ArchiveHeader,
+        enc: &crate::crypt::Encryption,
+    ) -> Result<()> {
+        enc.check()?;
+        let value = header.to_der()?;
+        let ctx = EpochContext {
+            header: &value,
+            epoch: 0,
+            aead: enc.aead,
+            hash: header.digest_algorithm,
+        };
+        let ck = crate::crypt::ContentKey::random()?;
+        let specs = enc
+            .passwords
+            .iter()
+            .map(crate::crypt::PasswordSpec::fresh)
+            .collect::<Result<Vec<_>>>()?;
+        let epoch = crate::crypt::make_epoch(&ctx, &ck, &specs, &enc.limits)?;
+        let keys = crate::crypt::epoch_keys_for(&ctx, &epoch, &ck)?;
+        let rec = encode_record(RecordKind::KeyEpoch, &epoch)?;
+        let offset = self.pos;
+        self.failed = true;
+        out.write_all(&rec)?;
+        self.pos += rec.len() as u64;
+        self.failed = false;
+        self.seal = Some(SealState {
+            epoch: 0,
+            aead: enc.aead,
+            hash: ctx.hash,
+            segment: enc.segment_size,
+            digester: Digester::keyed(ctx.hash, keys.index_key.bytes()),
+            keys,
+            key_epoch: (offset, Digest::of(self.hash, &rec)),
+        });
+        Ok(())
+    }
+
+    /// How this writer's content and blob digests must be made.
+    fn digester(&self) -> Digester {
+        self.seal
+            .as_ref()
+            .map_or(Digester::Plain(self.hash), |s| s.digester.clone())
+    }
+
+    /// Check a content or blob digest a caller gives: keyed with the
+    /// epoch's HMAC when the archive is encrypted, plain otherwise.
+    fn check_digest(&self, d: &Digest, what: &str) -> Result<()> {
+        check_content_digest(d, self.seal.as_ref().map(|s| &s.digester), what)
+            .map_err(|e| Error::Usage(e.to_string()))
     }
 
     fn has_blob(&self, key: &Digest) -> bool {
@@ -1172,6 +1666,9 @@ impl WriterState {
     ) -> Result<u64> {
         self.usable()?;
         crate::steps::check_written_codec(&codec)?;
+        if self.seal.is_some() {
+            return self.write_sealed_blob(out, key, codec, decoded_size, payload);
+        }
         let key_hash = key.check_plain("the blob key")?;
         if self.has_blob(&key) {
             return Err(Error::Usage(
@@ -1236,6 +1733,139 @@ impl WriterState {
         Ok(offset)
     }
 
+    /// Write a blob whose payload is sealed: the codec's output, sealed in
+    /// segments under a key of its own, with the payload digest over the
+    /// sealed octets. AES-256-GCM-SIV is deterministic, so the payload is
+    /// sealed once to digest it and again to write it, and the two must
+    /// match.
+    fn write_sealed_blob(
+        &mut self,
+        out: &mut dyn Write,
+        key: Digest,
+        codec: CodecInfo,
+        decoded_size: u64,
+        payload: &mut dyn ReadSeek,
+    ) -> Result<u64> {
+        let seal = self.seal.as_ref().expect("called only when sealing");
+        check_content_digest(&key, Some(&seal.digester), "the blob key")
+            .map_err(|e| Error::Usage(e.to_string()))?;
+        if self.has_blob(&key) {
+            return Err(Error::Usage(
+                "a blob with that key is already in the archive".into(),
+            ));
+        }
+        let start = payload.stream_position()?;
+        let plain_len = payload
+            .seek(SeekFrom::End(0))?
+            .checked_sub(start)
+            .ok_or_else(|| Error::Usage("the payload starts past its end".into()))?;
+        if codec.codec == Codec::Stored {
+            if decoded_size != plain_len {
+                return Err(Error::Usage(
+                    "the size doesn't match the stored payload".into(),
+                ));
+            }
+            let mut plain = HashSink {
+                out: None,
+                hasher: seal.digester.hasher(),
+                len: 0,
+            };
+            payload.seek(SeekFrom::Start(start))?;
+            io::copy(&mut io::Read::take(&mut *payload, plain_len), &mut plain)?;
+            if plain.len != plain_len || seal.digester.wrap(plain.hasher.finalize()) != key {
+                return Err(Error::Usage(
+                    "the blob key doesn't match the stored payload".into(),
+                ));
+            }
+        }
+        let sealed_len = crate::crypt::sealed_len(plain_len, seal.segment)
+            .ok_or_else(|| Error::Usage("the payload is too large to seal".into()))?;
+        let sealing = Sealing {
+            epoch: seal.epoch,
+            salt: OctetString::new(crate::crypt::random_salt()?)?,
+            segment_size: seal.segment,
+        };
+        let aad = BlobAad {
+            record_type: 1,
+            header_digest: self.header_digest.clone(),
+            epoch: seal.epoch,
+            key: key.clone(),
+            codec: codec.clone(),
+            decoded_size,
+            segment_size: seal.segment,
+        }
+        .to_der()?;
+        let salt: [u8; 32] = sealing.salt.as_bytes().try_into().expect("32 octets");
+        let rk = record_key(
+            seal.hash,
+            seal.keys.blob_master.bytes(),
+            &salt,
+            b"Lysis blob",
+            &aad,
+        )?;
+        let seal_into = |sink: &mut dyn Write, payload: &mut dyn ReadSeek| -> Result<()> {
+            payload.seek(SeekFrom::Start(start))?;
+            let mut w = crate::crypt::SealWriter::new(sink, seal.aead, &rk, &aad, seal.segment)?;
+            io::copy(payload, &mut w)?;
+            w.finish()?;
+            Ok(())
+        };
+        let mut digest = HashSink {
+            out: None,
+            hasher: seal.hash.hasher(),
+            len: 0,
+        };
+        seal_into(&mut digest, payload)?;
+        if digest.len != sealed_len {
+            return Err(Error::Io(io::Error::other(
+                "payload changed while it was sealed",
+            )));
+        }
+        let payload_digest = Digest::from_bytes(seal.hash, digest.hasher.finalize());
+
+        let mut prefix = Vec::new();
+        key.encode_to_vec(&mut prefix)?;
+        lysis_der::explicit(0, &sealing).encode_to_vec(&mut prefix)?;
+        codec.encode_to_vec(&mut prefix)?;
+        decoded_size.encode_to_vec(&mut prefix)?;
+        payload_digest.encode_to_vec(&mut prefix)?;
+        prefix.push(0x04);
+        prefix.extend(encode_length(sealed_len));
+        let seq_len = prefix.len() as u64 + sealed_len;
+        let mut seq_hdr = vec![0x30];
+        seq_hdr.extend(encode_length(seq_len));
+        let rec_len = seq_hdr.len() as u64 + seq_len;
+        if (seq_hdr.len() + prefix.len()) as u64 > MAX_BLOB_PREFIX {
+            return Err(Error::Usage(
+                "the blob's fields before its payload are too large".into(),
+            ));
+        }
+        let mut rec_hdr = vec![RecordKind::Blob.tag_byte()];
+        rec_hdr.extend(encode_length(rec_len));
+
+        let offset = self.pos;
+        self.failed = true;
+        out.write_all(&rec_hdr)?;
+        out.write_all(&seq_hdr)?;
+        out.write_all(&prefix)?;
+        let mut written = HashSink {
+            out: Some(out),
+            hasher: seal.hash.hasher(),
+            len: 0,
+        };
+        seal_into(&mut written, payload)?;
+        if written.len != sealed_len || written.hasher.finalize() != payload_digest.bytes() {
+            return Err(Error::Io(io::Error::other(
+                "payload changed while it was written",
+            )));
+        }
+        self.pos += rec_hdr.len() as u64 + rec_len;
+        self.failed = false;
+        self.blobs
+            .insert(key.der_key(), BlobLocation { key, offset });
+        Ok(offset)
+    }
+
     fn add_content(&mut self, content: Content) -> Result<()> {
         self.usable()?;
         crate::steps::check_content_prep(&content).map_err(Error::Usage)?;
@@ -1243,9 +1873,9 @@ impl WriterState {
         if content.parts.is_empty() && content.original_size != 0 {
             return Err(Error::Usage("a non-empty content needs parts".into()));
         }
-        content.original_digest.check_plain("the content digest")?;
+        self.check_digest(&content.original_digest, "the content digest")?;
         for p in &content.parts {
-            p.check_plain("a content part")?;
+            self.check_digest(p, "a content part")?;
             if !self.has_blob(p) {
                 return Err(Error::Usage(
                     "a content part is not a blob in the archive".into(),
@@ -1253,7 +1883,7 @@ impl WriterState {
             }
         }
         if let Some(r) = &content.restored_digest {
-            r.check_plain("the restored digest")?;
+            self.check_digest(r, "the restored digest")?;
         }
         let k = content.original_digest.der_key();
         if self.contents.contains_key(&k) {
@@ -1269,7 +1899,7 @@ impl WriterState {
     fn add_file(&mut self, entry: FileEntry) -> Result<()> {
         self.usable()?;
         check_path(&entry.path).map_err(|e| Error::Usage(e.to_string()))?;
-        entry.content.check_plain("the file's content digest")?;
+        self.check_digest(&entry.content, "the file's content digest")?;
         if !self.has_content(&entry.content) {
             return Err(Error::Usage(format!("no content for {:?}", entry.path)));
         }
@@ -1285,7 +1915,7 @@ impl WriterState {
             ));
         }
         let manifest = Manifest {
-            header_digest: self.header_digest,
+            header_digest: self.header_digest.clone(),
             previous: self.previous,
             chunking: self.chunking,
             blobs: self.blobs.into_values().collect(),
@@ -1296,11 +1926,55 @@ impl WriterState {
             transforms_used: (!self.new_steps.is_empty()).then_some(self.new_steps),
             previous_digest: self.previous_digest,
         };
-        let rec = encode_record(RecordKind::Manifest, &manifest)?;
-        if rec.len() as u64 > self.max_manifest {
+        let manifest_offset = self.pos;
+        let rec = match &self.seal {
+            None => encode_record(RecordKind::Manifest, &manifest)?,
+            Some(seal) => {
+                let plain = zeroize::Zeroizing::new(manifest.to_der()?);
+                if plain.len() as u64 > self.max_manifest {
+                    return Err(Error::Usage("the manifest is too large".into()));
+                }
+                let salt = crate::crypt::random_salt()?;
+                let aad = ManifestAad {
+                    record_type: 5,
+                    header_digest: self.header_digest.clone(),
+                    key_epoch_offset: seal.key_epoch.0,
+                    key_epoch_digest: seal.key_epoch.1.clone(),
+                    epoch: seal.epoch,
+                    segment_size: seal.segment,
+                    offset: manifest_offset,
+                    previous: None,
+                }
+                .to_der()?;
+                let rk = record_key(
+                    seal.hash,
+                    seal.keys.manifest_master.bytes(),
+                    &salt,
+                    b"Lysis manifest",
+                    &aad,
+                )?;
+                let mut ct = Vec::new();
+                let mut w =
+                    crate::crypt::SealWriter::new(&mut ct, seal.aead, &rk, &aad, seal.segment)?;
+                w.write_all(&plain)?;
+                w.finish()?;
+                let sealed = Sealed {
+                    epoch: seal.epoch,
+                    key_epoch_offset: seal.key_epoch.0,
+                    salt: OctetString::new(salt)?,
+                    segment_size: seal.segment,
+                    ciphertext: OctetString::new(ct)?,
+                };
+                encode_record(RecordKind::SealedManifest, &sealed)?
+            }
+        };
+        let most = match &self.seal {
+            Some(_) => max_sealed_manifest(self.max_manifest),
+            None => self.max_manifest,
+        };
+        if rec.len() as u64 > most {
             return Err(Error::Usage("the manifest is too large".into()));
         }
-        let manifest_offset = self.pos;
         out.write_all(&rec)?;
         let trec = Trailer::record(manifest_offset, Digest::of(self.hash, &rec))?;
         out.write_all(&trec)?;
@@ -1334,6 +2008,7 @@ impl WriterState {
             max_manifest: MAX_MANIFEST_RECORD,
             prior: Some(Box::new(reader)),
             new_steps: Vec::new(),
+            seal: None,
         }
     }
 
@@ -1482,6 +2157,39 @@ impl<W: Write + Seek> ContainerWriter<W> {
         Ok(Self { out, state })
     }
 
+    /// Start a new encrypted archive at the current position of `out`,
+    /// which must be 0: its header, then its one epoch's `KeyEpoch` record,
+    /// with a password slot for each of `enc`'s passwords. Every blob and
+    /// the manifest are then sealed, and every content and blob digest must
+    /// be made with [`Self::digester`].
+    ///
+    /// # Errors
+    /// As [`Self::create`]; what [`crate::crypt::Encryption::check`]
+    /// refuses; if the random generator fails.
+    pub fn create_encrypted(
+        mut out: W,
+        header: &ArchiveHeader,
+        enc: &crate::crypt::Encryption,
+    ) -> Result<Self> {
+        let mut state = WriterState::create(&mut out, header)?;
+        state.start_epoch(&mut out, header, enc)?;
+        Ok(Self { out, state })
+    }
+
+    /// How this writer's content and blob digests must be made: keyed in an
+    /// encrypted archive, plain with the header's hash otherwise. A plain
+    /// archive also takes digests with other hashes.
+    #[must_use]
+    pub fn digester(&self) -> Digester {
+        self.state.digester()
+    }
+
+    /// Whether the archive this writer writes is encrypted.
+    #[must_use]
+    pub fn is_encrypted(&self) -> bool {
+        self.state.seal.is_some()
+    }
+
     /// The header's hash. Structure digests use it; it is also the natural
     /// default for new keys, though each blob, content and file digest may
     /// use any supported hash.
@@ -1583,7 +2291,9 @@ impl<F: Read + Write + Seek> ContainerWriter<F> {
     /// # Errors
     /// If the archive can't be read, or its chain of manifests is broken.
     pub fn append(mut file: F) -> Result<Self> {
-        let mut reader = ReaderState::open(&mut file, &ReaderLimits::default())?;
+        let mut reader =
+            ReaderState::open(&mut file, &ReaderLimits::default(), &Decryption::default())
+                .map_err(append_open_error)?;
         // Walk the chain back to the first manifest, checking every hop's
         // digest, so an append never extends a chain that is already broken.
         reader.chain_table(&mut file)?;
@@ -1644,9 +2354,7 @@ fn parse_blob_prefix(buf: &[u8], rlen: u64) -> Result<BlobInfo> {
     let start = usize::try_from(seq_hdr).expect("at most 10");
     let mut rd = SliceReader::new(&buf[start..])?;
     let key = Digest::decode(&mut rd)?;
-    if Tag::peek(&rd)? == der::TagNumber(0).context_specific(true) {
-        return Err(Error::Unsupported("encrypted blobs".into()));
-    }
+    let sealing = rd.context_specific::<Sealing>(der::TagNumber(0), der::TagMode::Explicit)?;
     let codec = CodecInfo::decode(&mut rd)?;
     let decoded_size = u64::decode(&mut rd)?;
     let payload_digest = Digest::decode(&mut rd)?;
@@ -1659,11 +2367,31 @@ fn parse_blob_prefix(buf: &[u8], rlen: u64) -> Result<BlobInfo> {
     if payload_rel.checked_add(payload_len) != Some(rlen) {
         return format_err("blob payload is not the last field of its record");
     }
-    let key_hash = key.check_plain("a blob key")?;
+    let key_hash = match &sealing {
+        None => key.check_plain("a blob key")?,
+        Some(s) => {
+            let h = HashAlgorithm::from_hmac_identifier(&key.algorithm)
+                .filter(|h| key.bytes().len() == h.output_len())
+                .ok_or_else(|| Error::Format("a sealed blob's key must be keyed".into()))?;
+            check_sealing(s)?;
+            // The framing must fit, and a stored payload is its plaintext
+            // sealed.
+            crate::crypt::segment_count(payload_len, s.segment_size)?;
+            if codec.codec == Codec::Stored
+                && crate::crypt::sealed_len(decoded_size, s.segment_size) != Some(payload_len)
+            {
+                return format_err("a sealed stored blob's size doesn't match its payload");
+            }
+            h
+        }
+    };
     if payload_digest.check_plain("a payload digest")? != key_hash {
         return format_err("a blob's payload digest must use its key's hash");
     }
-    if codec.codec == Codec::Stored && (payload_digest != key || decoded_size != payload_len) {
+    if sealing.is_none()
+        && codec.codec == Codec::Stored
+        && (payload_digest != key || decoded_size != payload_len)
+    {
         return format_err("a stored blob's payload doesn't match its key");
     }
     Ok(BlobInfo {
@@ -1673,7 +2401,18 @@ fn parse_blob_prefix(buf: &[u8], rlen: u64) -> Result<BlobInfo> {
         payload_digest,
         payload_offset: payload_rel,
         payload_len,
+        sealing,
     })
+}
+
+/// A sealing's own rules: a 32-octet salt and a segment size the format
+/// allows.
+fn check_sealing(s: &Sealing) -> Result<()> {
+    if s.salt.as_bytes().len() != 32 {
+        return format_err("a sealed record's salt must be 32 octets");
+    }
+    crate::crypt::segment_count(crate::crypt::TAG_LEN, s.segment_size)?;
+    Ok(())
 }
 
 fn copy_hashed(
@@ -1734,7 +2473,7 @@ mod tests {
 
     /// Store `data` as one stored blob plus a content and a file entry.
     fn add_stored(w: &mut ContainerWriter<Cursor<Vec<u8>>>, path: &str, data: &[u8]) {
-        let key = Digest::of(w.hash(), data);
+        let key = w.digester().digest(data);
         if !w.has_blob(&key) {
             w.write_blob(
                 key.clone(),
@@ -2975,7 +3714,7 @@ mod tests {
     }
 
     #[test]
-    fn blob_prefixes_that_are_encrypted_or_misframed_are_refused() {
+    fn blob_prefixes_that_are_badly_sealed_or_misframed_are_refused() {
         let h = HashAlgorithm::Sha2_256;
         let key = Digest::of(h, b"hello");
         let mut enc = Vec::new();
@@ -2984,9 +3723,10 @@ mod tests {
         let mut buf = vec![0x30];
         buf.extend(encode_length(enc.len() as u64));
         buf.extend(&enc);
+        // An empty sealing.
         assert!(matches!(
             parse_blob_prefix(&buf, buf.len() as u64),
-            Err(Error::Unsupported(_))
+            Err(Error::Der(_))
         ));
         let mut short = blob_prefix(stored(), &key, &key, 5);
         let n = short.len();
@@ -3185,9 +3925,9 @@ mod tests {
         assert!(err.contains("out of place"), "{err}");
         let err = chain_err(&bytes, &[&bytes[..], &header_rec[..]].concat());
         assert!(err.contains("out of place"), "{err}");
-        // Encryption records aren't read yet.
+        // A key epoch in a plain archive.
         let err = chain_err(&bytes, &splice(&bytes, header_len, 0, &[0xa4, 0x00]));
-        assert!(err.contains("encrypted records"), "{err}");
+        assert!(err.contains("in a plain archive"), "{err}");
         // A malformed blob record.
         let err = chain_err(&bytes, &splice(&bytes, header_len, 0, &[0xa1, 0x00]));
         assert!(err.contains("cut short"), "{err}");
@@ -3441,5 +4181,450 @@ mod tests {
         let mut r = ContainerReader::open(Cursor::new(bad)).expect("open");
         let (_, p) = r.open_payload(&key).expect("payload");
         assert!(matches!(p.finish(), Err(Error::DigestMismatch(_))));
+    }
+
+    // Encrypted archives ---------------------------------------------------
+
+    fn encryption() -> crate::crypt::Encryption {
+        crate::crypt::Encryption::new(vec![
+            crate::crypt::PasswordSpec::with_profile(
+                b"pw",
+                crate::crypt::Argon2Profile::Owasp12Mib,
+            )
+            .expect("spec"),
+        ])
+    }
+
+    fn sealed_writer() -> ContainerWriter<Cursor<Vec<u8>>> {
+        ContainerWriter::create_encrypted(
+            Cursor::new(Vec::new()),
+            &header(HashAlgorithm::Sha2_256),
+            &encryption(),
+        )
+        .expect("create")
+    }
+
+    /// An encrypted archive holding two files.
+    fn sealed_sample() -> Vec<u8> {
+        let mut w = sealed_writer();
+        add_stored(&mut w, "a", b"alpha");
+        add_stored(&mut w, "b", b"beta");
+        w.finish().expect("finish").into_inner()
+    }
+
+    fn pw() -> Decryption {
+        Decryption::new(&[b"pw"])
+    }
+
+    fn open_sealed(
+        bytes: Vec<u8>,
+        limits: &ReaderLimits,
+    ) -> Result<ContainerReader<Cursor<Vec<u8>>>> {
+        ContainerReader::open_decrypting(Cursor::new(bytes), limits, &pw())
+    }
+
+    /// `bytes` with its sealed manifest's fields changed by `f`, and the
+    /// trailer's digest made to match, so only the reader's own checks
+    /// stand in the way.
+    fn reseal(bytes: &[u8], f: impl FnOnce(&mut Sealed)) -> Vec<u8> {
+        let t = read_trailer(&mut Cursor::new(bytes)).expect("trailer");
+        let at = usize::try_from(t.manifest_offset).expect("small");
+        let mut r = Cursor::new(bytes.to_vec());
+        let (hdr, len) = read_record_head_at(&mut r, t.manifest_offset, RecordKind::SealedManifest)
+            .expect("sealed manifest");
+        let start = at + usize::try_from(hdr).expect("small");
+        let mut sealed =
+            Sealed::from_der(&bytes[start..start + usize::try_from(len).expect("small")])
+                .expect("sealed");
+        f(&mut sealed);
+        let rec = encode_record(RecordKind::SealedManifest, &sealed).expect("record");
+        let mut out = bytes[..at].to_vec();
+        out.extend(&rec);
+        out.extend(
+            Trailer::record(t.manifest_offset, Digest::of(HashAlgorithm::Sha2_256, &rec))
+                .expect("trailer"),
+        );
+        out
+    }
+
+    #[test]
+    fn an_encrypted_archive_reads_back_with_its_password() {
+        let bytes = sealed_sample();
+        let mut r = open_sealed(bytes.clone(), &ReaderLimits::default()).expect("open");
+        assert!(r.is_encrypted());
+        let key = r.manifest().files[0].content.clone();
+        let (_, mut p) = r.open_payload(&key).expect("payload");
+        let mut got = Vec::new();
+        p.read_to_end(&mut got).expect("read");
+        p.finish().expect("its tags check");
+        assert_eq!(got, b"alpha");
+        r.check_payload(&key).expect("its payload digest");
+        assert_eq!(r.check_chain().expect("chain").len(), 1);
+        // Two passwords, the first wrong.
+        let two = Decryption::new(&[b"nope", b"pw"]);
+        let r =
+            ContainerReader::open_decrypting(Cursor::new(bytes), &ReaderLimits::default(), &two)
+                .expect("the second password opens it");
+        assert!(r.digester().is_some_and(Digester::is_keyed));
+    }
+
+    #[test]
+    fn a_sealed_manifest_must_point_at_its_own_epoch() {
+        let bytes = sealed_sample();
+        let limits = ReaderLimits::default();
+        for at in [0, 1 << 40] {
+            let bad = reseal(&bytes, |s| s.key_epoch_offset = at);
+            let err = open_sealed(bad, &limits).expect_err("offset").to_string();
+            assert!(err.contains("out of bounds"), "{err}");
+        }
+        let bad = reseal(&bytes, |s| s.epoch = 7);
+        let err = open_sealed(bad, &limits).expect_err("epoch").to_string();
+        assert!(err.contains("another epoch"), "{err}");
+        // A key epoch over max-key-epoch: sixteen slots take more than its
+        // floor of 1 KiB.
+        let tiny = |p: &[u8]| {
+            let mut a = crate::crypt::Argon2idParams::new([1; 32]);
+            a.memory_kib = 8;
+            a.iterations = 1;
+            a.parallelism = 1;
+            crate::crypt::PasswordSpec::new(p, a)
+        };
+        let enc = crate::crypt::Encryption::new((0..16).map(|_| tiny(b"pw")).collect());
+        let w = ContainerWriter::create_encrypted(
+            Cursor::new(Vec::new()),
+            &header(HashAlgorithm::Sha2_256),
+            &enc,
+        )
+        .expect("create");
+        let big = w.finish().expect("finish").into_inner();
+        let small = ReaderLimits {
+            max_key_epoch: limits::MAX_KEY_EPOCH.floor,
+            ..ReaderLimits::default()
+        };
+        let err = open_sealed(big, &small).expect_err("limit").to_string();
+        assert!(err.contains("over max-key-epoch"), "{err}");
+    }
+
+    #[test]
+    fn the_chain_of_an_encrypted_archive_has_one_epoch_and_one_manifest() {
+        let bytes = sealed_sample();
+        let r = open_sealed(bytes.clone(), &ReaderLimits::default()).expect("open");
+        let chain = |walked: &[u8]| {
+            r.state
+                .check_chain(&mut Cursor::new(walked.to_vec()))
+                .expect_err("chain should fail")
+                .to_string()
+        };
+        let (ke_at, ke_end) = r.state.sealed.as_ref().expect("sealed").key_epoch;
+        let ke = &bytes[usize::try_from(ke_at).expect("s")..usize::try_from(ke_end).expect("s")];
+        // A second key epoch.
+        let err = chain(&splice(&bytes, ke_end, 0, ke));
+        assert!(err.contains("more than one key epoch"), "{err}");
+        // A sealed manifest before the newest one.
+        let m = usize::try_from(r.state.manifest_offset).expect("s");
+        let twice = [&bytes[..m], &bytes[m..], &bytes[m..]].concat();
+        let err = chain(&twice);
+        assert!(err.contains("appended to"), "{err}");
+        // A plain manifest where a sealed one belongs, and the other way.
+        let empty =
+            ContainerWriter::create(Cursor::new(Vec::new()), &header(HashAlgorithm::Sha2_256))
+                .expect("create")
+                .finish()
+                .expect("finish")
+                .into_inner();
+        let err = chain(&empty);
+        assert!(err.contains("manifest at"), "{err}");
+        let plain = sample(HashAlgorithm::Sha2_256);
+        let err = chain(&plain);
+        assert!(err.contains("isn't sealed the way"), "{err}");
+        let err = chain_err(&plain, &bytes);
+        assert!(err.contains("key epoch record"), "{err}");
+    }
+
+    /// Gives other bytes from its fifth seek on: the writer's second
+    /// sealing pass over a stored payload, after its key check and its
+    /// first pass.
+    struct Changing(Cursor<Vec<u8>>, u32);
+
+    impl Read for Changing {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = self.0.read(buf)?;
+            if self.1 >= 5 && n > 0 {
+                buf[0] ^= 1;
+            }
+            Ok(n)
+        }
+    }
+
+    impl Seek for Changing {
+        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+            self.1 += 1;
+            self.0.seek(pos)
+        }
+    }
+
+    #[test]
+    fn a_sealing_writer_checks_its_keys_and_payloads() {
+        let mut w = sealed_writer();
+        assert!(w.is_encrypted());
+        let dg = w.digester();
+        // A plain key, and a keyed one of the wrong length.
+        let plain = Digest::of(HashAlgorithm::Sha2_256, b"data");
+        let err = w
+            .write_blob(plain.clone(), stored(), 4, &mut Cursor::new(b"data"))
+            .expect_err("plain key")
+            .to_string();
+        assert!(err.contains("keyed"), "{err}");
+        let short = dg.wrap(vec![1; 8]);
+        assert!(
+            w.write_blob(short, stored(), 4, &mut Cursor::new(b"data"))
+                .is_err()
+        );
+        assert!(
+            w.add_content(Content {
+                original_digest: plain,
+                original_size: 4,
+                prep: vec![],
+                parts: vec![],
+                restored_digest: None,
+                prepped_size: None,
+            })
+            .is_err()
+        );
+        // A stored size that doesn't match.
+        let key = dg.digest(b"data");
+        let err = w
+            .write_blob(key.clone(), stored(), 5, &mut Cursor::new(b"data"))
+            .expect_err("size")
+            .to_string();
+        assert!(err.contains("size"), "{err}");
+        // A stored payload that isn't its key, or that changes before
+        // anything is written, is refused and leaves the writer usable.
+        let err = w
+            .write_blob(dg.digest(b"other"), stored(), 4, &mut Cursor::new(b"data"))
+            .expect_err("key")
+            .to_string();
+        assert!(err.contains("doesn't match the stored payload"), "{err}");
+        let mut shrinking = Shrinking(Cursor::new(b"data".to_vec()), false);
+        assert!(
+            w.write_blob(key.clone(), stored(), 4, &mut shrinking)
+                .is_err()
+        );
+        // A payload of another codec that shrinks while it is digested.
+        let zstd = CodecInfo {
+            codec: Codec::Zstd.into(),
+            implementation: Some("zstd".into()),
+            params: None,
+        };
+        let mut shrinking = Shrinking(Cursor::new(b"data".to_vec()), false);
+        let err = w
+            .write_blob(key.clone(), zstd, 4, &mut shrinking)
+            .expect_err("shrinks")
+            .to_string();
+        assert!(err.contains("changed while it was sealed"), "{err}");
+        let mut past = Cursor::new(b"data".to_vec());
+        past.set_position(9);
+        let err = w
+            .write_blob(key.clone(), stored(), 4, &mut past)
+            .expect_err("past its end")
+            .to_string();
+        assert!(err.contains("past its end"), "{err}");
+        // One that changes while it is written poisons the writer.
+        let mut w = sealed_writer();
+        let key = w.digester().digest(b"data");
+        let mut changing = Changing(Cursor::new(b"data".to_vec()), 0);
+        let err = w
+            .write_blob(key.clone(), stored(), 4, &mut changing)
+            .expect_err("changed")
+            .to_string();
+        assert!(err.contains("changed while it was written"), "{err}");
+        assert!(
+            w.write_blob(key.clone(), stored(), 4, &mut Cursor::new(b"data"))
+                .is_err(),
+            "a writer that failed mid-record refuses to go on"
+        );
+        // A duplicate.
+        let mut w = sealed_writer();
+        let key = w.digester().digest(b"data");
+        w.write_blob(key.clone(), stored(), 4, &mut Cursor::new(b"data"))
+            .expect("first");
+        let err = w
+            .write_blob(key, stored(), 4, &mut Cursor::new(b"data"))
+            .expect_err("duplicate")
+            .to_string();
+        assert!(err.contains("already"), "{err}");
+        // A manifest over the limit.
+        let mut w = sealed_writer();
+        w.state.max_manifest = 4;
+        assert!(w.finish().is_err());
+    }
+
+    #[test]
+    fn a_sealing_needs_a_32_octet_salt_and_a_matching_length() {
+        let bad = Sealing {
+            epoch: 0,
+            salt: OctetString::new(vec![0; 16]).expect("salt"),
+            segment_size: 4096,
+        };
+        assert!(check_sealing(&bad).is_err());
+    }
+
+    /// A sealed blob's fields before its payload of `payload_len` octets.
+    fn sealed_prefix(key: &Digest, sealing: &Sealing, decoded: u64, payload_len: u64) -> Vec<u8> {
+        let mut f = Vec::new();
+        key.encode_to_vec(&mut f).expect("key");
+        lysis_der::explicit(0, sealing)
+            .encode_to_vec(&mut f)
+            .expect("sealing");
+        stored().encode_to_vec(&mut f).expect("codec");
+        decoded.encode_to_vec(&mut f).expect("size");
+        Digest::of(HashAlgorithm::Sha2_256, b"ct")
+            .encode_to_vec(&mut f)
+            .expect("payload digest");
+        f.push(0x04);
+        f.extend(encode_length(payload_len));
+        let mut buf = vec![0x30];
+        buf.extend(encode_length(f.len() as u64 + payload_len));
+        buf.extend(f);
+        buf
+    }
+
+    #[test]
+    fn a_sealed_blob_needs_a_keyed_key_and_its_sealed_length() {
+        let sealing = Sealing {
+            epoch: 0,
+            salt: OctetString::new(vec![0; 32]).expect("salt"),
+            segment_size: 4096,
+        };
+        let keyed = Digester::keyed(HashAlgorithm::Sha2_256, b"k").digest(b"data");
+        let good = crate::crypt::sealed_len(4, 4096).expect("fits");
+        let buf = sealed_prefix(&keyed, &sealing, 4, good);
+        let info = parse_blob_prefix(&buf, buf.len() as u64 + good).expect("a sealed blob");
+        assert_eq!(info.sealing, Some(sealing.clone()));
+        let buf = sealed_prefix(&keyed, &sealing, 4, good + 1);
+        let err = parse_blob_prefix(&buf, buf.len() as u64 + good + 1)
+            .expect_err("length")
+            .to_string();
+        assert!(err.contains("doesn't match its payload"), "{err}");
+        let plain = Digest::of(HashAlgorithm::Sha2_256, b"data");
+        let buf = sealed_prefix(&plain, &sealing, 4, good);
+        let err = parse_blob_prefix(&buf, buf.len() as u64 + good)
+            .expect_err("plain key")
+            .to_string();
+        assert!(err.contains("must be keyed"), "{err}");
+    }
+
+    /// `bytes`, an encrypted archive, with its manifest changed by `f` and
+    /// sealed again under the archive's own keys, so the checks behind the
+    /// AEAD are reached.
+    fn reseal_manifest(bytes: &[u8], f: impl FnOnce(&mut Manifest)) -> Vec<u8> {
+        let r = open_sealed(bytes.to_vec(), &ReaderLimits::default()).expect("open");
+        let st = &r.state;
+        let s = st.sealed.as_ref().expect("sealed");
+        let mut m = r.manifest().clone();
+        f(&mut m);
+        let (ke_at, ke_end) = s.key_epoch;
+        let ke = &bytes[usize::try_from(ke_at).expect("s")..usize::try_from(ke_end).expect("s")];
+        let at = st.manifest_offset;
+        let aad = ManifestAad {
+            record_type: 5,
+            header_digest: st.header_digest.clone(),
+            key_epoch_offset: ke_at,
+            key_epoch_digest: Digest::of(s.hash, ke),
+            epoch: s.epoch,
+            segment_size: 4096,
+            offset: at,
+            previous: None,
+        }
+        .to_der()
+        .expect("aad");
+        let salt = [9u8; 32];
+        let rk = record_key(
+            s.hash,
+            s.keys.manifest_master.bytes(),
+            &salt,
+            b"Lysis manifest",
+            &aad,
+        )
+        .expect("key");
+        let mut ct = Vec::new();
+        let mut w = crate::crypt::SealWriter::new(&mut ct, s.aead, &rk, &aad, 4096).expect("w");
+        w.write_all(&m.to_der().expect("manifest")).expect("seal");
+        w.finish().expect("finish");
+        let sealed = Sealed {
+            epoch: s.epoch,
+            key_epoch_offset: ke_at,
+            salt: OctetString::new(salt.to_vec()).expect("salt"),
+            segment_size: 4096,
+            ciphertext: OctetString::new(ct).expect("ct"),
+        };
+        let rec = encode_record(RecordKind::SealedManifest, &sealed).expect("record");
+        let mut out = bytes[..usize::try_from(at).expect("s")].to_vec();
+        out.extend(&rec);
+        out.extend(Trailer::record(at, Digest::of(s.hash, &rec)).expect("trailer"));
+        out
+    }
+
+    #[test]
+    fn a_sealed_manifest_is_checked_once_it_opens() {
+        let bytes = sealed_sample();
+        let limits = ReaderLimits::default();
+        // Resealed as it was, it opens.
+        open_sealed(reseal_manifest(&bytes, |_| {}), &limits).expect("resealed as it was");
+        let err = open_sealed(
+            reseal_manifest(&bytes, |m| {
+                m.previous = Some(49);
+                m.previous_digest = Some(Digest::of(HashAlgorithm::Sha2_256, b"x"));
+            }),
+            &limits,
+        )
+        .expect_err("previous")
+        .to_string();
+        assert!(err.contains("appended to"), "{err}");
+        let err = open_sealed(reseal_manifest(&bytes, |m| m.blobs[0].offset = 49), &limits)
+            .expect_err("before the epoch")
+            .to_string();
+        assert!(err.contains("before its epoch"), "{err}");
+        let err = open_sealed(
+            reseal_manifest(&bytes, |m| {
+                m.files[0].content = Digest::of(HashAlgorithm::Sha2_256, b"alpha");
+            }),
+            &limits,
+        )
+        .expect_err("plain digest")
+        .to_string();
+        assert!(err.contains("keyed"), "{err}");
+        let err = open_sealed(
+            reseal_manifest(&bytes, |m| {
+                let id = m.files[0].content.algorithm.clone();
+                m.files[0].content = Digest {
+                    algorithm: id,
+                    digest: OctetString::new(vec![1; 8]).expect("short"),
+                };
+            }),
+            &limits,
+        )
+        .expect_err("short digest")
+        .to_string();
+        assert!(err.contains("keyed"), "{err}");
+    }
+
+    #[test]
+    fn a_sealed_payload_isnt_handed_out_as_it_is() {
+        let mut r = open_sealed(sealed_sample(), &ReaderLimits::default()).expect("open");
+        let key = r.manifest().blobs[0].key.clone();
+        let err = r
+            .read_payload(&key, &mut Vec::new())
+            .expect_err("sealed")
+            .to_string();
+        assert!(err.contains("open_payload"), "{err}");
+        let err = ContainerWriter::append(Cursor::new(sealed_sample()))
+            .expect_err("append")
+            .to_string();
+        assert!(err.contains("appending to an encrypted archive"), "{err}");
+        assert!(matches!(
+            append_open_error(Error::Usage("other".into())),
+            Error::Usage(_)
+        ));
     }
 }
