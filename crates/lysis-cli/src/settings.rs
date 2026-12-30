@@ -16,10 +16,12 @@ use clap::Args;
 use lysis::HashAlgorithm;
 use lysis::archive::{ChunkSizes, Chunking, Options};
 use lysis::codec::{CodecSettings, XzPreset};
+use lysis::crypt::{Aead, Argon2Profile};
 use lysis::format::Codec;
 use lysis::limits::{self, LimitSpec, ReaderLimits};
 use serde::{Deserialize, Deserializer};
 
+use crate::crypt::{CryptArgs, CryptFile, CryptSettings, parse_aead, parse_profile};
 use crate::plugins::{
     DEV_BUILD, ExpansionKey, PluginArgs, PluginFile, PluginSettings, SandboxOff, expansion_entry,
     parse_expansion,
@@ -35,6 +37,12 @@ pub trait Env {
     fn var(&self, key: &str) -> Option<OsString>;
     /// The user's home folder.
     fn home(&self) -> Option<PathBuf>;
+    /// A password typed at the terminal after `prompt`, without echo;
+    /// `None` when there is no terminal to read it from.
+    ///
+    /// # Errors
+    /// If the terminal can't be read.
+    fn read_password(&self, prompt: &str) -> std::io::Result<Option<zeroize::Zeroizing<String>>>;
 }
 
 /// The real environment.
@@ -47,6 +55,14 @@ impl Env for ProcessEnv {
     }
     fn home(&self) -> Option<PathBuf> {
         std::env::home_dir()
+    }
+    fn read_password(&self, prompt: &str) -> std::io::Result<Option<zeroize::Zeroizing<String>>> {
+        use std::io::IsTerminal as _;
+        // Run from a script, a pipe or a service, there is no one to type.
+        if !std::io::stdin().is_terminal() {
+            return Ok(None);
+        }
+        rpassword::prompt_password(prompt).map(|p| Some(zeroize::Zeroizing::new(p)))
     }
 }
 
@@ -206,6 +222,8 @@ pub struct SettingArgs {
     /// step id or `default`, `=`, and a number; repeat for more.
     #[arg(long = "max-expansion", value_name = "STEP=N", value_parser = parse_expansion)]
     pub max_expansion: Vec<(ExpansionKey, u64)>,
+    #[command(flatten)]
+    pub crypt: CryptArgs,
 }
 
 fn parse_plugin_name(s: &str) -> Result<Option<String>, String> {
@@ -294,6 +312,8 @@ file_value!(CodecValue, Codec, parse_codec);
 file_value!(DurationValue, Duration, parse_duration);
 file_value!(SandboxOffValue, SandboxOff, |s: &str| s
     .parse::<SandboxOff>());
+file_value!(ProfileValue, Argon2Profile, parse_profile);
+file_value!(AeadValue, Aead, parse_aead);
 
 /// The config file's `max-expansion`: a map from a step id or `default` to
 /// a cap.
@@ -363,9 +383,39 @@ struct FileSettings {
     dev_tsa_roots: Option<Vec<PathBuf>>,
     plugin: Option<Vec<String>>,
     max_expansion: Option<ExpansionMap>,
+    argon2_profile: Option<ProfileValue>,
+    argon2_memory: Option<SizeValue>,
+    argon2_iterations: Option<CountValue>,
+    argon2_parallelism: Option<CountValue>,
+    aead: Option<AeadValue>,
+    segment_size: Option<SizeValue>,
+    argon2_max_memory: Option<SizeValue>,
+    argon2_max_iterations: Option<CountValue>,
+    argon2_max_parallelism: Option<CountValue>,
+    argon2_budget: Option<SizeValue>,
 }
 
 impl FileSettings {
+    /// The encryption keys, taken out.
+    fn crypt(&mut self) -> CryptFile {
+        let size = |v: Option<SizeValue>| v.map(|v| v.0);
+        let count = |v: Option<CountValue>| v.map(|v| v.0);
+        CryptFile {
+            profile: self.argon2_profile.take().map(|v| v.0),
+            memory: size(self.argon2_memory.take()),
+            iterations: count(self.argon2_iterations.take()),
+            parallelism: count(self.argon2_parallelism.take()),
+            aead: self.aead.take().map(|v| v.0),
+            segment_size: size(self.segment_size.take()),
+            limits: [
+                size(self.argon2_max_memory.take()),
+                count(self.argon2_max_iterations.take()),
+                count(self.argon2_max_parallelism.take()),
+                size(self.argon2_budget.take()),
+            ],
+        }
+    }
+
     /// The plugin keys, taken out.
     fn plugins(&mut self) -> PluginFile {
         let size = |v: Option<SizeValue>| v.map(|v| v.0);
@@ -499,6 +549,8 @@ pub struct Settings {
     pub limits: [Setting<u64>; limits::COUNT],
     /// The plugin settings.
     pub plugins: PluginSettings,
+    /// The encryption settings and password limits.
+    pub crypt: CryptSettings,
 }
 
 impl Default for Settings {
@@ -520,6 +572,7 @@ impl Default for Settings {
             chunking: ChunkSettings::default(),
             limits: limits::ALL.map(|spec| Setting::default(spec.default)),
             plugins: PluginSettings::new(None),
+            crypt: CryptSettings::default(),
         }
     }
 }
@@ -542,11 +595,14 @@ impl Settings {
         {
             s.plugins
                 .apply_file(file.plugins(), &cp.path, cp.trusted, DEV_BUILD)?;
+            s.crypt.apply_file(file.crypt(), &cp.path)?;
             s.apply_file(file, &cp.path)?;
             s.file = Some(cp.path);
         }
         s.apply_args(args);
         s.plugins.apply_args(args.plugins())?;
+        s.crypt.apply_args(&args.crypt);
+        s.crypt.check()?;
         s.chunking.check()?;
         s.options().check().map_err(|e| e.to_string())?;
         s.limits().check().map_err(|e| e.to_string())?;
@@ -710,6 +766,7 @@ impl Settings {
             out.push(line(spec.name, show_limit(spec, s.value), &s.source));
         }
         out.extend(self.plugins.lines());
+        out.extend(self.crypt.lines());
         out
     }
 }
@@ -797,6 +854,8 @@ fn show_limit(spec: &LimitSpec, v: u64) -> String {
         limits::MAX_RECORDS,
         limits::MAX_ZSTD_WINDOW_LOG,
         limits::MAX_PLUGIN_STEPS,
+        limits::ARGON2_MAX_ITERATIONS,
+        limits::ARGON2_MAX_PARALLELISM,
     ]
     .contains(spec)
     {
@@ -806,7 +865,7 @@ fn show_limit(spec: &LimitSpec, v: u64) -> String {
     }
 }
 
-fn raise_refused(spec: &LimitSpec, v: u64, path: &Path) -> String {
+pub(crate) fn raise_refused(spec: &LimitSpec, v: u64, path: &Path) -> String {
     format!(
         "{}: {} is {}, but a config file can only lower a reader limit, to at most its default of {}; pass --{} on the command line to raise it",
         path.display(),
@@ -847,6 +906,9 @@ mod tests {
         }
         fn home(&self) -> Option<PathBuf> {
             self.home.clone()
+        }
+        fn read_password(&self, _: &str) -> std::io::Result<Option<zeroize::Zeroizing<String>>> {
+            Ok(None)
         }
     }
 
@@ -1036,6 +1098,40 @@ mod tests {
         };
         let e = Settings::resolve(&raised, &env).expect_err("ceiling");
         assert!(e.contains("ceiling"), "{e}");
+    }
+
+    #[test]
+    fn the_file_sets_the_encryption_and_lowers_the_password_limits() {
+        let home = tempfile::tempdir().expect("home");
+        let env = env_with_home(home.path());
+        config(
+            home.path(),
+            "argon2-profile: owasp-46mib\nargon2-memory: 8MiB\nargon2-iterations: 2\nargon2-parallelism: 2\naead: aes-256-gcm-siv\nsegment-size: 64KiB\nargon2-max-memory: 3GiB\nargon2-max-iterations: 8\nargon2-max-parallelism: 16\nargon2-budget: 32GiB\n",
+        );
+        let s = Settings::resolve(&SettingArgs::default(), &env).expect("file");
+        let c = &s.crypt;
+        assert_eq!(c.profile.value, Argon2Profile::Owasp46Mib);
+        assert_eq!(c.memory.value, Some(8 << 20));
+        assert_eq!(c.segment_size.value, 64 << 10);
+        let p = c.params([1; 32]);
+        assert_eq!((p.memory_kib, p.iterations, p.parallelism), (8 << 10, 2, 2));
+        let l = c.password_limits();
+        assert_eq!(
+            (l.max_memory_kib, l.max_iterations, l.max_parallelism),
+            (3 << 20, 8, 16)
+        );
+        assert!(
+            s.lines()
+                .iter()
+                .any(|line| line.starts_with("argon2-budget: 32GiB (config file")),
+            "{:?}",
+            s.lines()
+        );
+        config(home.path(), "argon2-max-iterations: 17\n");
+        let e = Settings::resolve(&SettingArgs::default(), &env).expect_err("raise");
+        assert!(e.contains("argon2-max-iterations is 17"), "{e}");
+        config(home.path(), "aead: chacha20-poly1305\n");
+        assert!(Settings::resolve(&SettingArgs::default(), &env).is_err());
     }
 
     #[test]

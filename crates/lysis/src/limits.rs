@@ -100,6 +100,74 @@ pub const MAX_KEY_EPOCH: LimitSpec = LimitSpec {
     ceiling: 16 * MIB,
 };
 
+/// `argon2-max-memory`: most memory, in octets, one password slot's
+/// Argon2id may ask for. Never below what the default profile needs.
+pub const ARGON2_MAX_MEMORY: LimitSpec = LimitSpec {
+    name: "argon2-max-memory",
+    floor: 2 * GIB,
+    default: 4 * GIB,
+    ceiling: 64 * GIB,
+};
+
+/// `argon2-max-iterations`: most passes one password slot's Argon2id may
+/// ask for.
+pub const ARGON2_MAX_ITERATIONS: LimitSpec = LimitSpec {
+    name: "argon2-max-iterations",
+    floor: 1,
+    default: 16,
+    ceiling: 256,
+};
+
+/// `argon2-max-parallelism`: most lanes one password slot's Argon2id may ask
+/// for. Never below what the default profile needs.
+pub const ARGON2_MAX_PARALLELISM: LimitSpec = LimitSpec {
+    name: "argon2-max-parallelism",
+    floor: 4,
+    default: 64,
+    ceiling: 255,
+};
+
+/// `argon2-budget`: memory, in octets, times passes, over every password
+/// slot one open checks. Never below what the default profile needs.
+pub const ARGON2_BUDGET: LimitSpec = LimitSpec {
+    name: "argon2-budget",
+    floor: 2 * GIB,
+    default: 64 * GIB,
+    ceiling: 1 << 40,
+};
+
+/// How many password limits there are.
+pub const PASSWORD_COUNT: usize = 4;
+
+/// Every password limit, in the order of
+/// [`crate::crypt::PasswordLimits::values`].
+pub const PASSWORD_ALL: [LimitSpec; PASSWORD_COUNT] = [
+    ARGON2_MAX_MEMORY,
+    ARGON2_MAX_ITERATIONS,
+    ARGON2_MAX_PARALLELISM,
+    ARGON2_BUDGET,
+];
+
+/// Check `value` against `spec`'s floor and ceiling.
+///
+/// # Errors
+/// [`Error::Usage`] naming the limit when it is out of range.
+pub fn check_one(spec: &LimitSpec, value: u64) -> Result<()> {
+    if value < spec.floor {
+        return Err(Error::Usage(format!(
+            "{} is {value}, below its floor of {}",
+            spec.name, spec.floor
+        )));
+    }
+    if value > spec.ceiling {
+        return Err(Error::Usage(format!(
+            "{} is {value}, above its ceiling of {}",
+            spec.name, spec.ceiling
+        )));
+    }
+    Ok(())
+}
+
 /// How many limits there are.
 pub const COUNT: usize = 9;
 
@@ -194,21 +262,9 @@ impl ReaderLimits {
     /// # Errors
     /// [`Error::Usage`] naming the first limit out of range.
     pub fn check(&self) -> Result<()> {
-        for (spec, value) in self.values() {
-            if value < spec.floor {
-                return Err(Error::Usage(format!(
-                    "{} is {value}, below its floor of {}",
-                    spec.name, spec.floor
-                )));
-            }
-            if value > spec.ceiling {
-                return Err(Error::Usage(format!(
-                    "{} is {value}, above its ceiling of {}",
-                    spec.name, spec.ceiling
-                )));
-            }
-        }
-        Ok(())
+        self.values()
+            .iter()
+            .try_for_each(|(spec, value)| check_one(spec, *value))
     }
 }
 

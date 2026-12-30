@@ -53,6 +53,28 @@ pub fn read_private(path: &Path, max: u64) -> Result<Vec<u8>, String> {
     Ok(data)
 }
 
+/// The contents of the secret file at `path`, such as a password, up to
+/// `max` octets: checked as the config file is, and readable by no one but
+/// the current user (on Windows, also SYSTEM and Administrators). The
+/// buffer is wiped when dropped.
+///
+/// # Errors
+/// A message naming the file and what to change.
+pub fn read_secret(path: &Path, max: u64) -> Result<zeroize::Zeroizing<Vec<u8>>, String> {
+    let shown = path.display();
+    let file = imp::open_secret(path)?;
+    // Room for it all at once, so no copy is left behind as it grows.
+    let room = usize::try_from(max + 1).unwrap_or(usize::MAX);
+    let mut data = zeroize::Zeroizing::new(Vec::with_capacity(room));
+    file.take(max + 1)
+        .read_to_end(&mut data)
+        .map_err(|e| format!("{shown}: {e}"))?;
+    if data.len() as u64 > max {
+        return Err(format!("{shown}: it holds more than {max} bytes"));
+    }
+    Ok(data)
+}
+
 /// The text of the config file at `path`, or `None` when it doesn't exist
 /// and `named` is false.
 ///
@@ -86,6 +108,24 @@ mod imp {
 
     pub fn open_checked(path: &Path, named: bool) -> Result<Option<File>, String> {
         open_as(path, named, rustix::process::geteuid().as_raw())
+    }
+
+    pub fn open_secret(path: &Path) -> Result<File, String> {
+        open_secret_as(path, rustix::process::geteuid().as_raw())
+    }
+
+    /// [`open_secret`] for the user `uid`: checked as a named config file
+    /// is, and with no read permission for its group or others.
+    pub fn open_secret_as(path: &Path, uid: u32) -> Result<File, String> {
+        let shown = path.display();
+        let file = open_as(path, true, uid)?.expect("a named file is found or refused");
+        let meta = file.metadata().map_err(|e| format!("{shown}: {e}"))?;
+        if meta.mode() & 0o044 != 0 {
+            return Err(format!(
+                "{shown}: others can read it; run chmod go-r {shown}"
+            ));
+        }
+        Ok(file)
     }
 
     /// [`open_checked`] for the user `uid`, so a test can be someone else.
@@ -330,6 +370,17 @@ mod imp {
         }
 
         #[test]
+        fn a_secret_file_others_can_read_is_refused() {
+            let (_d, f) = private_file();
+            open_secret_as(&f, me()).expect("private");
+            fs::set_permissions(&f, fs::Permissions::from_mode(0o640)).expect("chmod");
+            let e = open_secret_as(&f, me()).expect_err("group reads");
+            assert!(e.contains("others can read it"), "{e}");
+            let e = open_secret_as(&f, me() + 1).expect_err("not mine");
+            assert!(e.contains("not you"), "{e}");
+        }
+
+        #[test]
         fn a_fifo_or_folder_is_not_a_config_file() {
             let (d, _f) = private_file();
             let e = open_checked(d.path(), true).expect_err("folder");
@@ -495,6 +546,12 @@ mod imp {
             lysis_winacl::check_folder(dir, path)?;
         }
         Ok(Some(file))
+    }
+
+    pub fn open_secret(path: &Path) -> Result<File, String> {
+        let file = open_checked(path, true)?.expect("a named file is found or refused");
+        lysis_winacl::check_secret_file(&file, path)?;
+        Ok(file)
     }
 }
 
