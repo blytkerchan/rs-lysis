@@ -66,3 +66,16 @@ Feature: The configuration file
     And the output mentions "jobs: 3 (config file"
     And the output mentions "zstd-level: 12 (command line)"
     And the output mentions "xz-preset: 9e (default)"
+
+  Scenario: The config file can lower an Argon2id limit but not raise it
+    Given a config file holding "argon2-max-memory: 8GiB"
+    When I run lysis with "config"
+    Then it fails with exit code 2
+    And the error output mentions "argon2-max-memory"
+
+  Scenario: The config file sets the Argon2id profile
+    Given a config file holding "argon2-profile: owasp-12mib\nargon2-max-iterations: 8"
+    When I run lysis with "config"
+    Then it succeeds
+    And the output mentions "argon2-profile: owasp-12mib (config file"
+    And the output mentions "argon2-max-iterations: 8 (config file"

@@ -142,6 +142,20 @@ fn a_config_file(world: &mut CliWorld, text: String) {
     private(&path, 0o600);
 }
 
+#[given(expr = "a password file {string} holding {string}")]
+fn a_password_file(world: &mut CliWorld, name: String, password: String) {
+    let path = world.dir().join(name);
+    fs::write(&path, format!("{password}\n")).expect("write");
+    private(&world.dir(), 0o700);
+    private(&path, 0o600);
+}
+
+#[given(expr = "a password file {string} holding {string} that others can read")]
+fn an_open_password_file(world: &mut CliWorld, name: String, password: String) {
+    a_password_file(world, name.clone(), password);
+    private(&world.dir().join(name), 0o644);
+}
+
 #[given("no config file")]
 fn no_config_file(world: &mut CliWorld) {
     assert!(!world.config_file().exists());
@@ -684,6 +698,7 @@ async fn main() {
             // Plugins run sandboxed, which Lysis offers on Linux and Windows.
             let sandbox = cfg!(any(target_os = "linux", windows));
             (cfg!(unix) || !has("unix"))
+                && (cfg!(target_os = "linux") || !has("linux"))
                 && (dev || !has("dev-build"))
                 && (!dev || !has("release-build"))
                 && ((dev && sandbox) || !(has("plugins") || has("preflate")))
