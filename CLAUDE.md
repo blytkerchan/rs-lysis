@@ -4,7 +4,9 @@ Lysis is a Rust archiver: a library crate (`crates/lysis`) with a thin CLI
 (`crates/lysis-cli`). `docs/design.md` is the specification, including the
 ASN.1 module of the on-disk format. Read the parts a change touches before
 writing code. `CONTRIBUTING.md` has the general rules; this file adds what a
-Claude Code session must do.
+Claude Code session must do. `.github/copilot-instructions.md` is a copy of
+it, so GitHub Copilot follows the same rules: change both together, and CI
+checks that they match.
 
 ## Unsafe code
 

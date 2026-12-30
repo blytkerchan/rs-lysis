@@ -30,6 +30,13 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
 
+  agent-rules:
+    name: Copilot's instructions match CLAUDE.md
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: diff <(tail -n +3 .github/copilot-instructions.md) CLAUDE.md
+
   crypt-vectors:
     name: the crypt vectors match their script
     runs-on: ubuntu-latest
