@@ -7,6 +7,7 @@ use cucumber::{World, given, then, when};
 use der::asn1::GeneralizedTime;
 use der::{Decode, Encode};
 use lysis::HashAlgorithm;
+use lysis::archive::Encryption;
 use lysis::archive::{
     ArchiveReader, ArchiveWriter, ChunkReport, ChunkSizes, ChunkSizesUsed, Chunking, FileMeta,
     Options, Outcome, Report,
@@ -14,7 +15,7 @@ use lysis::archive::{
 use lysis::codec::{CandidateSize, XzParams, ZstdParams};
 use lysis::container::{ContainerReader, ContainerWriter, TrailerInfo, read_trailer, walk_records};
 use lysis::crypt::{
-    self, Aead, Argon2Profile, ContentKey, EpochContext, OpenReader, PasswordBudget,
+    self, Aead, Argon2Profile, ContentKey, Decryption, EpochContext, OpenReader, PasswordBudget,
     PasswordLimits, PasswordSpec, SealWriter,
 };
 use lysis::format::{
@@ -49,6 +50,8 @@ struct LibWorld {
     options: Option<Options>,
     /// Password slots and sealed records.
     crypt: CryptWorld,
+    /// The password the reader opens the archive with.
+    password: Option<String>,
 }
 
 /// The state of the password slot and sealed record scenarios.
@@ -391,13 +394,13 @@ fn damage(world: &mut LibWorld, data: String) {
 
 #[then(expr = "the archive lists {int} files")]
 fn lists_files(world: &mut LibWorld, n: usize) {
-    let r = ContainerReader::open(Cursor::new(world.archive.clone())).expect("open");
+    let r = container(world);
     assert_eq!(r.manifest().files.len(), n);
 }
 
 #[then(expr = "the archive stores {int} blob(s)")]
 fn stores_blobs(world: &mut LibWorld, n: usize) {
-    let r = ContainerReader::open(Cursor::new(world.archive.clone())).expect("open");
+    let r = container(world);
     assert_eq!(r.manifest().blobs.len(), n);
 }
 
@@ -425,7 +428,7 @@ fn fails_digest(world: &mut LibWorld, path: String) {
 
 #[then(expr = "the header names {string}")]
 fn header_names(world: &mut LibWorld, hash: String) {
-    let r = ContainerReader::open(Cursor::new(world.archive.clone())).expect("open");
+    let r = container(world);
     assert_eq!(r.header().digest_algorithm, hash_named(&hash));
 }
 
@@ -446,7 +449,7 @@ fn walk_fails(world: &mut LibWorld, want: String) {
 
 #[when(expr = "the manifest's length is changed to {int}")]
 fn change_manifest_length(world: &mut LibWorld, len: u32) {
-    let r = ContainerReader::open(Cursor::new(world.archive.clone())).expect("open");
+    let r = container(world);
     let at = usize::try_from(r.manifest_offset()).expect("small") + 1;
     let first = world.archive[at];
     let old = if first < 0x80 {
@@ -487,7 +490,7 @@ fn it_fails(world: &mut LibWorld, want: String) {
 #[given(expr = "an archive whose manifest lists the path {string}")]
 fn archive_with_path(world: &mut LibWorld, path: String) {
     archive_holding(world, "x.txt".into(), "x".into());
-    let r = ContainerReader::open(Cursor::new(world.archive.clone())).expect("open");
+    let r = container(world);
     let offset = r.manifest_offset();
     let mut m: Manifest = r.manifest().clone();
     m.files[0].path = path;
@@ -549,7 +552,7 @@ fn read_only_trailer(world: &mut LibWorld) {
 #[then("the trailer points at the manifest")]
 fn trailer_points_at_manifest(world: &mut LibWorld) {
     let t = world.trailer.as_ref().expect("no trailer read");
-    let r = ContainerReader::open(Cursor::new(world.archive.clone())).expect("open");
+    let r = container(world);
     assert_eq!(t.manifest_offset, r.manifest_offset());
     assert_eq!(t.trailer_offset + t.trailer_len, world.archive.len() as u64);
 }
@@ -687,7 +690,7 @@ fn previous_digest_with(world: &mut LibWorld, hash: String) {
 
 #[then("the newest manifest's previous digest is the digest of the first manifest's record")]
 fn previous_digest_is_first(world: &mut LibWorld) {
-    let r = ContainerReader::open(Cursor::new(world.archive.clone())).expect("open");
+    let r = container(world);
     assert_eq!(
         r.manifest().previous_digest,
         Some(first_manifest_digest(world))
@@ -713,7 +716,7 @@ fn first_span(world: &LibWorld, kind: RecordKind) -> lysis::container::RecordSpa
 
 #[then(expr = "the manifest's header digest is the {string} digest of the header")]
 fn header_digest_is(world: &mut LibWorld, hash: String) {
-    let r = ContainerReader::open(Cursor::new(world.archive.clone())).expect("open");
+    let r = container(world);
     let want = Digest::of(hash_named(&hash), &r.header().to_der().expect("header"));
     assert_eq!(r.manifest().header_digest, want);
     assert_eq!(r.header_digest(), &want);
@@ -732,7 +735,7 @@ fn change_tool(world: &mut LibWorld) {
 
 #[when(expr = "the manifest's header digest is rewritten with {string}")]
 fn rewrite_header_digest(world: &mut LibWorld, hash: String) {
-    let r = ContainerReader::open(Cursor::new(world.archive.clone())).expect("open");
+    let r = container(world);
     let der = r.header().to_der().expect("header");
     rewrite_newest(world, |m| {
         m.header_digest = Digest::of(hash_named(&hash), &der)
@@ -741,13 +744,13 @@ fn rewrite_header_digest(world: &mut LibWorld, hash: String) {
 
 #[then("the manifest has no previous manifest")]
 fn no_previous(world: &mut LibWorld) {
-    let r = ContainerReader::open(Cursor::new(world.archive.clone())).expect("open");
+    let r = container(world);
     assert_eq!(r.manifest().previous, None);
 }
 
 #[then(expr = "checking the chain of manifests succeeds with {int} manifest(s)")]
 fn chain_ok(world: &mut LibWorld, n: usize) {
-    let mut r = ContainerReader::open(Cursor::new(world.archive.clone())).expect("open");
+    let mut r = container(world);
     let chain = r.check_chain().expect("chain");
     assert_eq!(chain.len(), n);
     assert_eq!(chain.last(), Some(&r.manifest_offset()));
@@ -755,7 +758,7 @@ fn chain_ok(world: &mut LibWorld, n: usize) {
 
 #[then(expr = "checking the chain of manifests fails, saying {string}")]
 fn chain_fails(world: &mut LibWorld, want: String) {
-    let mut r = ContainerReader::open(Cursor::new(world.archive.clone())).expect("open");
+    let mut r = container(world);
     let err = r.check_chain().expect_err("should fail");
     contains(&err.to_string(), &want);
 }
@@ -818,7 +821,7 @@ fn change_first_header_digest(world: &mut LibWorld) {
 
 #[then("opening the archive succeeds")]
 fn open_ok(world: &mut LibWorld) {
-    ContainerReader::open(Cursor::new(world.archive.clone())).expect("open");
+    container(world);
 }
 
 #[when(expr = "I append the file {string} containing {string} using {string}")]
@@ -830,7 +833,7 @@ fn append_with(world: &mut LibWorld, path: String, data: String, hash: String) {
 
 #[then(expr = "the archive uses the hashes {string}")]
 fn uses_hashes(world: &mut LibWorld, want: String) {
-    let r = ContainerReader::open(Cursor::new(world.archive.clone())).expect("open");
+    let r = container(world);
     let m = r.manifest();
     let mut used = std::collections::BTreeSet::new();
     let digests = m
@@ -922,12 +925,35 @@ fn finish_new(world: &mut LibWorld) {
     world.report = Some(report);
 }
 
+/// What the reader decrypts with: the world's password, if it has one.
+fn decryption(world: &LibWorld) -> Decryption {
+    world
+        .password
+        .as_deref()
+        .map_or_else(Decryption::default, |p| Decryption::new(&[p.as_bytes()]))
+}
+
+/// The archive's container, opened with the world's password if it has one.
+fn container(world: &LibWorld) -> ContainerReader<Cursor<Vec<u8>>> {
+    ContainerReader::open_decrypting(
+        Cursor::new(world.archive.clone()),
+        &ReaderLimits::default(),
+        &decryption(world),
+    )
+    .expect("open")
+}
+
 fn reader(world: &LibWorld) -> ArchiveReader<Cursor<Vec<u8>>> {
     let mut limits = ReaderLimits::default();
     if let Some(n) = world.max_plugin_stream {
         limits.max_plugin_stream = n;
     }
-    let mut r = ArchiveReader::open(Cursor::new(world.archive.clone()), limits).expect("open");
+    let mut r = ArchiveReader::open_with(
+        Cursor::new(world.archive.clone()),
+        limits,
+        &decryption(world),
+    )
+    .expect("open");
     if let Some(p) = &world.plugins {
         r.set_plugins(Box::new(p.clone()));
     } else if let Some(p) = &world.prep {
@@ -1033,7 +1059,7 @@ fn verify_with_plugins(world: &mut LibWorld) {
 }
 
 fn blob_of(world: &LibWorld, path: &str) -> lysis::container::BlobInfo {
-    let mut r = ContainerReader::open(Cursor::new(world.archive.clone())).expect("open");
+    let mut r = container(world);
     let file = r
         .manifest()
         .files
@@ -1909,7 +1935,7 @@ fn append_succeeds(world: &mut LibWorld) {
 
 #[then("the manifest has no table of plugin steps")]
 fn no_table(world: &mut LibWorld) {
-    let r = ContainerReader::open(Cursor::new(world.archive.clone())).expect("open");
+    let r = container(world);
     assert!(r.manifest().transforms_used.is_none());
 }
 
@@ -2260,7 +2286,7 @@ fn finish_new_fails(world: &mut LibWorld, want: String) {
 }
 
 fn content_of_path(world: &LibWorld, path: &str) -> Content {
-    let r = ContainerReader::open(Cursor::new(world.archive.clone())).expect("open");
+    let r = container(world);
     let m = r.manifest();
     let file = m.files.iter().find(|f| f.path == path).expect("listed");
     m.contents
@@ -2299,7 +2325,7 @@ fn no_prep(world: &mut LibWorld, path: String) {
 }
 
 fn newest_table(world: &LibWorld) -> Vec<TransformUse> {
-    let r = ContainerReader::open(Cursor::new(world.archive.clone())).expect("open");
+    let r = container(world);
     r.manifest().transforms_used.clone().unwrap_or_default()
 }
 
@@ -2519,7 +2545,7 @@ fn add_mixed(world: &mut LibWorld, path: String, a: usize, b: usize, c: usize) {
 /// The decoded sizes of a content's parts, in order.
 fn part_sizes(world: &LibWorld, path: &str) -> Vec<u64> {
     let c = content_of_path(world, path);
-    let mut r = ContainerReader::open(Cursor::new(world.archive.clone())).expect("open");
+    let mut r = container(world);
     c.parts
         .iter()
         .map(|k| r.blob_info(k).expect("blob").decoded_size)
@@ -2659,7 +2685,7 @@ fn parts_sum(world: &mut LibWorld, path: String, n: u64) {
 
 #[then("the manifest records no chunking")]
 fn no_chunking(world: &mut LibWorld) {
-    let r = ContainerReader::open(Cursor::new(world.archive.clone())).expect("open");
+    let r = container(world);
     assert!(r.manifest().chunking.is_none());
 }
 
@@ -2674,7 +2700,7 @@ fn records_chunking(
     avg: u64,
     max: u64,
 ) {
-    let r = ContainerReader::open(Cursor::new(world.archive.clone())).expect("open");
+    let r = container(world);
     let c = r.manifest().chunking.clone().expect("chunking");
     assert_eq!(c.algorithm, lysis::format::ChunkingAlgorithm::FastCdc2020);
     assert_eq!(c.implementation, implementation);
@@ -2730,7 +2756,7 @@ fn chunks_found(world: &mut LibWorld, path: String) {
 
 #[then(expr = "the archive stores fewer blobs than {string} has parts")]
 fn fewer_blobs(world: &mut LibWorld, path: String) {
-    let r = ContainerReader::open(Cursor::new(world.archive.clone())).expect("open");
+    let r = container(world);
     let blobs = r.manifest().blobs.len();
     let parts = content_of_path(world, &path).parts.len();
     assert!(blobs < parts, "{blobs} blobs for {parts} parts");
@@ -3232,7 +3258,7 @@ fn released_at_most(world: &mut LibWorld, n: usize) {
 )]
 fn mixed_codecs(world: &mut LibWorld, path: String, codec: String) {
     let c = content_of_path(world, &path);
-    let mut r = ContainerReader::open(Cursor::new(world.archive.clone())).expect("open");
+    let mut r = container(world);
     let names: Vec<&str> = c
         .parts
         .iter()
@@ -3240,6 +3266,231 @@ fn mixed_codecs(world: &mut LibWorld, path: String, codec: String) {
         .collect();
     assert!(names.contains(&codec.as_str()), "{names:?}");
     assert!(names.iter().any(|n| *n != codec), "{names:?}");
+}
+
+// Encrypted archives ------------------------------------------------------
+
+/// Password specs for `passwords`, with the quick test profile.
+fn encryption(passwords: &[&str]) -> Encryption {
+    Encryption::new(
+        passwords
+            .iter()
+            .map(|p| PasswordSpec::with_profile(p.as_bytes(), Argon2Profile::Owasp12Mib))
+            .collect::<lysis::Result<Vec<_>>>()
+            .expect("password specs"),
+    )
+}
+
+fn start_encrypted(world: &mut LibWorld, passwords: &[&str]) {
+    let opts = Options {
+        encryption: Some(encryption(passwords)),
+        ..Options::default()
+    };
+    world.options = Some(opts.clone());
+    world.archive_writer =
+        Some(ArchiveWriter::create(Cursor::new(Vec::new()), opts).expect("create"));
+}
+
+#[given(expr = "a new archive encrypted with the password {string}")]
+fn new_encrypted(world: &mut LibWorld, password: String) {
+    start_encrypted(world, &[&password]);
+}
+
+#[given(expr = "a new archive encrypted with the passwords {string} and {string}")]
+fn new_encrypted_two(world: &mut LibWorld, a: String, b: String) {
+    start_encrypted(world, &[&a, &b]);
+}
+
+#[when("I try to start an archive encrypted with no password")]
+fn start_no_password(world: &mut LibWorld) {
+    let opts = Options {
+        encryption: Some(encryption(&[])),
+        ..Options::default()
+    };
+    world.error = ArchiveWriter::create(Cursor::new(Vec::new()), opts)
+        .err()
+        .map(|e| e.to_string());
+}
+
+#[given(expr = "the reader's password is {string}")]
+#[when(expr = "the reader's password is {string}")]
+#[then(expr = "the reader's password is {string}")]
+fn reader_password(world: &mut LibWorld, password: String) {
+    world.password = Some(password);
+}
+
+fn record_name(kind: RecordKind) -> &'static str {
+    match kind {
+        RecordKind::ArchiveHeader => "header",
+        RecordKind::Blob => "blob",
+        RecordKind::Manifest => "manifest",
+        RecordKind::Trailer => "trailer",
+        RecordKind::KeyEpoch => "key epoch",
+        RecordKind::SealedManifest => "sealed manifest",
+    }
+}
+
+#[then(expr = "the archive's records are {string}")]
+fn records_are(world: &mut LibWorld, want: String) {
+    let spans = walk_records(&mut Cursor::new(world.archive.clone())).expect("walk");
+    let names: Vec<&str> = spans.iter().map(|s| record_name(s.kind)).collect();
+    assert_eq!(names.join(", "), want);
+}
+
+fn holds(world: &LibWorld, needle: &[u8]) -> bool {
+    world.archive.windows(needle.len()).any(|w| w == needle)
+}
+
+#[then(expr = "the archive's octets don't hold the text {string}")]
+fn not_text(world: &mut LibWorld, text: String) {
+    assert!(!holds(world, text.as_bytes()), "{text:?} is in the clear");
+}
+
+#[then(expr = "the archive's octets don't hold the first {int} bytes of {string}")]
+fn not_bytes(world: &mut LibWorld, n: usize, path: String) {
+    assert!(
+        !holds(world, &world.added[&path][..n]),
+        "{path}'s bytes are in the clear"
+    );
+}
+
+#[then(expr = "no plain digest of {string} or {string} is in the archive")]
+fn no_plain_digest(world: &mut LibWorld, a: String, b: String) {
+    for path in [a, b] {
+        for hash in HashAlgorithm::ALL {
+            let d = hash.digest(&world.added[&path]);
+            assert!(
+                !holds(world, &d),
+                "the {hash:?} digest of {path} is in the clear"
+            );
+        }
+    }
+}
+
+#[then(expr = "every blob key and content digest in the manifest is an HMAC with {string}")]
+fn all_keyed(world: &mut LibWorld, hash: String) {
+    let want = hash_named(&hash).hmac_identifier();
+    let r = container(world);
+    let m = r.manifest();
+    assert!(!m.blobs.is_empty());
+    let mut digests: Vec<&Digest> = m.blobs.iter().map(|b| &b.key).collect();
+    for c in &m.contents {
+        digests.push(&c.original_digest);
+        digests.extend(&c.parts);
+        digests.extend(&c.restored_digest);
+    }
+    digests.extend(m.files.iter().map(|f| &f.content));
+    for d in digests {
+        assert_eq!(d.algorithm, want, "{d:?}");
+    }
+}
+
+fn open_with_password(world: &LibWorld, password: &str, required: bool) -> lysis::Result<()> {
+    let mut d = Decryption::new(&[password.as_bytes()]);
+    d.required = required;
+    ArchiveReader::open_with(
+        Cursor::new(world.archive.clone()),
+        ReaderLimits::default(),
+        &d,
+    )
+    .map(|_| ())
+}
+
+#[then(expr = "opening the archive with the password {string} fails, saying {string}")]
+fn open_password_fails(world: &mut LibWorld, password: String, want: String) {
+    let e = open_with_password(world, &password, false).expect_err("should fail");
+    contains(&e.to_string(), &want);
+}
+
+#[then(
+    expr = "opening the archive with the password {string}, requiring encryption, fails, saying {string}"
+)]
+fn open_required_fails(world: &mut LibWorld, password: String, want: String) {
+    let e = open_with_password(world, &password, true).expect_err("should fail");
+    contains(&e.to_string(), &want);
+}
+
+#[then(expr = "extracting {string} with the password {string} gives back what was added")]
+fn extract_with_password(world: &mut LibWorld, path: String, password: String) {
+    world.password = Some(password);
+    let mut out = Vec::new();
+    reader(world).extract(&path, &mut out).expect("extract");
+    assert_eq!(out, world.added[&path]);
+}
+
+fn sealed_span(world: &LibWorld) -> lysis::container::RecordSpan {
+    first_span(world, RecordKind::SealedManifest)
+}
+
+#[when("one byte of the sealed manifest's ciphertext is changed")]
+fn damage_sealed_manifest(world: &mut LibWorld) {
+    let s = sealed_span(world);
+    // The record's last octet is the last segment's tag.
+    let at = usize::try_from(s.offset + s.len - 1).expect("small");
+    world.archive[at] ^= 1;
+}
+
+#[when("the trailer's manifest digest is rewritten to match")]
+fn reseal_trailer(world: &mut LibWorld) {
+    let t = read_trailer(&mut Cursor::new(world.archive.clone())).expect("trailer");
+    let start = usize::try_from(t.manifest_offset).expect("small");
+    let end = usize::try_from(t.trailer_offset).expect("small");
+    let digest = Digest::of(HashAlgorithm::default(), &world.archive[start..end]);
+    let mut bytes = world.archive[..end].to_vec();
+    bytes.extend(Trailer::record(t.manifest_offset, digest).expect("trailer"));
+    world.archive = bytes;
+}
+
+#[when(
+    expr = "the codec implementation named in the blob for {string} is changed to one of the same length"
+)]
+fn relabel_codec(world: &mut LibWorld, path: String) {
+    let info = blob_of(world, &path);
+    let name = info
+        .codec
+        .implementation
+        .clone()
+        .expect("a built-in names its implementation");
+    let end = usize::try_from(info.payload_offset).expect("small");
+    let region = &world.archive[..end];
+    let at = region
+        .windows(name.len())
+        .rposition(|w| w == name.as_bytes())
+        .expect("the implementation is in the blob's fields")
+        + name.len()
+        - 1;
+    world.archive[at] = if world.archive[at] == b'x' {
+        b'y'
+    } else {
+        b'x'
+    };
+}
+
+fn try_append(world: &mut LibWorld, path: &str, n: usize, encryption: Option<Encryption>) {
+    let opts = Options {
+        encryption,
+        ..Options::default()
+    };
+    match ArchiveWriter::append(Cursor::new(world.archive.clone()), opts) {
+        Err(e) => world.error = Some(e.to_string()),
+        Ok(mut w) => {
+            w.add_reader(path, &mut &repeated_text(n)[..], FileMeta::default())
+                .expect("add");
+            world.error = w.finish().err().map(|e| e.to_string());
+        }
+    }
+}
+
+#[when(
+    expr = "I try to append {string} holding {int} bytes of repeated text with the password {string}"
+)]
+fn append_encrypted(world: &mut LibWorld, path: String, n: usize, password: String) {
+    try_append(world, &path, n, Some(encryption(&[&password])));
+}
+
+#[when(expr = "I try to append {string} holding {int} bytes of repeated text with no password")]
+fn append_no_password(world: &mut LibWorld, path: String, n: usize) {
+    try_append(world, &path, n, None);
 }
 
 /// Stack for the thread the scenarios run on. In a debug build each step
