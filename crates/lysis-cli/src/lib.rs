@@ -283,9 +283,20 @@ fn create(
     } else {
         String::new()
     };
+    let chunks = chunk_counts(&report.files).map_or_else(String::new, |(stored, reused)| {
+        format!(" ({stored} chunks stored, {reused} reused)")
+    });
+    for path in &report.stored_whole {
+        writeln!(
+            err,
+            "lysis: note: {}: stored whole: cutting it would take more chunks than the archive can list",
+            escape(path.as_bytes())
+        )
+        .map_err(failed)?;
+    }
     writeln!(
         out,
-        "{}: {} files, {written} compressed{prepped}, {} already in the archive; {bytes} bytes in, {size} bytes written",
+        "{}: {} files, {written} compressed{prepped}{chunks}, {} already in the archive; {bytes} bytes in, {size} bytes written",
         output.display(),
         report.files.len(),
         report.files.len() - written,
@@ -298,6 +309,29 @@ fn create(
         writeln!(out, "skipped {} paths (see above)", found.skipped.len()).map_err(failed)?;
     }
     Ok(())
+}
+
+/// How many chunks a run stored and reused, when it cut any file.
+fn chunk_counts(files: &[lysis::archive::FileReport]) -> Option<(usize, usize)> {
+    let mut seen = false;
+    let (mut stored, mut reused) = (0, 0);
+    for f in files {
+        match &f.outcome {
+            Outcome::Written {
+                chunks: Some(c), ..
+            } => {
+                seen = true;
+                stored += c.new;
+                reused += c.reused;
+            }
+            Outcome::ChunksFound { chunks, .. } => {
+                seen = true;
+                reused += chunks;
+            }
+            _ => {}
+        }
+    }
+    seen.then_some((stored, reused))
 }
 
 /// A plugin step an archive needs, as create and list name it.

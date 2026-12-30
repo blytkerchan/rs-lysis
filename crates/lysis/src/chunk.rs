@@ -132,20 +132,19 @@ impl Read for Retry<'_> {
 /// Cut `source` into chunks with `sizes` (already checked), each keyed by
 /// its digest with `hash`, and check that the chunks are the stream that
 /// `whole` names: its digest, with the same hash, and its size. Reads the
-/// stream once, holding at most one largest chunk, and stops at
-/// `max_chunks` chunks, since each is a record a reader has to walk.
+/// stream once, holding at most one largest chunk. `None` when the stream
+/// would take more than `max_chunks` chunks, which it stops reading at.
 ///
 /// # Errors
 /// [`Error::Io`] when reading fails, or when the stream isn't the one
-/// `whole` names: it changed since it was hashed. [`Error::Limit`] past
-/// `max_chunks`.
+/// `whole` names: it changed since it was hashed.
 pub(crate) fn cut(
     source: &mut dyn Read,
     sizes: &ChunkSizes,
     hash: HashAlgorithm,
     whole: (&Digest, u64),
-    max_chunks: (&str, u64),
-) -> Result<Vec<Cut>> {
+    max_chunks: u64,
+) -> Result<Option<Vec<Cut>>> {
     // Checked sizes fit in the chunker's own bounds, which fit a usize.
     let size = |v: u64| usize::try_from(v).map_err(|_| Error::Usage("a chunk size".into()));
     let chunker = StreamCDC::new(
@@ -162,11 +161,8 @@ pub(crate) fn cut(
             v2020::Error::IoError(e) => Error::Io(e),
             e => Error::Io(std::io::Error::other(e.to_string())),
         })?;
-        if cuts.len() as u64 >= max_chunks.1 {
-            return Err(Error::Limit(format!(
-                "a stream would be cut into more chunks than {} lets a reader read",
-                max_chunks.0
-            )));
+        if cuts.len() as u64 >= max_chunks {
+            return Ok(None);
         }
         all.update(&c.data);
         len += c.length as u64;
@@ -181,7 +177,7 @@ pub(crate) fn cut(
             "the stream changed while it was read",
         )));
     }
-    Ok(cuts)
+    Ok(Some(cuts))
 }
 
 #[cfg(test)]
@@ -208,7 +204,7 @@ mod tests {
         assert!(p.sizes_ok());
     }
 
-    const NO_LIMIT: (&str, u64) = ("no limit", u64::MAX);
+    const NO_LIMIT: u64 = u64::MAX;
 
     #[test]
     fn a_stream_cut_past_the_chunk_limit_is_refused() {
@@ -222,24 +218,11 @@ mod tests {
             max: 1024,
         };
         let n = data.len() as u64;
-        let e = cut(
-            &mut &data[..],
-            &sizes,
-            hash,
-            (&whole, n),
-            ("max-records", 63),
-        )
-        .expect_err("limit");
-        assert!(matches!(e, Error::Limit(_)), "{e}");
-        assert!(e.to_string().contains("max-records"), "{e}");
-        let cuts = cut(
-            &mut &data[..],
-            &sizes,
-            hash,
-            (&whole, n),
-            ("max-records", 64),
-        )
-        .expect("at limit");
+        let over = cut(&mut &data[..], &sizes, hash, (&whole, n), 63).expect("over");
+        assert!(over.is_none());
+        let cuts = cut(&mut &data[..], &sizes, hash, (&whole, n), 64)
+            .expect("at limit")
+            .expect("cut");
         assert_eq!(cuts.len(), 64);
     }
 
@@ -257,7 +240,9 @@ mod tests {
         let hash = HashAlgorithm::default();
         let whole = Digest::of(hash, &data);
         let n = data.len() as u64;
-        let cuts = cut(&mut &data[..], &sizes, hash, (&whole, n), NO_LIMIT).expect("cut");
+        let cuts = cut(&mut &data[..], &sizes, hash, (&whole, n), NO_LIMIT)
+            .expect("cut")
+            .expect("all");
         assert!(cuts.len() > 4);
         let mut at = 0;
         for c in &cuts {
@@ -273,6 +258,7 @@ mod tests {
         assert!(
             cut(&mut &[][..], &sizes, hash, (&empty, 0), NO_LIMIT)
                 .expect("cut")
+                .expect("all")
                 .is_empty()
         );
         // Another stream than the one hashed, or another size, is refused.
@@ -311,7 +297,9 @@ mod tests {
         let hash = HashAlgorithm::default();
         let d = Digest::of(hash, b"hello");
         let mut src = Interrupted(true, b"hello");
-        let cuts = cut(&mut src, &ChunkSizes::default(), hash, (&d, 5), NO_LIMIT).expect("retried");
+        let cuts = cut(&mut src, &ChunkSizes::default(), hash, (&d, 5), NO_LIMIT)
+            .expect("retried")
+            .expect("all");
         assert_eq!(cuts.len(), 1);
     }
 
