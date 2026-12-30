@@ -15,12 +15,14 @@ use crate::chunk::{self, Cut};
 pub use crate::chunk::{ChunkSizes, Chunking};
 use crate::codec::{self, CandidateSize, CodecSettings, Plan};
 use crate::container::{BlobInfo, ContainerReader, ContainerWriter, PayloadReader};
+use crate::crypt::Decryption;
+pub use crate::crypt::Encryption;
 use crate::error::{Error, Result, format_err};
 use crate::format::{
     ArchiveHeader, ChunkingParams, Codec, CodecInfo, Content, Digest, FileEntry, Manifest,
     PrepStep, StepId, TransformUse, VERSION_V1,
 };
-use crate::hash::{HashAlgorithm, Hasher};
+use crate::hash::{Digester, HashAlgorithm, Hasher};
 use crate::limits::{self, ReaderLimits};
 use crate::steps::{self, Role};
 
@@ -48,8 +50,13 @@ pub struct Options {
     /// `max-plugin-stream`, so a default reader can read what is written.
     pub max_plugin_stream: u64,
     /// Whether streams are cut into content-defined chunks, and how:
-    /// `None` is the default sizes, [`ChunkSizes::default`].
+    /// `None` is the default sizes, [`ChunkSizes::default`]. An encrypted
+    /// archive isn't cut yet.
     pub chunking: Option<Chunking>,
+    /// Encrypt a new archive with these passwords. Every blob and the
+    /// manifest are then sealed, and content digests are keyed. `None`
+    /// writes a plain archive.
+    pub encryption: Option<Encryption>,
 }
 
 impl Default for Options {
@@ -63,6 +70,7 @@ impl Default for Options {
             temp_dir: None,
             max_plugin_stream: limits::MAX_PLUGIN_STREAM.default,
             chunking: None,
+            encryption: None,
         }
     }
 }
@@ -93,6 +101,14 @@ impl Options {
         }
         if let Some(Chunking::On(sizes)) = &self.chunking {
             sizes.check()?;
+            if self.encryption.is_some() {
+                return Err(Error::Usage(
+                    "an encrypted archive isn't cut into chunks yet".into(),
+                ));
+            }
+        }
+        if let Some(e) = &self.encryption {
+            e.check()?;
         }
         self.codec_settings.check(&ReaderLimits::default())
     }
@@ -101,6 +117,9 @@ impl Options {
     /// off.
     #[must_use]
     pub fn chunk_sizes(&self) -> Option<ChunkSizes> {
+        if self.encryption.is_some() {
+            return None;
+        }
         match self.chunking {
             None => Some(ChunkSizes::default()),
             Some(Chunking::Off) => None,
@@ -346,6 +365,8 @@ trait Sink {
     fn add_file(&mut self, f: FileEntry) -> Result<()>;
     fn set_chunking(&mut self, p: ChunkingParams);
     fn entries(&self) -> u64;
+    /// The keyed digester of an encrypted archive; `None` for a plain one.
+    fn keyed(&self) -> Option<Digester>;
 }
 
 /// A payload source, as a trait object.
@@ -355,6 +376,9 @@ impl<T: Read + Seek + ?Sized> ReadSeek for T {}
 impl<W: Read + Write + Seek> Sink for ContainerWriter<W> {
     fn has_content(&self, d: &Digest) -> bool {
         Self::has_content(self, d)
+    }
+    fn keyed(&self) -> Option<Digester> {
+        self.is_encrypted().then(|| self.digester())
     }
     fn check_reuse(&mut self, d: &Digest, content: bool) -> Result<()> {
         Self::check_reuse(self, d, content)
@@ -397,6 +421,9 @@ struct WriterCore {
     report: Report,
     written: Vec<Digest>,
     plugins: Option<Box<dyn PrepPlugins>>,
+    /// How content and blob digests are made: keyed in an encrypted
+    /// archive, with `opts.hash` otherwise.
+    digester: Digester,
 }
 
 impl std::fmt::Debug for WriterCore {
@@ -417,11 +444,21 @@ struct HashWriter {
 }
 
 impl HashWriter {
-    fn new(hash: HashAlgorithm) -> Self {
+    fn new(d: &Digester) -> Self {
         Self {
-            hasher: hash.hasher(),
+            hasher: d.hasher(),
             len: 0,
         }
+    }
+}
+
+/// How to make or check `d`: with the archive's keyed digester, when it is
+/// encrypted, or with the hash `d` names.
+fn digester_for(d: &Digest, keyed: Option<&Digester>, what: &str) -> Result<Digester> {
+    match keyed {
+        Some(k) if d.algorithm == k.identifier() => Ok(k.clone()),
+        Some(_) => format_err(format!("{what} must be keyed with its epoch's hash")),
+        None => Ok(Digester::Plain(d.check_plain(what)?)),
     }
 }
 
@@ -437,10 +474,22 @@ impl Write for HashWriter {
     }
 }
 
-fn hash_reader(hash: HashAlgorithm, r: &mut dyn Read) -> Result<(Digest, u64)> {
-    let mut w = HashWriter::new(hash);
+fn hash_reader(d: &Digester, r: &mut dyn Read) -> Result<(Digest, u64)> {
+    let mut w = HashWriter::new(d);
     io::copy(r, &mut w)?;
-    Ok((Digest::from_bytes(hash, w.hasher.finalize()), w.len))
+    Ok((d.wrap(w.hasher.finalize()), w.len))
+}
+
+/// Refuse to encrypt an append to a plain archive, which would leave its
+/// earlier files in the clear.
+fn refuse_encrypting_plain(encrypting: bool) -> Result<()> {
+    if encrypting {
+        return Err(Error::Usage(
+            "an encrypted append to a plain archive would leave its earlier files in the clear"
+                .into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Opens the source of a file being added, once per read.
@@ -494,6 +543,7 @@ impl<F: Read + Write + Seek> ArchiveWriter<F> {
     /// If the options are out of range or writing fails.
     pub fn create(file: F, opts: Options) -> Result<Self> {
         opts.check()?;
+        let encryption = opts.encryption.clone();
         let header = ArchiveHeader {
             version: VERSION_V1,
             digest_algorithm: opts.hash,
@@ -501,9 +551,14 @@ impl<F: Read + Write + Seek> ArchiveWriter<F> {
                 .map_err(|e| Error::Usage(format!("the clock: {e}")))?,
             tool: Some(crate::version_line()),
         };
+        let inner = match &encryption {
+            Some(e) => ContainerWriter::create_encrypted(file, &header, e)?,
+            None => ContainerWriter::create(file, &header)?,
+        };
+        let core = WriterCore::new(opts, Sink::keyed(&inner));
         Ok(Self {
-            inner: ContainerWriter::create(file, &header)?,
-            core: WriterCore::new(opts),
+            inner,
+            core,
             start: 0,
         })
     }
@@ -520,9 +575,12 @@ impl<F: Read + Write + Seek> ArchiveWriter<F> {
     pub fn append(mut file: F, mut opts: Options) -> Result<Self> {
         opts.check()?;
         let start = file.seek(SeekFrom::End(0))?;
+        let encrypting = opts.encryption.is_some();
         let inner = ContainerWriter::append(file)?;
+        refuse_encrypting_plain(encrypting)?;
         let used = choose_chunking(&mut opts, inner.chunking());
-        let mut core = WriterCore::new(opts);
+        let keyed = Sink::keyed(&inner);
+        let mut core = WriterCore::new(opts, keyed);
         core.report.chunk_sizes = used;
         Ok(Self { inner, core, start })
     }
@@ -575,6 +633,7 @@ impl<F: Read + Write + Seek> ArchiveWriter<F> {
             written,
             opts,
             mut plugins,
+            ..
         } = core;
         let mut file = inner.finish().map_err(|error| FinishError {
             error,
@@ -583,8 +642,16 @@ impl<F: Read + Write + Seek> ArchiveWriter<F> {
         })?;
         let check = (|| {
             file.seek(SeekFrom::Start(0))?;
-            let mut src = ContainerReader::open(&mut file)?;
             let limits = ReaderLimits::default();
+            let dec = opts
+                .encryption
+                .as_ref()
+                .map_or_else(Decryption::default, |e| {
+                    let mut d = Decryption::new(&[e.passwords[0].password()]);
+                    d.limits = e.limits;
+                    d
+                });
+            let mut src = ContainerReader::open_decrypting(&mut file, &limits, &dec)?;
             for d in &written {
                 let plugins = plugins
                     .as_deref_mut()
@@ -615,12 +682,14 @@ impl<F: Read + Write + Seek> ArchiveWriter<F> {
 }
 
 impl WriterCore {
-    fn new(opts: Options) -> Self {
+    fn new(opts: Options, keyed: Option<Digester>) -> Self {
+        let digester = keyed.unwrap_or(Digester::Plain(opts.hash));
         Self {
             opts,
             report: Report::default(),
             written: Vec::new(),
             plugins: None,
+            digester,
         }
     }
 
@@ -639,8 +708,7 @@ impl WriterCore {
                     .map_err(|e| Error::Usage(format!("the modification time of {path:?}: {e}")))
             })
             .transpose()?;
-        let hash = self.opts.hash;
-        let (digest, size) = hash_reader(hash, &mut open()?)?;
+        let (digest, size) = hash_reader(&self.digester, &mut open()?)?;
         let outcome = if sink.has_content(&digest) {
             sink.check_reuse(&digest, true)?;
             Outcome::Found
@@ -932,7 +1000,7 @@ impl WriterCore {
         open: &Opener<'_>,
     ) -> Result<Option<std::result::Result<PrepStream, PrepReport>>> {
         let limit = self.opts.max_plugin_stream;
-        let hash = self.opts.hash;
+        let digester = self.digester.clone();
         let temp_dir = self.opts.temp_dir.clone();
         let Some(plugins) = self.plugins.as_mut() else {
             return Ok(None);
@@ -988,7 +1056,7 @@ impl WriterCore {
                 format!("the prep step's params are longer than {MAX_PREP_PARAMS} octets"),
             );
         }
-        let key = Digest::of(hash, &prepped.data);
+        let key = digester.digest(&prepped.data);
         if sink.has_blob(&key) {
             return not_used(
                 Some(&step),
@@ -1052,7 +1120,7 @@ impl WriterCore {
             &mut encoded,
             &sizes,
             self.opts.experimental_margin,
-            digest,
+            (digest, &self.digester),
             size,
         )?;
         fallbacks.extend(failed);
@@ -1097,7 +1165,7 @@ impl WriterCore {
                 break;
             }
             let plugins = self.plugins.as_deref_mut().expect("prepped with plugins");
-            match round_trip_prepped(&mut prepped[i], s, plugins, digest, size) {
+            match round_trip_prepped(&mut prepped[i], s, plugins, (digest, &self.digester), size) {
                 Ok(()) => {
                     winner = Some(i);
                     break;
@@ -1206,7 +1274,7 @@ impl WriterCore {
         {
             // Every compressed candidate failed: more likely the file
             // changed while it was read than every codec at once.
-            let (now, _) = hash_reader(digest.check_plain("the content digest")?, &mut open()?)?;
+            let (now, _) = hash_reader(&self.digester, &mut open()?)?;
             if now != *digest {
                 return Err(Error::Io(io::Error::other(format!(
                     "{path:?} changed while it was read"
@@ -1343,14 +1411,13 @@ fn round_trip_prepped(
     e: &mut Encoded,
     s: &mut PrepStream,
     plugins: &mut dyn PrepPlugins,
-    digest: &Digest,
+    (digest, dg): (&Digest, &Digester),
     size: u64,
 ) -> Result<()> {
     let len = s.data.len() as u64;
     if let Some(file) = e.file.as_mut() {
         file.seek(SeekFrom::Start(0))?;
-        let hash = s.key.check_plain("a prepped stream's key")?;
-        let mut w = HashWriter::new(hash);
+        let mut w = HashWriter::new(dg);
         codec::decode(
             &e.info,
             len,
@@ -1366,11 +1433,10 @@ fn round_trip_prepped(
         }
     }
     let undone = s.undone.get_or_insert_with(|| {
-        let hash = digest.check_plain("the content digest")?;
         let back = plugins
             .undo(&s.step, Role::Prep, &s.params, &s.data, size)
             .map_err(|e| Error::Plugin(format!("undoing it: {e}")))?;
-        if back.len() as u64 != size || hash.digest(&back) != digest.bytes() {
+        if back.len() as u64 != size || dg.digest(&back) != *digest {
             return Err(Error::DigestMismatch(
                 "the prepped stream doesn't undo to the file".into(),
             ));
@@ -1392,7 +1458,7 @@ fn choose(
     encoded: &mut [Encoded],
     sizes: &[CandidateSize],
     margin: u32,
-    digest: &Digest,
+    digest: (&Digest, &Digester),
     size: u64,
 ) -> Result<(usize, Vec<(Codec, String)>)> {
     let mut fallbacks = Vec::new();
@@ -1408,13 +1474,12 @@ fn choose(
 }
 
 /// Decode a candidate and check it gives back the original.
-fn round_trip(e: &mut Encoded, digest: &Digest, size: u64) -> Result<()> {
+fn round_trip(e: &mut Encoded, (digest, dg): (&Digest, &Digester), size: u64) -> Result<()> {
     let Some(file) = e.file.as_mut() else {
         return Ok(());
     };
     file.seek(SeekFrom::Start(0))?;
-    let hash = digest.check_plain("the content digest")?;
-    let mut w = HashWriter::new(hash);
+    let mut w = HashWriter::new(dg);
     codec::decode(
         &e.info,
         size,
@@ -1502,7 +1567,7 @@ fn encode_chunk(
     if out.len() >= data.len() {
         return Ok((stored_info(settings, len)?, None));
     }
-    let mut w = HashWriter::new(key.check_plain("a chunk's key")?);
+    let mut w = HashWriter::new(&Digester::Plain(key.check_plain("a chunk's key")?));
     codec::decode(&info, len, &mut &out[..], &mut w, &ReaderLimits::default())?;
     if w.len != len || w.hasher.finalize() != key.bytes() {
         return Err(Error::DigestMismatch(format!(
@@ -1595,6 +1660,9 @@ trait Source {
     fn open_payload(&mut self, key: &Digest) -> Result<(BlobInfo, PayloadReader<'_>)>;
     fn check_chain(&mut self) -> Result<Vec<u64>>;
     fn transforms(&mut self) -> Result<&[TransformUse]>;
+    /// The keyed digester of an encrypted archive; `None` for a plain one.
+    fn keyed(&self) -> Option<&Digester>;
+    fn check_payload(&mut self, key: &Digest) -> Result<BlobInfo>;
 }
 
 impl<R: Read + Seek> Source for ContainerReader<R> {
@@ -1612,6 +1680,12 @@ impl<R: Read + Seek> Source for ContainerReader<R> {
     }
     fn transforms(&mut self) -> Result<&[TransformUse]> {
         Self::transforms(self)
+    }
+    fn keyed(&self) -> Option<&Digester> {
+        self.digester()
+    }
+    fn check_payload(&mut self, key: &Digest) -> Result<BlobInfo> {
+        Self::check_payload(self, key)
     }
 }
 
@@ -1716,8 +1790,8 @@ fn restore(
     if total != content.original_size {
         return format_err("a content's parts add up to less than its size");
     }
-    let hash = content.original_digest.check_plain("a content digest")?;
-    let mut whole = HashWriter::new(hash);
+    let dg = digester_for(&content.original_digest, src.keyed(), "a content digest")?;
+    let mut whole = HashWriter::new(&dg);
     for part in &content.parts {
         match out.as_deref_mut() {
             Some(out) => {
@@ -1844,7 +1918,7 @@ fn restore_with_plugins(
             decode_part(src, limits, key, &mut data)?;
             continue;
         };
-        let hash = key.check_plain("a blob key")?;
+        let dg = digester_for(key, src.keyed(), "a blob key")?;
         let (info, mut payload) = src.open_payload(key)?;
         let mut input = buffer(info.payload_len, "a blob")?;
         payload.read_to_end(&mut input)?;
@@ -1852,7 +1926,7 @@ fn restore_with_plugins(
         let params = info.codec.params.as_ref().map_or(&[][..], |p| p.as_bytes());
         let d = plugins.undo(step, Role::Codec, params, &input, info.decoded_size)?;
         drop(input);
-        if d.len() as u64 != info.decoded_size || hash.digest(&d) != key.bytes() {
+        if d.len() as u64 != info.decoded_size || dg.digest(&d) != **key {
             return Err(Error::DigestMismatch("a blob a plugin decoded".into()));
         }
         data.extend_from_slice(&d);
@@ -1879,8 +1953,8 @@ fn restore_with_plugins(
         .restored_digest
         .as_ref()
         .unwrap_or(&content.original_digest);
-    let hash = digest.check_plain("a content digest")?;
-    if hash.digest(&data) != digest.bytes() {
+    let dg = digester_for(digest, src.keyed(), "a content digest")?;
+    if dg.digest(&data) != *digest {
         return Err(Error::DigestMismatch("a restored file".into()));
     }
     if let Some(out) = out {
@@ -1899,8 +1973,8 @@ fn decode_part(
     key: &Digest,
     out: &mut dyn Write,
 ) -> Result<()> {
-    let hash = key.check_plain("a blob key")?;
-    let mut check = HashWriter::new(hash);
+    let dg = digester_for(key, src.keyed(), "a blob key")?;
+    let mut check = HashWriter::new(&dg);
     let (info, mut payload) = src.open_payload(key)?;
     let decoded = {
         let mut tee = Tee {
@@ -1932,6 +2006,15 @@ fn verify(
     mut plugins: Option<&mut (dyn PluginSteps + 'static)>,
 ) -> Result<VerifyReport> {
     let manifests = src.check_chain()?.len();
+    if src.keyed().is_some() {
+        // A damaged sealed payload fails its AEAD check before anything
+        // else reads it, so its payload digest is checked first, to say
+        // which record is damaged.
+        let keys: Vec<Digest> = src.manifest().blobs.iter().map(|b| b.key.clone()).collect();
+        for k in &keys {
+            src.check_payload(k)?;
+        }
+    }
     let digests: Vec<Digest> = src
         .manifest()
         .contents
@@ -1955,12 +2038,27 @@ impl<R: Read + Seek> ArchiveReader<R> {
     /// # Errors
     /// If a limit is out of range, or the archive isn't valid.
     pub fn open(source: R, limits: ReaderLimits) -> Result<Self> {
+        Self::open_with(source, limits, &Decryption::default())
+    }
+
+    /// Open an archive with the given limits, decrypting an encrypted one
+    /// with one of `dec`'s passwords.
+    ///
+    /// # Errors
+    /// As [`Self::open`], and as [`ContainerReader::open_decrypting`].
+    pub fn open_with(source: R, limits: ReaderLimits, dec: &Decryption) -> Result<Self> {
         Ok(Self {
-            inner: ContainerReader::open_with_limits(source, &limits)?,
+            inner: ContainerReader::open_decrypting(source, &limits, dec)?,
             limits,
             temp_dir: None,
             plugins: None,
         })
+    }
+
+    /// Whether the archive is encrypted.
+    #[must_use]
+    pub fn is_encrypted(&self) -> bool {
+        self.inner.is_encrypted()
     }
 
     /// Undo plugin steps with `plugins` from now on. Without, a plugin step
@@ -2220,6 +2318,9 @@ mod tests {
         fn has_content(&self, d: &Digest) -> bool {
             self.cw.has_content(d)
         }
+        fn keyed(&self) -> Option<Digester> {
+            None
+        }
         fn has_blob(&self, d: &Digest) -> bool {
             self.cw.has_blob(d)
         }
@@ -2277,7 +2378,7 @@ mod tests {
             jobs: 1,
             ..Options::default()
         };
-        let mut core = WriterCore::new(opts);
+        let mut core = WriterCore::new(opts, None);
         let dir = tempfile::tempdir().expect("dir");
         let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
         let noise: Vec<u8> = (0..64 * 1024)
@@ -2622,8 +2723,14 @@ mod tests {
                 experimental: false,
             })
             .collect();
-        let (i, fallbacks) =
-            choose(&mut encoded, &sizes, 10, &digest, data.len() as u64).expect("stored");
+        let (i, fallbacks) = choose(
+            &mut encoded,
+            &sizes,
+            10,
+            (&digest, &Digester::Plain(HashAlgorithm::Sha2_256)),
+            data.len() as u64,
+        )
+        .expect("stored");
         assert_eq!(i, 0);
         assert_eq!(fallbacks.len(), 1);
         assert_eq!(fallbacks[0].0, Codec::Zstd);
@@ -2659,7 +2766,7 @@ mod tests {
                 experimental: false,
             }],
             10,
-            &digest,
+            (&digest, &Digester::Plain(HashAlgorithm::Sha2_256)),
             5000,
         )
         .expect_err("none")
@@ -2968,11 +3075,51 @@ mod tests {
             tool: None,
         };
         let mut cw = ContainerWriter::create(Cursor::new(Vec::new()), &header).expect("create");
-        let mut core = WriterCore::new(Options::default());
+        let mut core = WriterCore::new(Options::default(), None);
         let err = core
             .add(&mut cw, "a", &open, FileMeta::default())
             .expect_err("changed")
             .to_string();
         assert!(err.contains("changed while it was read"), "{err}");
+    }
+
+    #[test]
+    fn an_encrypted_archive_isnt_appended_to_yet() {
+        use crate::crypt::{Argon2Profile, PasswordSpec};
+        let enc = Encryption::new(vec![
+            PasswordSpec::with_profile(b"pw", Argon2Profile::Owasp12Mib).expect("spec"),
+        ]);
+        let opts = Options {
+            encryption: Some(enc),
+            ..Options::default()
+        };
+        let w = ArchiveWriter::create(Cursor::new(Vec::new()), opts.clone()).expect("create");
+        let (file, _) = w.finish().expect("finish");
+        let err = ArchiveWriter::append(file, opts).expect_err("encrypted append");
+        assert!(matches!(err, Error::Unsupported(_)), "{err}");
+        assert!(refuse_encrypting_plain(false).is_ok());
+    }
+
+    #[test]
+    fn an_encrypted_archive_isnt_cut_and_its_digests_are_keyed() {
+        use crate::crypt::{Argon2Profile, PasswordSpec};
+        let enc = Encryption::new(vec![
+            PasswordSpec::with_profile(b"pw", Argon2Profile::Owasp12Mib).expect("spec"),
+        ]);
+        let opts = Options {
+            encryption: Some(enc),
+            chunking: Some(Chunking::On(ChunkSizes::default())),
+            ..Options::default()
+        };
+        let err = opts.check().expect_err("chunking").to_string();
+        assert!(err.contains("chunks"), "{err}");
+        let h = HashAlgorithm::Sha2_256;
+        let k = Digester::keyed(h, b"k");
+        let plain = Digest::of(h, b"x");
+        assert!(digester_for(&plain, Some(&k), "a digest").is_err());
+        assert_eq!(
+            digester_for(&k.digest(b"x"), Some(&k), "a digest").expect("keyed"),
+            k
+        );
     }
 }

@@ -25,7 +25,7 @@ pub const TAG_LEN: u64 = 16;
 /// The most segments a record may have.
 pub const MAX_SEGMENTS: u64 = 1 << 32;
 
-fn segment_size(size: u64, err: fn(String) -> crate::Error) -> crate::Result<usize> {
+pub(crate) fn segment_size(size: u64, err: fn(String) -> crate::Error) -> crate::Result<usize> {
     if !(SEGMENT_MIN..=SEGMENT_MAX).contains(&size) {
         return Err(err(format!(
             "the segment size must be {SEGMENT_MIN} to {SEGMENT_MAX} octets, not {size}"
@@ -207,7 +207,10 @@ pub struct OpenReader<'a> {
     index: u64,
     plain: Zeroizing<Vec<u8>>,
     pos: usize,
-    failed: bool,
+    /// The first error, said again by every later read: a caller that
+    /// reads on after it, as one that checks a payload at the end does,
+    /// still learns why.
+    failed: Option<(io::ErrorKind, String)>,
 }
 
 impl<'a> OpenReader<'a> {
@@ -236,7 +239,7 @@ impl<'a> OpenReader<'a> {
             index: 0,
             plain: Zeroizing::new(Vec::new()),
             pos: 0,
-            failed: false,
+            failed: None,
         })
     }
 
@@ -274,15 +277,15 @@ impl<'a> OpenReader<'a> {
 
 impl Read for OpenReader<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if self.failed {
-            return Err(poisoned());
+        if let Some((kind, why)) = &self.failed {
+            return Err(io::Error::new(*kind, why.clone()));
         }
         while self.pos == self.plain.len() {
             if self.index == self.segments {
                 return Ok(0);
             }
             if let Err(e) = self.next_segment() {
-                self.failed = true;
+                self.failed = Some((e.kind(), e.to_string()));
                 return Err(e);
             }
         }
