@@ -25,7 +25,7 @@ use der::asn1::{Any, ObjectIdentifier, OctetString};
 use der::{Decode as _, Encode as _};
 use hmac::{Mac as _, SimpleHmac};
 use subtle::ConstantTimeEq as _;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize as _, Zeroizing};
 
 use crate::format::{AlgorithmIdentifier, ArchiveHeader, ID_VLINDER_AES256_GCM_SIV};
 use crate::hash::HashAlgorithm;
@@ -136,33 +136,58 @@ pub fn hmac(hash: HashAlgorithm, key: &[u8], data: &[&[u8]]) -> Secret {
     }))
 }
 
-/// HKDF-Extract (RFC 5869): HMAC(`salt`, `ikm`).
-#[must_use]
-pub fn hkdf_extract(hash: HashAlgorithm, salt: &[u8], ikm: &[u8]) -> Secret {
-    hmac(hash, salt, &[ikm])
+macro_rules! extract {
+    ($hash:ty, $salt:expr, $ikm:expr) => {{
+        let (mut prk, _) = hkdf::SimpleHkdf::<$hash>::extract(Some($salt), $ikm);
+        let out = prk.to_vec();
+        prk.zeroize();
+        out
+    }};
 }
 
-/// HKDF-Expand (RFC 5869) to `len` octets.
+macro_rules! expand {
+    ($hash:ty, $prk:expr, $info:expr, $out:expr) => {
+        hkdf::SimpleHkdf::<$hash>::from_prk($prk)
+            .map_err(|_| Error::Usage("an HKDF PRK must be at least as long as its hash".into()))?
+            .expand($info, $out)
+    };
+}
+
+/// HKDF-Extract (RFC 5869) with `salt`, from the `hkdf` crate.
+#[must_use]
+pub fn hkdf_extract(hash: HashAlgorithm, salt: &[u8], ikm: &[u8]) -> Secret {
+    Secret(Zeroizing::new(match hash {
+        HashAlgorithm::Sha2_256 => extract!(sha2::Sha256, salt, ikm),
+        HashAlgorithm::Sha2_384 => extract!(sha2::Sha384, salt, ikm),
+        HashAlgorithm::Sha2_512 => extract!(sha2::Sha512, salt, ikm),
+        HashAlgorithm::Sha3_256 => extract!(sha3::Sha3_256, salt, ikm),
+        HashAlgorithm::Sha3_384 => extract!(sha3::Sha3_384, salt, ikm),
+        HashAlgorithm::Sha3_512 => extract!(sha3::Sha3_512, salt, ikm),
+    }))
+}
+
+/// HKDF-Expand (RFC 5869) to `len` octets, from the `hkdf` crate.
 ///
 /// # Errors
-/// `Usage` when `len` is more than 255 blocks of the hash.
+/// `Usage` when `len` is more than 255 blocks of the hash, or `prk` is
+/// shorter than the hash.
 pub fn hkdf_expand(hash: HashAlgorithm, prk: &[u8], info: &[u8], len: usize) -> Result<Secret> {
+    // Checked before the buffer is made, so a huge length is an error.
     if len > 255 * hash.output_len() {
         return Err(Error::Usage(
             "HKDF-Expand can't give that many octets".into(),
         ));
     }
-    let blocks = len.div_ceil(hash.output_len());
-    // Room for every whole block, so the buffer never moves and leaves a
-    // copy behind.
-    let mut out = Zeroizing::new(Vec::with_capacity(blocks * hash.output_len()));
-    let mut t = Secret(Zeroizing::new(Vec::new()));
-    for i in 1..=blocks {
-        let counter = [u8::try_from(i).expect("at most 255 blocks")];
-        t = hmac(hash, prk, &[t.bytes(), info, &counter]);
-        out.extend_from_slice(t.bytes());
+    let mut out = Zeroizing::new(vec![0u8; len]);
+    match hash {
+        HashAlgorithm::Sha2_256 => expand!(sha2::Sha256, prk, info, &mut out),
+        HashAlgorithm::Sha2_384 => expand!(sha2::Sha384, prk, info, &mut out),
+        HashAlgorithm::Sha2_512 => expand!(sha2::Sha512, prk, info, &mut out),
+        HashAlgorithm::Sha3_256 => expand!(sha3::Sha3_256, prk, info, &mut out),
+        HashAlgorithm::Sha3_384 => expand!(sha3::Sha3_384, prk, info, &mut out),
+        HashAlgorithm::Sha3_512 => expand!(sha3::Sha3_512, prk, info, &mut out),
     }
-    out.truncate(len);
+    .map_err(|_| Error::Usage("HKDF-Expand can't give that many octets".into()))?;
     Ok(Secret(out))
 }
 
@@ -871,6 +896,12 @@ mod tests {
             hkdf_expand(h, &[0; 32], b"", 8161),
             Err(Error::Usage(_))
         ));
+        for h in HashAlgorithm::ALL {
+            let prk = hkdf_extract(h, b"salt", b"ikm");
+            assert_eq!(prk.bytes().len(), h.output_len());
+            let e = hkdf_expand(h, &prk.bytes()[1..], b"", 16).expect_err("short PRK");
+            assert!(e.to_string().contains("at least as long"), "{e}");
+        }
     }
 
     #[test]
