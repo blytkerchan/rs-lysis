@@ -61,8 +61,9 @@ impl Gear {
     pub(crate) fn keyed(hash: HashAlgorithm, chunker_key: &[u8]) -> Result<Self> {
         let okm = crate::crypt::hkdf_expand(hash, chunker_key, GEAR_INFO, 256 * 8)?;
         let mut gear = Box::new([0u64; 256]);
-        for (g, b) in gear.iter_mut().zip(okm.bytes().chunks_exact(8)) {
-            *g = u64::from_be_bytes(b.try_into().expect("8 octets"));
+        let (words, _) = okm.bytes().as_chunks::<8>();
+        for (g, b) in gear.iter_mut().zip(words) {
+            *g = u64::from_be_bytes(*b);
         }
         let mut gear_ls = Box::new([0u64; 256]);
         for (s, g) in gear_ls.iter_mut().zip(gear.iter()) {
