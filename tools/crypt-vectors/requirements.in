@@ -1,0 +1,4 @@
+# The one package the vector script needs. requirements.txt pins it, and
+# what it pulls in, with hashes: regenerate it with
+#   pip-compile --generate-hashes --allow-unsafe --strip-extras requirements.in
+cryptography>=44

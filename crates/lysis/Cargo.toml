@@ -28,6 +28,7 @@ fastcdc = { version = "=5.0.0", default-features = false }
 rustix = { workspace = true, features = ["fs"] }
 
 [dev-dependencies]
+serde_json.workspace = true
 proptest.workspace = true
 cucumber.workspace = true
 tokio.workspace = true
