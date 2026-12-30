@@ -1006,7 +1006,7 @@ mod tests {
 
     /// The encrypted seeds: written by `write_encrypted_seeds`, with the
     /// smallest Argon2id costs so a fuzz run tries many inputs.
-    const ENCRYPTED_SEEDS: [&str; 2] = ["two-files", "empty"];
+    const ENCRYPTED_SEEDS: [&str; 3] = ["two-files", "empty", "chunked-append"];
 
     fn tiny_spec(password: &[u8]) -> lysis::crypt::PasswordSpec {
         let mut p = lysis::format::Argon2idParams::new(lysis::crypt::random_salt().expect("salt"));
@@ -1044,6 +1044,46 @@ mod tests {
             let (out, _) = w.finish().expect("finish");
             let path = format!("{}/seeds/encrypted/{name}.lys", env!("CARGO_MANIFEST_DIR"));
             let bytes = out.into_inner();
+            if name == "empty" {
+                // An archive cut into chunks with the epoch's own tables,
+                // then appended to with the password.
+                let chunked = lysis::archive::Options {
+                    encryption: Some(lysis::crypt::Encryption::new(vec![tiny_spec(b"fuzz")])),
+                    chunking: Some(lysis::chunk::Chunking::On(lysis::chunk::ChunkSizes {
+                        threshold: 2048,
+                        min: 64,
+                        avg: 256,
+                        max: 1024,
+                    })),
+                    ..lysis::archive::Options::default()
+                };
+                let data: Vec<u8> = (0..4096u32)
+                    .map(|i| (i.wrapping_mul(2_654_435_761) >> 11) as u8)
+                    .collect();
+                let mut w =
+                    lysis::archive::ArchiveWriter::create(Cursor::new(Vec::new()), chunked.clone())
+                        .expect("create");
+                w.add_reader(
+                    "first.bin",
+                    &mut &data[..],
+                    lysis::archive::FileMeta::default(),
+                )
+                .expect("add");
+                let (out, _) = w.finish().expect("finish");
+                let mut w = lysis::archive::ArchiveWriter::append(out, chunked).expect("append");
+                w.add_reader(
+                    "second.bin",
+                    &mut &data[1000..],
+                    lysis::archive::FileMeta::default(),
+                )
+                .expect("add");
+                let (out, _) = w.finish().expect("finish");
+                let p = format!(
+                    "{}/seeds/encrypted/chunked-append.lys",
+                    env!("CARGO_MANIFEST_DIR")
+                );
+                std::fs::write(p, out.into_inner()).expect("write seed");
+            }
             std::fs::write(path, &bytes).expect("write seed");
             if name == "two-files" {
                 let r = ContainerReader::open_decrypting(

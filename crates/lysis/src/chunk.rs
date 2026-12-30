@@ -4,11 +4,86 @@
 
 use std::io::Read;
 
-use fastcdc::v2020::{self, StreamCDC};
+use fastcdc::v2020;
 
 use crate::format::{ChunkingAlgorithm, ChunkingParams, Digest};
-use crate::hash::HashAlgorithm;
+use crate::hash::{Digester, HashAlgorithm};
 use crate::{Error, Result};
+
+/// The info string of an encrypted epoch's gear table.
+const GEAR_INFO: &[u8] = b"Lysis gear table";
+
+/// The gear tables a stream is cut with: `fastcdc`'s own, or, in an
+/// encrypted archive, 256 entries derived with HKDF from the epoch's
+/// chunker key, so where chunks end says nothing a plain chunker would say
+/// about the same octets. A keyed table predicts where chunks end, so it is
+/// wiped when dropped.
+pub(crate) struct Gear {
+    gear: Box<[u64; 256]>,
+    gear_ls: Box<[u64; 256]>,
+    keyed: bool,
+}
+
+impl Drop for Gear {
+    fn drop(&mut self) {
+        use zeroize::Zeroize as _;
+        self.gear.zeroize();
+        self.gear_ls.zeroize();
+    }
+}
+
+impl std::fmt::Debug for Gear {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Gear {{ keyed: {} }}", self.keyed)
+    }
+}
+
+impl Gear {
+    /// `fastcdc`'s own tables.
+    pub(crate) fn plain() -> Self {
+        let (gear, gear_ls) = v2020::get_gear_with_seed(0);
+        Self {
+            gear: Box::new(gear.as_ref().try_into().expect("256 entries")),
+            gear_ls: Box::new(gear_ls.as_ref().try_into().expect("256 entries")),
+            keyed: false,
+        }
+    }
+
+    /// Tables from an epoch's chunker key: HKDF-Expand with the epoch's
+    /// hash, the key as the pseudorandom key and `"Lysis gear table"` as
+    /// the info, to 2048 octets, read as 256 big-endian 64-bit entries;
+    /// each shifted entry is the entry shifted left by one, as `fastcdc`'s
+    /// own are.
+    ///
+    /// # Errors
+    /// If HKDF refuses the key: one shorter than the hash's output, which an
+    /// epoch's chunker key never is.
+    pub(crate) fn keyed(hash: HashAlgorithm, chunker_key: &[u8]) -> Result<Self> {
+        let okm = crate::crypt::hkdf_expand(hash, chunker_key, GEAR_INFO, 256 * 8)?;
+        let mut gear = Box::new([0u64; 256]);
+        for (g, b) in gear.iter_mut().zip(okm.bytes().chunks_exact(8)) {
+            *g = u64::from_be_bytes(b.try_into().expect("8 octets"));
+        }
+        let mut gear_ls = Box::new([0u64; 256]);
+        for (s, g) in gear_ls.iter_mut().zip(gear.iter()) {
+            *s = g << 1;
+        }
+        Ok(Self {
+            gear,
+            gear_ls,
+            keyed: true,
+        })
+    }
+
+    /// The algorithm the manifest records for these tables.
+    pub(crate) fn algorithm(&self) -> ChunkingAlgorithm {
+        if self.keyed {
+            ChunkingAlgorithm::FastCdc2020Keyed
+        } else {
+            ChunkingAlgorithm::FastCdc2020
+        }
+    }
+}
 
 /// The `impl` the manifest records for the chunker: the crate and its exact
 /// version, pinned in `Cargo.toml`.
@@ -129,11 +204,13 @@ impl Read for Retry<'_> {
     }
 }
 
-/// Cut `source` into chunks with `sizes` (already checked), each keyed by
-/// its digest with `hash`, and check that the chunks are the stream that
-/// `whole` names: its digest, with the same hash, and its size. Reads the
-/// stream once, holding at most one largest chunk. `None` when the stream
-/// would take more than `max_chunks` chunks, which it stops reading at.
+/// Cut `source` into chunks with `sizes` (already checked) over `gear`,
+/// each keyed by its digest with `digester`, and check that the chunks are
+/// the stream that `whole` names: its digest, made the same way, and its
+/// size. Reads the stream once into one buffer of a largest chunk, as
+/// `fastcdc`'s `StreamCDC` does, with its normalisation (level 1), so the
+/// plain tables cut where `StreamCDC` cuts. `None` when the stream would
+/// take more than `max_chunks` chunks, which it stops reading at.
 ///
 /// # Errors
 /// [`Error::Io`] when reading fails, or when the stream isn't the one
@@ -141,38 +218,58 @@ impl Read for Retry<'_> {
 pub(crate) fn cut(
     source: &mut dyn Read,
     sizes: &ChunkSizes,
-    hash: HashAlgorithm,
+    (digester, gear): (&Digester, &Gear),
     whole: (&Digest, u64),
     max_chunks: u64,
 ) -> Result<Option<Vec<Cut>>> {
     // Checked sizes fit in the chunker's own bounds, which fit a usize.
     let size = |v: u64| usize::try_from(v).map_err(|_| Error::Usage("a chunk size".into()));
-    let chunker = StreamCDC::new(
-        Retry(source),
-        size(sizes.min)?,
-        size(sizes.avg)?,
-        size(sizes.max)?,
-    );
-    let mut all = hash.hasher();
+    let (min, avg, max) = (size(sizes.min)?, size(sizes.avg)?, size(sizes.max)?);
+    let (mask_s, mask_l) = v2020::select_masks(avg, v2020::Normalization::Level1);
+    let mut source = Retry(source);
+    let mut buf = vec![0u8; max];
+    let mut filled = 0usize;
+    let mut eof = false;
+    let mut all = digester.hasher();
     let mut len = 0u64;
     let mut cuts = Vec::new();
-    for c in chunker {
-        let c = c.map_err(|e| match e {
-            v2020::Error::IoError(e) => Error::Io(e),
-            e => Error::Io(std::io::Error::other(e.to_string())),
-        })?;
+    loop {
+        while !eof && filled < max {
+            match source.read(&mut buf[filled..])? {
+                0 => eof = true,
+                n => filled += n,
+            }
+        }
+        if filled == 0 {
+            break;
+        }
+        let (_, n) = v2020::cut_gear(
+            &buf[..filled],
+            min,
+            avg,
+            max,
+            mask_s,
+            mask_l,
+            mask_s << 1,
+            mask_l << 1,
+            &gear.gear[..],
+            &gear.gear_ls[..],
+        );
         if cuts.len() as u64 >= max_chunks {
             return Ok(None);
         }
-        all.update(&c.data);
-        len += c.length as u64;
+        let data = &buf[..n];
+        all.update(data);
         cuts.push(Cut {
-            offset: c.offset,
-            len: c.length as u64,
-            key: Digest::of(hash, &c.data),
+            offset: len,
+            len: n as u64,
+            key: digester.digest(data),
         });
+        len += n as u64;
+        buf.copy_within(n..filled, 0);
+        filled -= n;
     }
-    if len != whole.1 || all.finalize() != whole.0.bytes() {
+    if len != whole.1 || digester.wrap(all.finalize()) != *whole.0 {
         return Err(Error::Io(std::io::Error::other(
             "the stream changed while it was read",
         )));
@@ -183,6 +280,64 @@ pub(crate) fn cut(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_plain_tables_cut_where_streamcdc_cuts() {
+        let data: Vec<u8> = (0..300_000u32)
+            .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+            .collect();
+        let sizes = ChunkSizes {
+            threshold: 1,
+            min: 4096,
+            avg: 8192,
+            max: 32768,
+        };
+        let hash = HashAlgorithm::Sha2_256;
+        let whole = Digest::of(hash, &data);
+        let ours: Vec<u64> = cut(
+            &mut &data[..],
+            &sizes,
+            (&Digester::Plain(hash), &Gear::plain()),
+            (&whole, data.len() as u64),
+            u64::MAX,
+        )
+        .expect("cut")
+        .expect("within the limit")
+        .iter()
+        .map(|c| c.len)
+        .collect();
+        let theirs: Vec<u64> = v2020::StreamCDC::new(&data[..], 4096, 8192, 32768)
+            .map(|c| c.expect("chunk").length as u64)
+            .collect();
+        assert_eq!(ours, theirs);
+        assert!(ours.len() > 10);
+        // A keyed table cuts elsewhere, the same way each time for one key.
+        let k = Digester::keyed(hash, b"index");
+        let wk = k.digest(&data);
+        let keyed = |key: &[u8]| -> Vec<u64> {
+            cut(
+                &mut &data[..],
+                &sizes,
+                (&k, &Gear::keyed(hash, key).expect("gear")),
+                (&wk, data.len() as u64),
+                u64::MAX,
+            )
+            .expect("cut")
+            .expect("within the limit")
+            .iter()
+            .map(|c| c.len)
+            .collect()
+        };
+        let a = keyed(&[1; 32]);
+        assert_eq!(a, keyed(&[1; 32]));
+        assert_ne!(a, ours);
+        assert_ne!(a, keyed(&[2; 32]));
+        assert_eq!(a.iter().sum::<u64>(), data.len() as u64);
+        let g = Gear::keyed(hash, &[1; 32]).expect("gear");
+        assert_eq!(g.algorithm(), ChunkingAlgorithm::FastCdc2020Keyed);
+        assert_eq!(Gear::plain().algorithm(), ChunkingAlgorithm::FastCdc2020);
+        assert_eq!(format!("{g:?}"), "Gear { keyed: true }");
+    }
 
     #[test]
     fn the_impl_names_the_pinned_chunker() {
@@ -218,11 +373,24 @@ mod tests {
             max: 1024,
         };
         let n = data.len() as u64;
-        let over = cut(&mut &data[..], &sizes, hash, (&whole, n), 63).expect("over");
+        let over = cut(
+            &mut &data[..],
+            &sizes,
+            (&Digester::Plain(hash), &Gear::plain()),
+            (&whole, n),
+            63,
+        )
+        .expect("over");
         assert!(over.is_none());
-        let cuts = cut(&mut &data[..], &sizes, hash, (&whole, n), 64)
-            .expect("at limit")
-            .expect("cut");
+        let cuts = cut(
+            &mut &data[..],
+            &sizes,
+            (&Digester::Plain(hash), &Gear::plain()),
+            (&whole, n),
+            64,
+        )
+        .expect("at limit")
+        .expect("cut");
         assert_eq!(cuts.len(), 64);
     }
 
@@ -240,9 +408,15 @@ mod tests {
         let hash = HashAlgorithm::default();
         let whole = Digest::of(hash, &data);
         let n = data.len() as u64;
-        let cuts = cut(&mut &data[..], &sizes, hash, (&whole, n), NO_LIMIT)
-            .expect("cut")
-            .expect("all");
+        let cuts = cut(
+            &mut &data[..],
+            &sizes,
+            (&Digester::Plain(hash), &Gear::plain()),
+            (&whole, n),
+            NO_LIMIT,
+        )
+        .expect("cut")
+        .expect("all");
         assert!(cuts.len() > 4);
         let mut at = 0;
         for c in &cuts {
@@ -256,15 +430,35 @@ mod tests {
         assert_eq!(at, n);
         let empty = Digest::of(hash, b"");
         assert!(
-            cut(&mut &[][..], &sizes, hash, (&empty, 0), NO_LIMIT)
-                .expect("cut")
-                .expect("all")
-                .is_empty()
+            cut(
+                &mut &[][..],
+                &sizes,
+                (&Digester::Plain(hash), &Gear::plain()),
+                (&empty, 0),
+                NO_LIMIT
+            )
+            .expect("cut")
+            .expect("all")
+            .is_empty()
         );
         // Another stream than the one hashed, or another size, is refused.
-        let e = cut(&mut &data[..], &sizes, hash, (&empty, n), NO_LIMIT).expect_err("other");
+        let e = cut(
+            &mut &data[..],
+            &sizes,
+            (&Digester::Plain(hash), &Gear::plain()),
+            (&empty, n),
+            NO_LIMIT,
+        )
+        .expect_err("other");
         assert!(e.to_string().contains("changed while it was read"), "{e}");
-        let e = cut(&mut &data[..], &sizes, hash, (&whole, 1), NO_LIMIT).expect_err("size");
+        let e = cut(
+            &mut &data[..],
+            &sizes,
+            (&Digester::Plain(hash), &Gear::plain()),
+            (&whole, 1),
+            NO_LIMIT,
+        )
+        .expect_err("size");
         assert!(e.to_string().contains("changed while it was read"), "{e}");
     }
 
@@ -278,8 +472,14 @@ mod tests {
         }
         let hash = HashAlgorithm::default();
         let d = Digest::of(hash, b"");
-        let e =
-            cut(&mut Broken, &ChunkSizes::default(), hash, (&d, 0), NO_LIMIT).expect_err("broken");
+        let e = cut(
+            &mut Broken,
+            &ChunkSizes::default(),
+            (&Digester::Plain(hash), &Gear::plain()),
+            (&d, 0),
+            NO_LIMIT,
+        )
+        .expect_err("broken");
         assert!(matches!(e, Error::Io(_)), "{e}");
     }
 
@@ -297,9 +497,15 @@ mod tests {
         let hash = HashAlgorithm::default();
         let d = Digest::of(hash, b"hello");
         let mut src = Interrupted(true, b"hello");
-        let cuts = cut(&mut src, &ChunkSizes::default(), hash, (&d, 5), NO_LIMIT)
-            .expect("retried")
-            .expect("all");
+        let cuts = cut(
+            &mut src,
+            &ChunkSizes::default(),
+            (&Digester::Plain(hash), &Gear::plain()),
+            (&d, 5),
+            NO_LIMIT,
+        )
+        .expect("retried")
+        .expect("all");
         assert_eq!(cuts.len(), 1);
     }
 
