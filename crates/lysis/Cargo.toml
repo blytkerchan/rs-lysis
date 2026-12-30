@@ -19,6 +19,9 @@ zstd.workspace = true
 liblzma.workspace = true
 # Only so the build script can read the bundled xz version (DEP_LZMA_INCLUDE).
 liblzma-sys.workspace = true
+# Content-defined chunking. Pinned exactly: the manifest records its version
+# as the chunker's impl.
+fastcdc = { version = "=5.0.0", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
 # Extract walks folders relative to open handles, never through a link.

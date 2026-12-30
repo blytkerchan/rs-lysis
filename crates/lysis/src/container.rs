@@ -1519,6 +1519,13 @@ impl<W: Write + Seek> ContainerWriter<W> {
         self.state.chunking = chunking;
     }
 
+    /// The chunking parameters the manifest will record: on an append, the
+    /// chain's own until they are set.
+    #[must_use]
+    pub fn chunking(&self) -> Option<&crate::format::ChunkingParams> {
+        self.state.chunking.as_ref()
+    }
+
     /// Write a blob whose payload is read from `payload` (from its current
     /// position to its end). The payload is read twice: once for its digest,
     /// which precedes it in the record, and once to copy it. The payload

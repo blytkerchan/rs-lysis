@@ -585,6 +585,8 @@ impl Settings {
                 .limits()
                 .max_plugin_stream
                 .min(limits::MAX_PLUGIN_STREAM.default),
+            // The default chunk sizes; their settings come with step 5b.
+            chunking: None,
         }
     }
 
