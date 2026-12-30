@@ -8,8 +8,8 @@ use der::asn1::GeneralizedTime;
 use der::{Decode, Encode};
 use lysis::HashAlgorithm;
 use lysis::archive::{
-    ArchiveReader, ArchiveWriter, ChunkReport, ChunkSizes, Chunking, FileMeta, Options, Outcome,
-    Report,
+    ArchiveReader, ArchiveWriter, ChunkReport, ChunkSizes, ChunkSizesUsed, Chunking, FileMeta,
+    Options, Outcome, Report,
 };
 use lysis::codec::{CandidateSize, XzParams, ZstdParams};
 use lysis::container::{ContainerReader, ContainerWriter, TrailerInfo, read_trailer, walk_records};
@@ -2533,12 +2533,81 @@ fn append_first_chunks_prep(world: &mut LibWorld, path: String, n: usize, other:
     expr = "I append {string} holding the bytes of {string} with {int} octets inserted at {int}, with the default options"
 )]
 fn append_inserted_default(world: &mut LibWorld, path: String, other: String, n: usize, at: usize) {
-    world.archive_writer = Some(
-        ArchiveWriter::append(Cursor::new(world.archive.clone()), Options::default())
-            .expect("append"),
-    );
+    append_inserted_with(world, Options::default(), (path, other, n, at));
+}
+
+fn append_inserted_with(
+    world: &mut LibWorld,
+    opts: Options,
+    (path, other, n, at): (String, String, usize, usize),
+) {
+    world.archive_writer =
+        Some(ArchiveWriter::append(Cursor::new(world.archive.clone()), opts).expect("append"));
     add_inserted(world, path, other, n, at);
     finish_new(world);
+}
+
+#[when(
+    expr = "I append {string} holding the bytes of {string} with {int} octets inserted at {int}, chunking files of at least {int} octets into chunks of {int} to {int} octets, {int} on average"
+)]
+#[allow(clippy::too_many_arguments)]
+fn append_inserted_sizes(
+    world: &mut LibWorld,
+    path: String,
+    other: String,
+    n: usize,
+    at: usize,
+    threshold: u64,
+    min: u64,
+    max: u64,
+    avg: u64,
+) {
+    let opts = chunking_options(threshold, min, max, avg);
+    append_inserted_with(world, opts, (path, other, n, at));
+}
+
+#[when(
+    expr = "I append {string} holding the bytes of {string} with {int} octets inserted at {int}, with chunking off"
+)]
+fn append_inserted_off(world: &mut LibWorld, path: String, other: String, n: usize, at: usize) {
+    let opts = Options {
+        chunking: Some(Chunking::Off),
+        ..Options::default()
+    };
+    append_inserted_with(world, opts, (path, other, n, at));
+}
+
+#[then(
+    expr = "the report says the append adopted a threshold of {int} and chunks of {int}, {int} and {int} octets"
+)]
+fn adopted_sizes(world: &mut LibWorld, threshold: u64, min: u64, avg: u64, max: u64) {
+    let want = ChunkSizes {
+        threshold,
+        min,
+        avg,
+        max,
+    };
+    let report = world.report.as_ref().expect("report");
+    assert_eq!(report.chunk_sizes, Some(ChunkSizesUsed::Adopted(want)));
+}
+
+#[then(
+    expr = "the report says new chunks won't line up with the archive's, cut at {int}, {int} and {int} octets"
+)]
+fn sizes_changed(world: &mut LibWorld, min: u64, avg: u64, max: u64) {
+    let report = world.report.as_ref().expect("report");
+    let Some(ChunkSizesUsed::Changed { recorded, .. }) = &report.chunk_sizes else {
+        panic!("{:?}", report.chunk_sizes);
+    };
+    assert_eq!(
+        (recorded.min_size, recorded.avg_size, recorded.max_size),
+        (min, avg, max)
+    );
+}
+
+#[then("the report says nothing about the chunk sizes")]
+fn sizes_unchanged(world: &mut LibWorld) {
+    assert_eq!(world.report.as_ref().expect("report").chunk_sizes, None);
 }
 
 #[then(expr = "the content of {string} has {int} part(s)")]
