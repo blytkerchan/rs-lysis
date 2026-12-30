@@ -4,7 +4,9 @@ Lysis is a Rust archiver: a library crate (`crates/lysis`) with a thin CLI
 (`crates/lysis-cli`). `docs/design.md` is the specification, including the
 ASN.1 module of the on-disk format. Read the parts a change touches before
 writing code. `CONTRIBUTING.md` has the general rules; this file adds what a
-Claude Code session must do.
+Claude Code session must do. `.github/copilot-instructions.md` is a copy of
+it, so GitHub Copilot follows the same rules: change both together, and CI
+checks that they match.
 
 ## Unsafe code
 
@@ -23,6 +25,14 @@ The workspace forbids `unsafe`, except in these named crates:
 
 Keep it there, small, with a `// SAFETY:` comment on every block, and don't
 add `unsafe` anywhere else.
+
+## Hand-written DER
+
+Where `der` and `der_derive` can't express what the format needs
+(context-tagged DEFAULT fields, EXPLICIT choices, ENUMERATED values,
+lengths past `der`'s limits, element-by-element reading), use the helpers
+in `crates/lysis-der`, and add any new one there with its tests. Don't
+write tag, length or framing code anywhere else.
 
 ## The preflate plugin
 

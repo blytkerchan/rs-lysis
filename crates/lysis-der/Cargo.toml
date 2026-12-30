@@ -1,0 +1,15 @@
+[package]
+name = "lysis-der"
+description = "The DER that Lysis writes by hand, on top of the der crate: context-tagged DEFAULT fields, EXPLICIT choices, ENUMERATED values, and lengths and record framing past what der handles."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+der.workspace = true
+
+[lints]
+workspace = true

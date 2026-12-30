@@ -9,6 +9,7 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+lysis-der.workspace = true
 der.workspace = true
 lysis-plugin.workspace = true
 crc32fast.workspace = true

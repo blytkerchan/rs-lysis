@@ -79,6 +79,15 @@ impl From<std::io::Error> for Error {
     }
 }
 
+impl From<lysis_der::FramingError> for Error {
+    fn from(e: lysis_der::FramingError) -> Self {
+        match e {
+            lysis_der::FramingError::Io(e) => Self::Io(e),
+            lysis_der::FramingError::Malformed(m) => Self::Format(format!("a record has {m}")),
+        }
+    }
+}
+
 impl From<der::Error> for Error {
     fn from(e: der::Error) -> Self {
         Self::Der(e)

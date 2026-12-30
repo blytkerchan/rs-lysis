@@ -507,6 +507,7 @@ dependencies = [
  "hmac",
  "liblzma",
  "liblzma-sys",
+ "lysis-der",
  "rustix",
  "sha2",
  "sha3",
@@ -518,12 +519,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "lysis-der"
+version = "0.0.0"
+dependencies = [
+ "der",
+]
+
+[[package]]
 name = "lysis-fuzz"
 version = "0.0.0"
 dependencies = [
  "der",
  "libfuzzer-sys",
  "lysis",
+ "lysis-der",
  "lysis-plugin",
  "lysis-preflate",
  "lysis-testkit",
@@ -535,6 +544,7 @@ name = "lysis-plugin"
 version = "0.0.0"
 dependencies = [
  "der",
+ "lysis-der",
  "lysis-spawn",
  "lysis-trust",
  "rustix",
@@ -548,6 +558,7 @@ dependencies = [
  "cabac",
  "crc32fast",
  "der",
+ "lysis-der",
  "lysis-plugin",
  "preflate-rs",
 ]
@@ -582,6 +593,7 @@ name = "lysis-trust"
 version = "0.0.0"
 dependencies = [
  "der",
+ "lysis-der",
  "ml-dsa",
  "sha2",
  "sha3",

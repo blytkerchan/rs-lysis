@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/lysis", "crates/lysis-plugin", "crates/lysis-trust", "crates/lysis-testkit", "crates/lysis-cli", "crates/lysis-winacl", "crates/lysis-spawn", "crates/lysis-preflate", "crates/coverage-gate"]
+members = ["crates/lysis", "crates/lysis-der", "crates/lysis-plugin", "crates/lysis-trust", "crates/lysis-testkit", "crates/lysis-cli", "crates/lysis-winacl", "crates/lysis-spawn", "crates/lysis-preflate", "crates/coverage-gate"]
 exclude = ["fuzz"]
 
 [workspace.package]
@@ -14,6 +14,7 @@ publish = false
 
 [workspace.dependencies]
 lysis = { path = "crates/lysis" }
+lysis-der = { path = "crates/lysis-der" }
 lysis-winacl = { path = "crates/lysis-winacl" }
 lysis-plugin = { path = "crates/lysis-plugin" }
 lysis-spawn = { path = "crates/lysis-spawn" }

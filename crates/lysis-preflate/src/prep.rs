@@ -159,23 +159,8 @@ pub fn undo(params: &[u8], data: &[u8], output_size: u64) -> Result<Vec<u8>, Str
 
 /// One DER TLV at the start of `d`: its tag, its value and what follows.
 fn tlv(d: &[u8]) -> Option<(u8, &[u8], &[u8])> {
-    let (&tag, rest) = d.split_first()?;
-    let (&first, rest) = rest.split_first()?;
-    let (len, rest) = if first < 0x80 {
-        (usize::from(first), rest)
-    } else {
-        let n = usize::from(first & 0x7f);
-        if n == 0 || n > 8 {
-            return None;
-        }
-        let (bytes, rest) = rest.split_at_checked(n)?;
-        let len = bytes.iter().try_fold(0usize, |a, &b| {
-            a.checked_mul(256)?.checked_add(usize::from(b))
-        })?;
-        (len, rest)
-    };
-    let (value, rest) = rest.split_at_checked(len)?;
-    Some((tag, value, rest))
+    let (t, rest) = lysis_der::read_tlv(d, 8).ok()?;
+    Some((t.tag, t.value, rest))
 }
 
 /// How many elements a run of TLVs holds.
@@ -384,6 +369,15 @@ mod tests {
         let huge = [0x30, 0x88, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
         assert_eq!(count_parts(&huge), None);
         assert_eq!(elements(&[4, 5]), None, "an element cut short");
+        // DER only: a length in its shortest form and a low tag number.
+        assert_eq!(
+            count_parts(&[0x30, 0x81, 0x03, 2, 1, 1]),
+            None,
+            "not minimal"
+        );
+        assert_eq!(elements(&[0x04, 0x81, 0x01, 0]), None, "not minimal");
+        assert_eq!(elements(&[0x3f, 0x01, 0]), None, "a high-tag-number tag");
+        assert_eq!(elements(&[0x04, 0x01, 0]), Some(1));
     }
 
     #[test]

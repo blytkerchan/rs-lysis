@@ -1,8 +1,9 @@
 //! The DER types of a signed plugin manifest (`docs/design.md`, the ASN.1
 //! module `Lysis-Format-1`, which uses explicit tags).
 
-use der::asn1::{Any, ContextSpecific, ObjectIdentifier, OctetString};
-use der::{Decode, Encode, Reader, Sequence, Tag, TagMode, TagNumber, Writer};
+use der::asn1::{Any, ObjectIdentifier, OctetString};
+use der::{Decode, Encode, Reader, Sequence, Writer};
+use lysis_der::{choice_number, decode_explicit, explicit};
 
 /// `AlgorithmIdentifier`, RFC 5280 section 4.1.1.2.
 #[derive(Clone, Debug, Eq, PartialEq, Sequence)]
@@ -35,15 +36,10 @@ pub enum PluginArc {
 }
 
 impl PluginArc {
-    fn tagged(&self) -> ContextSpecific<ObjectIdentifier> {
-        let (n, id) = match self {
+    fn parts(&self) -> (u32, &ObjectIdentifier) {
+        match self {
             Self::Exact(id) => (0, id),
             Self::Subtree(id) => (1, id),
-        };
-        ContextSpecific {
-            tag_number: TagNumber(n),
-            tag_mode: TagMode::Explicit,
-            value: *id,
         }
     }
 }
@@ -52,30 +48,23 @@ impl<'a> Decode<'a> for PluginArc {
     type Error = der::Error;
 
     fn decode<R: Reader<'a>>(reader: &mut R) -> der::Result<Self> {
-        let tag = Tag::peek(reader)?;
-        let n = match tag {
-            Tag::ContextSpecific {
-                constructed: true,
-                number,
-            } if number.value() <= 1 => number,
-            _ => return Err(tag.unexpected_error(None).into()),
-        };
-        let t = ContextSpecific::<ObjectIdentifier>::decode(reader)?;
-        Ok(if n.value() == 0 {
-            Self::Exact(t.value)
+        Ok(if choice_number(reader, &[0, 1])? == 0 {
+            Self::Exact(decode_explicit(reader)?)
         } else {
-            Self::Subtree(t.value)
+            Self::Subtree(decode_explicit(reader)?)
         })
     }
 }
 
 impl Encode for PluginArc {
     fn encoded_len(&self) -> der::Result<der::Length> {
-        self.tagged().encoded_len()
+        let (n, id) = self.parts();
+        explicit(n, id).encoded_len()
     }
 
     fn encode(&self, writer: &mut impl Writer) -> der::Result<()> {
-        self.tagged().encode(writer)
+        let (n, id) = self.parts();
+        explicit(n, id).encode(writer)
     }
 }
 
