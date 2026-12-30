@@ -198,9 +198,15 @@ fn dispatch(command: Command, env: &dyn Env, out: &mut dyn Write, err: &mut dyn 
         } => {
             let s = resolve(&settings)?;
             let passwords = crypt::passwords(password.password, &password.password_file, true, env)
-                .map_err(usage)?;
+                .map_err(password_stop)?;
             let mut opts = s.options();
-            if !passwords.is_empty() {
+            if passwords.is_empty() {
+                if let Some(flag) = settings.crypt.writer_flag() {
+                    return Err(usage(format!(
+                        "{flag} sets how a password encrypts the archive; give --password or --password-file too"
+                    )));
+                }
+            } else {
                 opts.encryption = Some(s.crypt.encryption(&passwords).map_err(usage)?);
             }
             create(&s, opts, &output, &directory, &paths, out, err)
@@ -237,6 +243,15 @@ fn dispatch(command: Command, env: &dyn Env, out: &mut dyn Write, err: &mut dyn 
     }
 }
 
+/// A problem with the passwords given is a usage error; a terminal that
+/// couldn't be read is a failure.
+fn password_stop(e: crypt::PasswordError) -> Stop {
+    match e {
+        crypt::PasswordError::Usage(m) => usage(m),
+        crypt::PasswordError::Io(m) => failed(m),
+    }
+}
+
 /// How the readers open an archive with the passwords `p` gives.
 fn decryption(s: &Settings, p: &ReadPasswordArgs, env: &dyn Env) -> Result<Decryption, Stop> {
     if p.slot.is_some() && !p.password && p.password_file.is_empty() {
@@ -244,7 +259,8 @@ fn decryption(s: &Settings, p: &ReadPasswordArgs, env: &dyn Env) -> Result<Decry
             "--slot picks the slot a password is tried on; give --password or --password-file too",
         ));
     }
-    let passwords = crypt::passwords(p.password, &p.password_file, false, env).map_err(usage)?;
+    let passwords =
+        crypt::passwords(p.password, &p.password_file, false, env).map_err(password_stop)?;
     let slot = p.slot.map(|n| usize::try_from(n).unwrap_or(usize::MAX));
     Ok(s.crypt.decryption(passwords, slot))
 }
@@ -451,12 +467,13 @@ fn open(
         // Only a note: the open itself checks everything, so it reports
         // any other problem.
         match lysis::container::slot_costs(&mut file, &s.limits(), dec.slot) {
-            Ok(Some(costs)) => {
+            // Slots the limits refuse aren't tried, so the open says why.
+            Ok(Some(costs)) if crypt::within(&costs, &dec.limits) => {
                 writeln!(err, "lysis: note: {}", crypt::memory_note(&costs, dec.slot))
                     .map_err(failed)?;
             }
             Err(lysis::Error::Usage(m)) => return Err(usage(format!("{shown}: {m}"))),
-            Ok(None) | Err(_) => {}
+            Ok(_) | Err(_) => {}
         }
     }
     let mut r = ArchiveReader::open_with(file, s.limits(), dec)
@@ -953,8 +970,11 @@ mod tests {
         assert_eq!(code, USAGE, "{err}");
         assert!(err.contains("empty"), "{err}");
         let (code, _, err) = lysis_typing(&create, &["pw"]);
-        assert_eq!(code, USAGE, "{err}");
+        assert_eq!(code, FAILED, "{err}");
         assert!(err.contains("the terminal closed"), "{err}");
+        let (code, _, err) = lysis_typing(&create, &["p\u{fffd}w"]);
+        assert_eq!(code, USAGE, "{err}");
+        assert!(err.contains("isn't valid UTF-8"), "{err}");
         let (code, stdout, err) = lysis_typing(&create, &["pw", "pw"]);
         assert_eq!(code, 0, "{err}");
         assert!(stdout.contains("encrypted with 1 password\n"), "{stdout}");
@@ -992,9 +1012,9 @@ mod tests {
             "--argon2-profile",
             "owasp-12mib",
             "--argon2-memory",
-            "10MiB",
+            "16MiB",
             "--argon2-iterations",
-            "2",
+            "3",
             "--argon2-parallelism",
             "2",
             "--aead",
@@ -1021,7 +1041,23 @@ mod tests {
             &archive,
         ]);
         assert_eq!(code, 0, "{err}");
-        assert!(err.contains("slot 2 needs 10 MiB"), "{err}");
+        assert!(err.contains("slot 2 needs 16 MiB"), "{err}");
+        // A slot past the limits gets no memory note: the open names the
+        // limit instead.
+        let (code, _, err) = lysis(&[
+            "verify",
+            "--no-config",
+            "--argon2-max-iterations",
+            "2",
+            "--password-file",
+            &files[1],
+            &archive,
+        ]);
+        assert_eq!(code, FAILED, "{err}");
+        assert!(
+            err.contains("argon2-max-iterations") && !err.contains("needs"),
+            "{err}"
+        );
         let (code, _, err) = lysis(&["verify", "--no-config", "--slot", "2", &archive]);
         assert_eq!(code, USAGE, "{err}");
         assert!(err.contains("--slot picks"), "{err}");
@@ -1031,9 +1067,9 @@ mod tests {
             "--aead",
             "aes-256-gcm-siv",
             "--argon2-memory",
-            "10MiB",
+            "16MiB",
             "--argon2-iterations",
-            "2",
+            "3",
             "--argon2-parallelism",
             "2",
             "--argon2-max-iterations",
@@ -1042,8 +1078,8 @@ mod tests {
         assert_eq!(code, 0);
         for want in [
             "aead: aes-256-gcm-siv (command line)",
-            "argon2-memory: 10MiB (command line)",
-            "argon2-iterations: 2 (command line)",
+            "argon2-memory: 16MiB (command line)",
+            "argon2-iterations: 3 (command line)",
             "argon2-parallelism: 2 (command line)",
             "argon2-max-iterations: 8 (command line)",
         ] {
@@ -1057,6 +1093,49 @@ mod tests {
         let (code, _, err) = lysis(&["config", "--no-config", "--argon2-budget", "1GiB"]);
         assert_eq!(code, USAGE, "{err}");
         assert!(err.contains("argon2-budget"), "{err}");
+        for (args, why) in [
+            (&["--argon2-memory", "1500"][..], "whole number of KiB"),
+            (
+                &["--argon2-iterations", "0"][..],
+                "iterations must be at least 1",
+            ),
+            (
+                &["--argon2-memory", "8KiB", "--argon2-parallelism", "1"][..],
+                "weaker than every built-in profile",
+            ),
+            (&["--segment-size", "0"][..], "segment-size is 0"),
+        ] {
+            let mut v = vec!["config", "--no-config"];
+            v.extend(args);
+            let (code, _, err) = lysis(&v);
+            assert_eq!(code, USAGE, "{err}");
+            assert!(err.contains(why) && !err.contains("not a valid"), "{err}");
+        }
+        let (code, _, err) = lysis(&fast(&[
+            "create",
+            "--no-config",
+            "--argon2-profile",
+            "owasp-12mib",
+            "-o",
+            &archive,
+            "-C",
+            &base,
+            "in",
+        ]));
+        assert_eq!(code, USAGE, "{err}");
+        assert!(
+            err.contains("--argon2-profile sets how a password"),
+            "{err}"
+        );
+        let many: Vec<String> = (0..17)
+            .flat_map(|_| ["--password-file".to_owned(), files[0].clone()])
+            .collect();
+        let mut v = vec!["list", "--no-config"];
+        v.extend(many.iter().map(String::as_str));
+        v.push(&archive);
+        let (code, _, err) = lysis(&v);
+        assert_eq!(code, USAGE, "{err}");
+        assert!(err.contains("at most 16"), "{err}");
         let (code, _, err) = lysis(&["config", "--no-config", "--argon2-profile", "fast"]);
         assert_eq!(code, USAGE, "{err}");
         assert!(err.contains("owasp-12mib"), "{err}");
@@ -1080,8 +1159,8 @@ mod tests {
             "slot 3 needs 1 KiB of memory"
         );
         assert_eq!(
-            crypt::memory_note(&[], None),
-            "the 0 password slots need up to 0 bytes of memory"
+            crypt::memory_note(&[cost(1, 0)], None),
+            "the password slot needs 0 bytes of memory"
         );
     }
 
@@ -1109,7 +1188,26 @@ mod tests {
         let big = "x".repeat(usize::try_from(crypt::MAX_PASSWORD_FILE).expect("small") + 1);
         fs::write(&f, big).expect("write");
         let e = crypt::password_file(&f).expect_err("big");
+        assert!(e.contains("longer than"), "{e}");
+        let longest = "x".repeat(usize::try_from(crypt::MAX_PASSWORD_FILE).expect("small"));
+        fs::write(&f, format!("{longest}\r\n")).expect("write");
+        assert_eq!(
+            crypt::password_file(&f).expect("longest").len(),
+            longest.len()
+        );
+        fs::write(&f, format!("{longest}xxx")).expect("write");
+        let e = crypt::password_file(&f).expect_err("over the read");
         assert!(e.contains("more than"), "{e}");
+        for (text, why) in [
+            (&b"\xEF\xBB\xBFpw\n"[..], "byte order mark"),
+            (b"\xFF\xFEp\0w\0", "byte order mark"),
+            (b"p\0w", "isn't UTF-8"),
+            (b"p\xC3w", "isn't UTF-8"),
+        ] {
+            fs::write(&f, text).expect("write");
+            let e = crypt::password_file(&f).expect_err(why);
+            assert!(e.contains(why), "{e}");
+        }
     }
 
     #[test]

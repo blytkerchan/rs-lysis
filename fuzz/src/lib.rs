@@ -548,6 +548,15 @@ fn fuzz_decryption() -> lysis::crypt::Decryption {
 /// reads to its end passed its tags, and then it extracts as [`extract`]
 /// says.
 pub fn encrypted_archive(data: &[u8]) {
+    // The costs a reader reports before it derives anything: never a
+    // panic, and every slot named is one the epoch has.
+    for chosen in [None, Some(1), Some(2)] {
+        if let Ok(Some(costs)) =
+            lysis::container::slot_costs(Cursor::new(data), &fuzz_limits(), chosen)
+        {
+            assert!(chosen.is_none_or(|n| costs.iter().all(|c| c.slot == n)));
+        }
+    }
     let dec = fuzz_decryption();
     if let Ok(mut r) = ContainerReader::open_decrypting(Cursor::new(data), &fuzz_limits(), &dec)
         && let Some(k) = r.digester().cloned()

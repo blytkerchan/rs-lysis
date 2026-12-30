@@ -939,9 +939,10 @@ fn candidates<'a>(
     if let Some(n) = chosen
         && !(1..=epoch.slots.len()).contains(&n)
     {
+        let k = epoch.slots.len();
+        let plural = if k == 1 { "" } else { "s" };
         return Err(Error::Usage(format!(
-            "there is no slot {n}: the archive has {} slots, counting from 1",
-            epoch.slots.len()
+            "there is no slot {n}: the archive has {k} slot{plural}, counting from 1"
         )));
     }
     let mut out = Vec::new();

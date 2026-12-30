@@ -595,7 +595,7 @@ impl Settings {
         {
             s.plugins
                 .apply_file(file.plugins(), &cp.path, cp.trusted, DEV_BUILD)?;
-            s.crypt.apply_file(file.crypt(), &cp.path)?;
+            s.crypt.apply_file(file.crypt(), &cp.path, cp.trusted)?;
             s.apply_file(file, &cp.path)?;
             s.file = Some(cp.path);
         }
@@ -1106,15 +1106,18 @@ mod tests {
         let env = env_with_home(home.path());
         config(
             home.path(),
-            "argon2-profile: owasp-46mib\nargon2-memory: 8MiB\nargon2-iterations: 2\nargon2-parallelism: 2\naead: aes-256-gcm-siv\nsegment-size: 64KiB\nargon2-max-memory: 3GiB\nargon2-max-iterations: 8\nargon2-max-parallelism: 16\nargon2-budget: 32GiB\n",
+            "argon2-profile: owasp-46mib\nargon2-memory: 16MiB\nargon2-iterations: 3\nargon2-parallelism: 2\naead: aes-256-gcm-siv\nsegment-size: 64KiB\nargon2-max-memory: 3GiB\nargon2-max-iterations: 8\nargon2-max-parallelism: 16\nargon2-budget: 32GiB\n",
         );
         let s = Settings::resolve(&SettingArgs::default(), &env).expect("file");
         let c = &s.crypt;
         assert_eq!(c.profile.value, Argon2Profile::Owasp46Mib);
-        assert_eq!(c.memory.value, Some(8 << 20));
+        assert_eq!(c.memory.value, Some(16 << 20));
         assert_eq!(c.segment_size.value, 64 << 10);
         let p = c.params([1; 32]);
-        assert_eq!((p.memory_kib, p.iterations, p.parallelism), (8 << 10, 2, 2));
+        assert_eq!(
+            (p.memory_kib, p.iterations, p.parallelism),
+            (16 << 10, 3, 2)
+        );
         let l = c.password_limits();
         assert_eq!(
             (l.max_memory_kib, l.max_iterations, l.max_parallelism),
@@ -1127,6 +1130,20 @@ mod tests {
             "{:?}",
             s.lines()
         );
+        // A file LYSIS_CONFIG chose may lower a limit, but not set a cost.
+        let other = home.path().join("other.yml");
+        fs::write(&other, "argon2-iterations: 4\n").expect("write");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&other, fs::Permissions::from_mode(0o600)).expect("chmod");
+        }
+        let mut chosen = env_with_home(home.path());
+        chosen.vars.insert("LYSIS_CONFIG", other.clone().into());
+        let e = Settings::resolve(&SettingArgs::default(), &chosen).expect_err("untrusted");
+        assert!(e.contains("argon2-iterations sets how hard"), "{e}");
+        fs::write(&other, "argon2-max-iterations: 4\n").expect("write");
+        Settings::resolve(&SettingArgs::default(), &chosen).expect("a limit");
         config(home.path(), "argon2-max-iterations: 17\n");
         let e = Settings::resolve(&SettingArgs::default(), &env).expect_err("raise");
         assert!(e.contains("argon2-max-iterations is 17"), "{e}");

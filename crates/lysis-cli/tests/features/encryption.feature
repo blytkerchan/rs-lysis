@@ -97,11 +97,11 @@ Feature: Password-encrypted archives on the command line
     And "out.lys" doesn't exist
 
   Scenario: The Argon2id parameters override the profile
-    When I run lysis with "create --no-config --argon2-profile owasp-12mib --argon2-iterations 2 --argon2-memory 8MiB --password-file pw.txt -o out.lys in"
+    When I run lysis with "create --no-config --argon2-profile owasp-12mib --argon2-iterations 4 --argon2-memory 10MiB --password-file pw.txt -o out.lys in"
     Then it succeeds
     When I run lysis with "list --no-config --password-file pw.txt out.lys"
     Then it succeeds
-    And the error output mentions "the password slot needs 8 MiB of memory"
+    And the error output mentions "the password slot needs 10 MiB of memory"
 
   Scenario: Only one AEAD is supported for now
     When I run lysis with "create --no-config --aead chacha20-poly1305 --password-file pw.txt -o out.lys in"

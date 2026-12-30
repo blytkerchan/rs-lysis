@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use clap::Args;
 use lysis::crypt::{
     Aead, Argon2Profile, Argon2idParams, Decryption, Encryption, PasswordLimits, PasswordSpec,
-    SEGMENT_DEFAULT, SlotCost, random_salt,
+    SEGMENT_DEFAULT, SEGMENT_MAX, SEGMENT_MIN, SlotCost, random_salt,
 };
 use lysis::limits::{self, LimitSpec};
 use zeroize::Zeroizing;
@@ -19,9 +19,13 @@ use zeroize::Zeroizing;
 use crate::settings::{Env, Setting, Source};
 use crate::values::show_size;
 
-/// The most a password file may hold. It is a fixed cap, not a setting, as
-/// the config file's is: it guards reading the file that holds a secret.
+/// The longest password a file may hold, not counting its last line break.
+/// It is a fixed cap, not a setting, as the config file's is: it guards
+/// reading the file that holds a secret.
 pub const MAX_PASSWORD_FILE: u64 = 4096;
+
+/// The most passwords one run takes, as an epoch holds at most 16 slots.
+pub const MAX_PASSWORDS: usize = 16;
 
 /// The password flags of `create`.
 #[derive(Args, Clone, Debug, Default)]
@@ -91,6 +95,21 @@ pub struct CryptArgs {
 }
 
 impl CryptArgs {
+    /// The flag that sets how a new archive is encrypted, if any is given.
+    #[must_use]
+    pub fn writer_flag(&self) -> Option<&'static str> {
+        [
+            (self.argon2_profile.is_some(), "--argon2-profile"),
+            (self.argon2_memory.is_some(), "--argon2-memory"),
+            (self.argon2_iterations.is_some(), "--argon2-iterations"),
+            (self.argon2_parallelism.is_some(), "--argon2-parallelism"),
+            (self.aead.is_some(), "--aead"),
+            (self.segment_size.is_some(), "--segment-size"),
+        ]
+        .into_iter()
+        .find_map(|(set, name)| set.then_some(name))
+    }
+
     const fn limits(&self) -> [Option<u64>; limits::PASSWORD_COUNT] {
         [
             self.argon2_max_memory,
@@ -185,11 +204,26 @@ impl Default for CryptSettings {
 
 impl CryptSettings {
     /// Take the config file's keys at `path`. A password limit can only be
-    /// lowered here.
+    /// lowered here, and the Argon2id costs, which say how hard a new
+    /// archive's password is to guess, come only from a `trusted` file:
+    /// the default one, or one `--config` names.
     ///
     /// # Errors
-    /// A message for a limit the file raises.
-    pub fn apply_file(&mut self, f: CryptFile, path: &Path) -> Result<(), String> {
+    /// A message for a limit the file raises, or a cost an untrusted file
+    /// sets.
+    pub fn apply_file(&mut self, f: CryptFile, path: &Path, trusted: bool) -> Result<(), String> {
+        let costs = [
+            (f.profile.is_some(), "argon2-profile"),
+            (f.memory.is_some(), "argon2-memory"),
+            (f.iterations.is_some(), "argon2-iterations"),
+            (f.parallelism.is_some(), "argon2-parallelism"),
+        ];
+        if let (false, Some((_, key))) = (trusted, costs.iter().find(|(set, _)| *set)) {
+            return Err(format!(
+                "{}: {key} sets how hard a new archive's password is to guess, so only the default config file or one --config names may set it",
+                path.display()
+            ));
+        }
         for ((spec, value), setting) in limits::PASSWORD_ALL.iter().zip(f.limits).zip(&self.limits)
         {
             if let Some(v) = value.filter(|v| *v > setting.value) {
@@ -230,7 +264,44 @@ impl CryptSettings {
     pub fn check(&self) -> Result<(), String> {
         self.password_limits()
             .check_range()
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        if let Some(m) = self.memory.value.filter(|m| m % 1024 != 0) {
+            return Err(format!(
+                "argon2-memory is {m} octets; it must be a whole number of KiB"
+            ));
+        }
+        let p = self.params([0; 32]);
+        p.check().map_err(|e| match e {
+            lysis::Error::Format(m) => m,
+            e => e.to_string(),
+        })?;
+        // Never weaker than every built-in profile, which the profiles'
+        // own costs set rather than a number of its own.
+        let (weakest, floor) = Argon2Profile::ALL
+            .iter()
+            .map(|pr| {
+                let (m, i, _) = pr.costs();
+                (pr.name(), m.saturating_mul(i))
+            })
+            .min_by_key(|(_, cost)| *cost)
+            .unwrap_or(("", 0));
+        let cost = p.memory_kib.saturating_mul(p.iterations);
+        if cost < floor {
+            return Err(format!(
+                "the Argon2id costs ({} KiB, {} passes) are weaker than every built-in profile; the weakest is {weakest}, at {} KiB-passes",
+                p.memory_kib, p.iterations, floor
+            ));
+        }
+        let seg = self.segment_size.value;
+        if !(SEGMENT_MIN..=SEGMENT_MAX).contains(&seg) {
+            return Err(format!(
+                "segment-size is {}, but it must be {} to {}",
+                show_size(seg),
+                show_size(SEGMENT_MIN),
+                show_size(SEGMENT_MAX)
+            ));
+        }
+        Ok(())
     }
 
     /// The limits every password slot is held to.
@@ -245,6 +316,7 @@ impl CryptSettings {
     pub fn params(&self, salt: [u8; 32]) -> Argon2idParams {
         let mut p = self.profile.value.params(salt);
         if let Some(m) = self.memory.value {
+            // A whole number of KiB, as `check` holds it to.
             p.memory_kib = m / 1024;
         }
         if let Some(i) = self.iterations.value {
@@ -370,35 +442,58 @@ pub fn passwords(
     files: &[PathBuf],
     confirm: bool,
     env: &dyn Env,
-) -> Result<Vec<Zeroizing<Vec<u8>>>, String> {
+) -> Result<Vec<Zeroizing<Vec<u8>>>, PasswordError> {
+    let count = files.len() + usize::from(password);
+    if count > MAX_PASSWORDS {
+        return Err(PasswordError::Usage(format!(
+            "{count} passwords given; an archive takes at most {MAX_PASSWORDS}"
+        )));
+    }
     let mut out = Vec::new();
     if password {
-        let none = || {
-            "--password reads the password from a terminal, and there is none; use --password-file"
-                .to_owned()
-        };
-        let first = env
-            .read_password("Password: ")
-            .map_err(|e| format!("reading the password: {e}"))?
-            .ok_or_else(none)?;
+        let first = typed(env, "Password: ")?;
         if first.is_empty() {
-            return Err("the password is empty".into());
+            return Err(PasswordError::Usage("the password is empty".into()));
         }
-        if confirm {
-            let again = env
-                .read_password("The same password again: ")
-                .map_err(|e| format!("reading the password: {e}"))?
-                .ok_or_else(none)?;
-            if again != first {
-                return Err("the two passwords don't match".into());
-            }
+        // A terminal that isn't set to UTF-8 gives octets the reader
+        // replaces, so two different passwords could read the same.
+        if first.contains(char::REPLACEMENT_CHARACTER) {
+            return Err(PasswordError::Usage(
+                "the password isn't valid UTF-8; set the terminal to UTF-8, or use --password-file"
+                    .into(),
+            ));
+        }
+        if confirm && *typed(env, "The same password again: ")? != *first {
+            return Err(PasswordError::Usage("the two passwords don't match".into()));
         }
         out.push(Zeroizing::new(first.as_bytes().to_vec()));
     }
     for f in files {
-        out.push(password_file(f)?);
+        out.push(password_file(f).map_err(PasswordError::Usage)?);
     }
     Ok(out)
+}
+
+/// Why the passwords couldn't be had: a problem with what was given, or a
+/// terminal that couldn't be read.
+#[derive(Debug, Eq, PartialEq)]
+pub enum PasswordError {
+    /// The flags or the files given.
+    Usage(String),
+    /// The terminal.
+    Io(String),
+}
+
+/// A password typed at the terminal after `prompt`.
+fn typed(env: &dyn Env, prompt: &str) -> Result<Zeroizing<String>, PasswordError> {
+    env.read_password(prompt)
+        .map_err(|e| PasswordError::Io(format!("reading the password: {e}")))?
+        .ok_or_else(|| {
+            PasswordError::Usage(
+                "--password reads the password from a terminal, and there is none; use --password-file"
+                    .into(),
+            )
+        })
 }
 
 /// The password in the file at `path`: checked as the config file is, and
@@ -407,16 +502,49 @@ pub fn passwords(
 /// # Errors
 /// A message naming the file.
 pub fn password_file(path: &Path) -> Result<Zeroizing<Vec<u8>>, String> {
-    let mut data = crate::perm::read_secret(path, MAX_PASSWORD_FILE)?;
-    for end in *b"\n\r" {
-        if data.last() == Some(&end) {
-            data.pop();
-        }
+    let shown = path.display();
+    // Room for the longest password and a CR LF after it.
+    let mut data = crate::perm::read_secret(path, MAX_PASSWORD_FILE + 2)?;
+    if data.ends_with(b"\r\n") {
+        let keep = data.len() - 2;
+        data.truncate(keep);
+    } else if data.ends_with(b"\n") {
+        data.pop();
+    }
+    if data.len() as u64 > MAX_PASSWORD_FILE {
+        return Err(format!(
+            "{shown}: the password is longer than {MAX_PASSWORD_FILE} bytes"
+        ));
+    }
+    // What the terminal can type, so a file and --password agree: UTF-8,
+    // with no byte order mark (some editors and shells write one) and no
+    // NUL (as UTF-16 has).
+    if [&b"\xEF\xBB\xBF"[..], b"\xFF\xFE", b"\xFE\xFF"]
+        .iter()
+        .any(|bom| data.starts_with(bom))
+    {
+        return Err(format!(
+            "{shown}: it starts with a byte order mark; save it as UTF-8 without one"
+        ));
+    }
+    if data.contains(&0) || std::str::from_utf8(&data).is_err() {
+        return Err(format!(
+            "{shown}: it isn't UTF-8 text; save the password as UTF-8"
+        ));
     }
     if data.is_empty() {
-        return Err(format!("{}: it holds no password", path.display()));
+        return Err(format!("{shown}: it holds no password"));
     }
     Ok(data)
+}
+
+/// Whether every one of `costs` passes `limits`, so the open will try them.
+#[must_use]
+pub fn within(costs: &[SlotCost], limits: &PasswordLimits) -> bool {
+    let mut spent = 0;
+    costs
+        .iter()
+        .all(|c| limits.check(&c.params, &mut spent).is_ok())
 }
 
 /// A size in a sentence: `12 MiB`, where the config file writes `12MiB`.
@@ -445,7 +573,7 @@ pub fn memory_note(costs: &[SlotCost], chosen: Option<usize>) -> String {
         .saturating_mul(1024);
     match (chosen, costs.len()) {
         (Some(n), _) => format!("slot {n} needs {} of memory", spoken_size(most)),
-        (None, 1) => format!("the password slot needs {} of memory", spoken_size(most)),
+        (None, 0 | 1) => format!("the password slot needs {} of memory", spoken_size(most)),
         (None, k) => format!(
             "the {k} password slots need up to {} of memory",
             spoken_size(most)

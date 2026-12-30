@@ -656,9 +656,10 @@ fn peek_slot_costs(
     chosen: Option<usize>,
 ) -> Result<Option<Vec<crate::crypt::SlotCost>>> {
     limits.check()?;
+    let end = inner.seek(SeekFrom::End(0))?;
     let (hhdr, hlen) = read_record_head_at(inner, 0, RecordKind::ArchiveHeader)?;
-    if hlen > limits.max_header {
-        return format_err("the header record is too large");
+    if hlen > limits.max_header || hhdr + hlen > end {
+        return format_err("the header record is too large or runs past the end");
     }
     let header_end = hhdr + hlen;
     let trailer = read_trailer_dyn(inner)?;
@@ -672,7 +673,12 @@ fn peek_slot_costs(
     if tag[0] != RecordKind::SealedManifest.tag_byte() {
         return Ok(None);
     }
-    let (_, mlen) = read_record_head_at(inner, offset, RecordKind::SealedManifest)?;
+    // Framed as the open frames it, before its length is trusted: the
+    // record ends where the trailer starts, inside the file.
+    let (mhdr, mlen) = read_record_head_at(inner, offset, RecordKind::SealedManifest)?;
+    if mhdr.checked_add(mlen) != Some(trailer.trailer_offset - offset) {
+        return format_err("the manifest doesn't end where the trailer starts");
+    }
     if mlen > max_sealed_manifest(limits.max_manifest) {
         return format_err("the manifest is too large");
     }
@@ -4960,6 +4966,26 @@ mod tests {
         };
         let e = slot_costs(Cursor::new(&many[..]), &small, None).expect_err("large");
         assert!(e.to_string().contains("too large"), "{e}");
+        // A sealed manifest whose length runs past its trailer is refused
+        // before anything that long is held.
+        let t = read_trailer(&mut Cursor::new(&bytes[..])).expect("trailer");
+        let at = usize::try_from(t.manifest_offset).expect("small");
+        let mut forged = bytes[..at].to_vec();
+        forged.extend([
+            RecordKind::SealedManifest.tag_byte(),
+            0x84,
+            0x40,
+            0x40,
+            0,
+            0,
+        ]);
+        forged.extend(Trailer::record(t.manifest_offset, t.manifest_digest.clone()).expect("t"));
+        let e = slot_costs(Cursor::new(&forged[..]), &limits, None).expect_err("forged");
+        assert!(
+            e.to_string()
+                .contains("doesn't end where the trailer starts"),
+            "{e}"
+        );
     }
 
     #[test]
