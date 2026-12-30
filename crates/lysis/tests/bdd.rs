@@ -3476,7 +3476,15 @@ fn try_append(world: &mut LibWorld, path: &str, n: usize, encryption: Option<Enc
         Ok(mut w) => {
             w.add_reader(path, &mut &repeated_text(n)[..], FileMeta::default())
                 .expect("add");
-            world.error = w.finish().err().map(|e| e.to_string());
+            match w.finish() {
+                Ok((cur, report)) => {
+                    world.archive = cur.into_inner();
+                    world.report = Some(report);
+                    world.added.insert(path.into(), repeated_text(n));
+                    world.error = None;
+                }
+                Err(e) => world.error = Some(e.to_string()),
+            }
         }
     }
 }
@@ -3491,6 +3499,105 @@ fn append_encrypted(world: &mut LibWorld, path: String, n: usize, password: Stri
 #[when(expr = "I try to append {string} holding {int} bytes of repeated text with no password")]
 fn append_no_password(world: &mut LibWorld, path: String, n: usize) {
     try_append(world, &path, n, None);
+}
+
+// Keyed chunking and encrypted appends ------------------------------------
+
+#[given(
+    expr = "a new archive encrypted with the password {string}, chunking files of at least {int} octets into chunks of {int} to {int} octets, {int} on average"
+)]
+fn new_encrypted_chunking(
+    world: &mut LibWorld,
+    password: String,
+    threshold: u64,
+    min: u64,
+    max: u64,
+    avg: u64,
+) {
+    let opts = Options {
+        encryption: Some(encryption(&[&password])),
+        ..chunking_options(threshold, min, max, avg)
+    };
+    world.options = Some(opts.clone());
+    world.archive_writer =
+        Some(ArchiveWriter::create(Cursor::new(Vec::new()), opts).expect("create"));
+}
+
+#[then(
+    expr = "the manifest records keyed FastCDC 2020 by {string} with a threshold of {int} and chunks of {int}, {int} and {int} octets"
+)]
+fn records_keyed_chunking(
+    world: &mut LibWorld,
+    implementation: String,
+    threshold: u64,
+    min: u64,
+    avg: u64,
+    max: u64,
+) {
+    let r = container(world);
+    let c = r.manifest().chunking.clone().expect("chunking");
+    assert_eq!(
+        c.algorithm,
+        lysis::format::ChunkingAlgorithm::FastCdc2020Keyed
+    );
+    assert_eq!(c.implementation, implementation);
+    assert_eq!(
+        (c.threshold, c.min_size, c.avg_size, c.max_size),
+        (threshold, min, avg, max)
+    );
+}
+
+#[then(
+    expr = "the chunks of {string} end elsewhere than a plain archive's chunks of the same octets"
+)]
+fn keyed_cuts_differ(world: &mut LibWorld, path: String) {
+    let keyed = part_sizes(world, &path);
+    let mut plain = LibWorld {
+        options: world.options.clone().map(|o| Options {
+            encryption: None,
+            ..o
+        }),
+        ..LibWorld::default()
+    };
+    let opts = plain.options.clone().expect("options");
+    plain.archive_writer =
+        Some(ArchiveWriter::create(Cursor::new(Vec::new()), opts).expect("create"));
+    add_bytes(&mut plain, &path, world.added[&path].clone());
+    finish_new(&mut plain);
+    let plain = part_sizes(&plain, &path);
+    assert!(keyed.len() > 1 && plain.len() > 1, "{keyed:?} {plain:?}");
+    let ends = |sizes: &[u64]| {
+        sizes
+            .iter()
+            .scan(0u64, |at, n| {
+                *at += n;
+                Some(*at)
+            })
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let (k, p) = (ends(&keyed), ends(&plain));
+    // Only the stream's end is bound to be shared.
+    assert!(k.intersection(&p).count() <= 2, "{keyed:?} {plain:?}");
+}
+
+#[then(expr = "the archive's records hold {int} key epoch(s) and {int} sealed manifest(s)")]
+fn record_counts(world: &mut LibWorld, epochs: usize, manifests: usize) {
+    let spans = walk_records(&mut Cursor::new(world.archive.clone())).expect("walk");
+    let count = |k: RecordKind| spans.iter().filter(|s| s.kind == k).count();
+    assert_eq!(count(RecordKind::KeyEpoch), epochs);
+    assert_eq!(count(RecordKind::SealedManifest), manifests);
+    assert_eq!(count(RecordKind::Manifest), 0);
+}
+
+#[when("one byte of the first sealed manifest's ciphertext is changed")]
+fn damage_first_sealed_manifest(world: &mut LibWorld) {
+    let spans = walk_records(&mut Cursor::new(world.archive.clone())).expect("walk");
+    let s = spans
+        .iter()
+        .find(|s| s.kind == RecordKind::SealedManifest)
+        .expect("a sealed manifest");
+    let at = usize::try_from(s.offset + s.len - 1).expect("small");
+    world.archive[at] ^= 1;
 }
 
 /// Stack for the thread the scenarios run on. In a debug build each step
