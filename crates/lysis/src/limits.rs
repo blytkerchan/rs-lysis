@@ -90,8 +90,18 @@ pub const MAX_PLUGIN_STREAM: LimitSpec = LimitSpec {
     ceiling: 64 * GIB,
 };
 
+/// `max-key-epoch`: largest key epoch record, read before any of its slots
+/// is checked: 16 password slots take about 2 KiB, and room is left for
+/// recipient slots.
+pub const MAX_KEY_EPOCH: LimitSpec = LimitSpec {
+    name: "max-key-epoch",
+    floor: KIB,
+    default: MIB,
+    ceiling: 16 * MIB,
+};
+
 /// How many limits there are.
-pub const COUNT: usize = 8;
+pub const COUNT: usize = 9;
 
 /// Every limit, for listing and for checking a configuration.
 pub const ALL: [LimitSpec; COUNT] = [
@@ -103,6 +113,7 @@ pub const ALL: [LimitSpec; COUNT] = [
     MAX_XZ_MEMORY,
     MAX_PLUGIN_STEPS,
     MAX_PLUGIN_STREAM,
+    MAX_KEY_EPOCH,
 ];
 
 /// The limits a reader applies.
@@ -124,6 +135,8 @@ pub struct ReaderLimits {
     pub max_plugin_steps: u64,
     /// See [`MAX_PLUGIN_STREAM`].
     pub max_plugin_stream: u64,
+    /// See [`MAX_KEY_EPOCH`].
+    pub max_key_epoch: u64,
 }
 
 impl Default for ReaderLimits {
@@ -137,6 +150,7 @@ impl Default for ReaderLimits {
             max_xz_memory: MAX_XZ_MEMORY.default,
             max_plugin_steps: MAX_PLUGIN_STEPS.default,
             max_plugin_stream: MAX_PLUGIN_STREAM.default,
+            max_key_epoch: MAX_KEY_EPOCH.default,
         }
     }
 }
@@ -154,6 +168,7 @@ impl ReaderLimits {
             (MAX_XZ_MEMORY, self.max_xz_memory),
             (MAX_PLUGIN_STEPS, self.max_plugin_steps),
             (MAX_PLUGIN_STREAM, self.max_plugin_stream),
+            (MAX_KEY_EPOCH, self.max_key_epoch),
         ]
     }
 
@@ -170,6 +185,7 @@ impl ReaderLimits {
             max_xz_memory: v[5],
             max_plugin_steps: v[6],
             max_plugin_stream: v[7],
+            max_key_epoch: v[8],
         }
     }
 
@@ -203,9 +219,9 @@ mod tests {
 
     #[test]
     fn values_round_trip() {
-        let l = ReaderLimits::from_values([1, 2, 3, 4, 5, 6, 7, 8]);
+        let l = ReaderLimits::from_values([1, 2, 3, 4, 5, 6, 7, 8, 9]);
         let v: Vec<u64> = l.values().iter().map(|x| x.1).collect();
-        assert_eq!(v, [1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(v, [1, 2, 3, 4, 5, 6, 7, 8, 9]);
         for (i, (spec, _)) in l.values().iter().enumerate() {
             assert_eq!(*spec, ALL[i]);
         }
