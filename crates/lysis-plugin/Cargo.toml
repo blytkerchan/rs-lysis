@@ -14,6 +14,7 @@ publish.workspace = true
 dev-roots = ["lysis-trust/dev-roots"]
 
 [dependencies]
+lysis-der.workspace = true
 der.workspace = true
 # Whether a plugin may run: its signed manifest and certificate chain.
 lysis-trust.workspace = true

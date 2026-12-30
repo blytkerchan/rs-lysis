@@ -28,31 +28,16 @@ fn read_exact(r: &mut dyn Read, buf: &mut [u8]) -> Result<()> {
 /// How long the message that starts `buf` is, tag and length included,
 /// once its tag and length are in `buf`; `None` while more of them is
 /// needed. Refuses a high-tag-number tag, an indefinite length, a length of
-/// more than four octets or a message longer than [`MAX_MESSAGE`].
+/// more than four octets or not in its shortest form, or a message longer
+/// than [`MAX_MESSAGE`].
 fn total_len(buf: &[u8]) -> Result<Option<usize>> {
-    let Some(&tag) = buf.first() else {
+    let Some(head) =
+        lysis_der::peek_head(buf, 4).map_err(|m| Error::protocol(format!("a message with {m}")))?
+    else {
         return Ok(None);
     };
-    if tag & 0x1f == 0x1f {
-        return Err(Error::protocol("a message with a high-tag-number tag"));
-    }
-    let Some(&first) = buf.get(1) else {
-        return Ok(None);
-    };
-    let (len, extra) = match first {
-        n @ 0..=0x7f => (usize::from(n), 0),
-        0x80 => return Err(Error::protocol("a message with an indefinite length")),
-        n @ 0x81..=0x84 => {
-            let n = usize::from(n & 0x7f);
-            let Some(octets) = buf.get(2..2 + n) else {
-                return Ok(None);
-            };
-            let len = octets.iter().fold(0u64, |a, &o| a << 8 | u64::from(o));
-            (usize::try_from(len).unwrap_or(usize::MAX), n)
-        }
-        _ => return Err(Error::protocol("a message length of more than four octets")),
-    };
-    let total = len.saturating_add(2 + extra);
+    let len = usize::try_from(head.len).unwrap_or(usize::MAX);
+    let total = len.saturating_add(usize::try_from(head.header_len).unwrap_or(usize::MAX));
     if total > MAX_MESSAGE {
         return Err(Error::protocol(format!(
             "a message of {len} octets, longer than the protocol's {MAX_MESSAGE}"
@@ -63,24 +48,22 @@ fn total_len(buf: &[u8]) -> Result<Option<usize>> {
 
 /// Read one message: its tag, its length and then its value, refusing a
 /// high-tag-number tag, an indefinite length, a length of more than four
-/// octets or a message longer than [`MAX_MESSAGE`] before reading the value.
+/// octets or not in its shortest form, or a message longer than
+/// [`MAX_MESSAGE`] before reading the value.
 ///
 /// # Errors
 /// [`ErrorKind::Exited`] when the other side closed the pipe,
 /// [`ErrorKind::Protocol`] for a bad tag or length, [`ErrorKind::Io`] for any
 /// other read error.
 pub fn read_message(r: &mut dyn Read) -> Result<Vec<u8>> {
-    let mut msg = vec![0u8; 2];
-    read_exact(r, &mut msg)?;
-    let total = match total_len(&msg)? {
-        Some(t) => t,
-        None => {
-            // A long-form length, whose octets come next.
-            msg.resize(2 + usize::from(msg[1] & 0x7f), 0);
-            read_exact(r, &mut msg[2..])?;
-            total_len(&msg)?.unwrap_or(msg.len())
+    let (_, mut msg) = lysis_der::read_head(r, 4).map_err(|e| match e {
+        lysis_der::FramingError::Io(e) if eof(&e) => {
+            Error::new(ErrorKind::Exited("it closed its output".into()))
         }
-    };
+        lysis_der::FramingError::Io(e) => e.into(),
+        lysis_der::FramingError::Malformed(m) => Error::protocol(format!("a message with {m}")),
+    })?;
+    let total = total_len(&msg)?.expect("the whole head was read");
     let have = msg.len();
     msg.resize(total, 0);
     read_exact(r, &mut msg[have..])?;
@@ -176,6 +159,9 @@ mod tests {
         assert!(err(&[0x1f, 1]).contains("high-tag-number"));
         assert!(err(&[4, 0x80]).contains("indefinite"));
         assert!(err(&[4, 0x85, 0, 0, 0, 0, 0]).contains("more than four"));
+        // DER only: a length in its shortest form.
+        assert!(err(&[4, 0x81, 0x05, 0, 0, 0, 0, 0]).contains("shortest form"));
+        assert!(err(&[4, 0x82, 0x00, 0x80]).contains("shortest form"));
         assert!(err(&[4, 0x83, 0x20, 0, 0]).contains("of 2097152 octets"));
         // The largest message that fits is read.
         let fits = MAX_MESSAGE - 5;
@@ -235,6 +221,7 @@ mod tests {
         assert!(err(&[0x1f]).contains("high-tag-number"));
         assert!(err(&[4, 0x80]).contains("indefinite"));
         assert!(err(&[4, 0x85]).contains("more than four"));
+        assert!(err(&[4, 0x81, 0x05]).contains("shortest form"));
         assert!(err(&[4, 0x83, 0x20, 0, 0]).contains("of 2097152 octets"));
         let mut fits = vec![4, 0x83];
         let len = u32::try_from(MAX_MESSAGE - 5).expect("fits");

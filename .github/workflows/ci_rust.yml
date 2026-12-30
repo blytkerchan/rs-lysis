@@ -230,6 +230,8 @@ jobs:
             seeds: seeds/archives
           - target: der_records
             seeds: seeds/der
+          - target: der_framing
+            seeds: seeds/der
           - target: password_slots
             seeds: seeds/epochs
           - target: open_archive

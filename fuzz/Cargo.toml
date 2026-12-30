@@ -13,6 +13,7 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4.10"
 der = { version = "0.8.3", features = ["derive", "oid", "std"] }
 lysis = { path = "../crates/lysis" }
+lysis-der = { path = "../crates/lysis-der" }
 lysis-plugin = { path = "../crates/lysis-plugin" }
 lysis-preflate = { path = "../crates/lysis-preflate" }
 lysis-trust = { path = "../crates/lysis-trust", features = ["dev-roots"] }
@@ -54,6 +55,13 @@ bench = false
 [[bin]]
 name = "records"
 path = "fuzz_targets/records.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "der_framing"
+path = "fuzz_targets/der_framing.rs"
 test = false
 doc = false
 bench = false

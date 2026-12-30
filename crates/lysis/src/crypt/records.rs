@@ -5,12 +5,13 @@
 //! as it was read, so a reader can skip it and a later version can add it
 //! without changing the format.
 
+use der::asn1::ContextSpecific;
 use der::asn1::{Any, ObjectIdentifier, OctetString};
 use der::{
     Decode, DecodeValue, Encode, EncodeValue, FixedTag, Header, Length, Reader, Sequence, Tag,
-    TagMode, TagNumber, Writer,
-    asn1::{ContextSpecific, ContextSpecificRef},
+    Writer,
 };
+use lysis_der::{choice_number, decode_explicit, explicit, non_default, read_default};
 
 use crate::format::{AlgorithmIdentifier, CodecInfo, Digest, ID_VLINDER_ARGON2ID};
 
@@ -38,26 +39,6 @@ pub const ARGON2_DEFAULT_PARALLELISM: u64 = 4;
 pub const ARGON2_VERSION: u64 = 0x13;
 /// The default segment size of a sealed record: 1 MiB of plaintext.
 pub const SEGMENT_DEFAULT: u64 = 1 << 20;
-
-/// Encode `value` under `[tag] EXPLICIT`, or leave it out when it is the
-/// default, as DER requires.
-fn non_default(tag: u32, value: u64, default: u64) -> Option<ContextSpecific<u64>> {
-    (value != default).then_some(ContextSpecific {
-        tag_number: TagNumber(tag),
-        tag_mode: TagMode::Explicit,
-        value,
-    })
-}
-
-/// Read `[tag] EXPLICIT INTEGER DEFAULT default`, refusing the default
-/// spelled out.
-fn read_default<'a, R: Reader<'a>>(reader: &mut R, tag: u32, default: u64) -> der::Result<u64> {
-    match reader.context_specific::<u64>(TagNumber(tag), TagMode::Explicit)? {
-        None => Ok(default),
-        Some(v) if v == default => Err(der::ErrorKind::Noncanonical { tag: Tag::Integer }.into()),
-        Some(v) => Ok(v),
-    }
-}
 
 fn octets(bytes: &[u8]) -> OctetString {
     OctetString::new(bytes).expect("a short value fits an OCTET STRING")
@@ -220,31 +201,6 @@ pub enum KeySlot {
     Password(PasswordSlot),
 }
 
-/// `value` under `[n] EXPLICIT`.
-fn explicit<T>(n: u32, value: &T) -> ContextSpecificRef<'_, T> {
-    ContextSpecificRef {
-        tag_number: TagNumber(n),
-        tag_mode: TagMode::Explicit,
-        value,
-    }
-}
-
-/// The context-specific tag number of the next value, when it is one of
-/// `numbers`; anything else is refused.
-fn choice_number<'a, R: Reader<'a>>(reader: &mut R, numbers: &[u32]) -> der::Result<u32> {
-    match Tag::peek(reader)? {
-        Tag::ContextSpecific {
-            constructed: true,
-            number,
-        } if numbers.contains(&number.0) => Ok(number.0),
-        tag => Err(der::ErrorKind::TagUnexpected {
-            expected: None,
-            actual: tag,
-        }
-        .into()),
-    }
-}
-
 impl Encode for KeySlot {
     fn encoded_len(&self) -> der::Result<Length> {
         match self {
@@ -266,13 +222,9 @@ impl<'a> Decode<'a> for KeySlot {
 
     fn decode<R: Reader<'a>>(reader: &mut R) -> der::Result<Self> {
         if choice_number(reader, &[0, 1])? == 0 {
-            Ok(Self::Recipient(
-                ContextSpecific::<Any>::decode(reader)?.value,
-            ))
+            Ok(Self::Recipient(decode_explicit(reader)?))
         } else {
-            Ok(Self::Password(
-                ContextSpecific::<PasswordSlot>::decode(reader)?.value,
-            ))
+            Ok(Self::Password(decode_explicit(reader)?))
         }
     }
 }
@@ -474,9 +426,7 @@ impl<'a> Decode<'a> for KekSlot {
 
     fn decode<R: Reader<'a>>(reader: &mut R) -> der::Result<Self> {
         choice_number(reader, &[1])?;
-        Ok(Self::Password(
-            ContextSpecific::<PasswordKekSlot>::decode(reader)?.value,
-        ))
+        Ok(Self::Password(decode_explicit(reader)?))
     }
 }
 

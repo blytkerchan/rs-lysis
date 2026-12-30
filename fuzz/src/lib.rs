@@ -88,6 +88,78 @@ fn password_limits() -> lysis::crypt::PasswordLimits {
     }
 }
 
+/// Read the input's first element every way `lysis-der` reads one, and
+/// check that they agree:
+///
+/// - `peek_head`, `tlv_header`, `read_head` and `read_tlv` give the same
+///   head, or the same refusal; `read_head` reads no octet past the head;
+/// - an element that reads encodes back to the same octets with `wrap`;
+/// - `read_length` on the octets after the first reads what `peek_head`
+///   reads there.
+pub fn der_framing(data: &[u8]) {
+    use lysis_der::{FramingError, Malformed};
+    let peeked = lysis_der::peek_head(data, 8);
+    let framed = lysis_der::tlv_header(data, 0);
+    let mut cursor = Cursor::new(data);
+    let streamed = lysis_der::read_head(&mut cursor, 8);
+    let sliced = lysis_der::read_tlv(data, 8);
+    match peeked {
+        Ok(Some(head)) => {
+            let hl = usize::try_from(head.header_len).expect("at most 10");
+            assert_eq!(
+                framed.expect("the same head"),
+                (head.tag, head.header_len, head.len)
+            );
+            let (h, octets) = streamed.expect("the same head");
+            assert_eq!((h, &octets[..]), (head, &data[..hl]));
+            assert_eq!(cursor.position(), head.header_len, "nothing past the head");
+            let fits = usize::try_from(head.len)
+                .ok()
+                .and_then(|l| l.checked_add(hl))
+                .is_some_and(|e| e <= data.len());
+            match sliced {
+                Ok((t, rest)) => {
+                    assert!(fits);
+                    assert_eq!(t.tag, head.tag);
+                    assert_eq!(t.value.len() as u64, head.len);
+                    assert_eq!(lysis_der::wrap(t.tag, t.value), t.whole, "canonical");
+                    assert_eq!(t.whole.len() + rest.len(), data.len());
+                }
+                Err(m) => {
+                    assert!(!fits);
+                    assert_eq!(m, Malformed::CutShort);
+                }
+            }
+        }
+        Ok(None) => {
+            assert!(matches!(
+                framed,
+                Err(FramingError::Malformed(Malformed::CutShort))
+            ));
+            assert!(matches!(streamed, Err(FramingError::Io(_))));
+            assert_eq!(sliced.expect_err("cut short"), Malformed::CutShort);
+        }
+        Err(m) => {
+            assert!(matches!(framed, Err(FramingError::Malformed(f)) if f == m));
+            assert!(matches!(streamed, Err(FramingError::Malformed(f)) if f == m));
+            assert_eq!(sliced.expect_err("refused"), m);
+        }
+    }
+    if let Some(rest) = data.get(1..) {
+        let mut with_tag = vec![0u8];
+        with_tag.extend_from_slice(rest);
+        let want = lysis_der::peek_head(&with_tag, 8);
+        match lysis_der::read_length(&mut Cursor::new(rest)) {
+            Ok((len, octets)) => {
+                let head = want.expect("agrees").expect("whole");
+                assert_eq!((len, octets), (head.len, head.header_len - 1));
+            }
+            Err(FramingError::Malformed(m)) => assert_eq!(want, Err(m)),
+            Err(FramingError::Io(_)) => assert_eq!(want, Ok(None)),
+        }
+    }
+}
+
 /// Open the input as a key epoch with the password "pw", and as a sealed
 /// record under a fixed key.
 ///

@@ -7,7 +7,7 @@
 use der::asn1::{Any, GeneralizedTime, ObjectIdentifier, OctetString};
 use der::{
     Decode, DecodeValue, Encode, EncodeValue, Enumerated, FixedTag, Header, Length, Reader,
-    Sequence, Tag, TagMode, TagNumber, Tagged, Writer, asn1::ContextSpecificRef,
+    Sequence, Tag, TagMode, TagNumber, Tagged, Writer,
 };
 
 use crate::hash::HashAlgorithm;
@@ -155,12 +155,8 @@ impl FixedTag for ArchiveHeader {
 }
 
 impl ArchiveHeader {
-    fn version_field(&self) -> Option<ContextSpecificRef<'_, u32>> {
-        (self.version != VERSION_V1).then_some(ContextSpecificRef {
-            tag_number: TagNumber(0),
-            tag_mode: TagMode::Explicit,
-            value: &self.version,
-        })
+    fn version_field(&self) -> Option<der::asn1::ContextSpecific<u64>> {
+        lysis_der::non_default(0, u64::from(self.version), u64::from(VERSION_V1))
     }
 
     fn digest_field(&self) -> Option<AlgorithmIdentifier> {
@@ -198,13 +194,8 @@ impl<'a> DecodeValue<'a> for ArchiveHeader {
             }
             .into());
         }
-        let version = match reader.context_specific::<u32>(TagNumber(0), TagMode::Explicit)? {
-            None => VERSION_V1,
-            Some(VERSION_V1) => {
-                return Err(der::ErrorKind::Noncanonical { tag: Tag::Integer }.into());
-            }
-            Some(v) => v,
-        };
+        let version = u32::try_from(lysis_der::read_default(reader, 0, u64::from(VERSION_V1))?)
+            .map_err(|_| der::Error::from(der::ErrorKind::Value { tag: Tag::Integer }))?;
         let digest_algorithm = match Option::<AlgorithmIdentifier>::decode(reader)? {
             None => HashAlgorithm::default(),
             Some(id) => {
@@ -234,7 +225,7 @@ impl<'a> DecodeValue<'a> for ArchiveHeader {
 ///
 /// # Errors
 /// If the DER doesn't start like an archive header.
-pub fn peek_version(der_bytes: &[u8]) -> crate::Result<u32> {
+pub fn peek_version(der_bytes: &[u8]) -> crate::Result<u64> {
     let mut reader = der::SliceReader::new(der_bytes)?;
     let header = Header::decode(&mut reader)?;
     header.tag().assert_eq(Tag::Sequence)?;
@@ -242,9 +233,11 @@ pub fn peek_version(der_bytes: &[u8]) -> crate::Result<u32> {
     if format_id != ID_LYSIS_ARCHIVE {
         return crate::error::format_err("the header doesn't name a Lysis archive");
     }
+    // Read as wide as an INTEGER Lysis can hold, so any newer version, however
+    // large, is reported as one.
     Ok(reader
-        .context_specific::<u32>(TagNumber(0), TagMode::Explicit)?
-        .unwrap_or(VERSION_V1))
+        .context_specific::<u64>(TagNumber(0), TagMode::Explicit)?
+        .unwrap_or(u64::from(VERSION_V1)))
 }
 
 /// The built-in codecs this version writes and reads. The `Codec`
@@ -322,20 +315,9 @@ impl<'a> Decode<'a> for StepId {
             // An INTEGER index must be a valid TransformIndex: a negative one
             // is damage, not something newer.
             Tag::Integer => Ok(Self::Plugin(any.decode_as::<u64>()?)),
+            // Above u32, so above any value this version knows.
             Tag::Enumerated => {
-                // An ENUMERATED is an INTEGER under another tag; read its
-                // value as one, so every DER rule on it still holds.
-                let v: i128 = Any::new(Tag::Integer, any.value())?.decode_as()?;
-                if v < 0 {
-                    return Err(der::Error::new(
-                        der::ErrorKind::Value {
-                            tag: Tag::Enumerated,
-                        },
-                        reader.position(),
-                    ));
-                }
-                // Above u32, so above any value this version knows.
-                Ok(u32::try_from(v).map_or(Self::Other(any), Self::Builtin))
+                Ok(lysis_der::decode_enumerated(&any)?.map_or(Self::Other(any), Self::Builtin))
             }
             _ => Ok(Self::Other(any)),
         }
@@ -345,7 +327,7 @@ impl<'a> Decode<'a> for StepId {
 impl Encode for StepId {
     fn encoded_len(&self) -> der::Result<Length> {
         match self {
-            Self::Builtin(v) => v.encoded_len(),
+            Self::Builtin(v) => lysis_der::enumerated_len(*v),
             Self::Plugin(i) => i.encoded_len(),
             Self::Other(a) => a.encoded_len(),
         }
@@ -353,10 +335,7 @@ impl Encode for StepId {
 
     fn encode(&self, writer: &mut impl Writer) -> der::Result<()> {
         match self {
-            Self::Builtin(v) => {
-                Header::new(Tag::Enumerated, v.value_len()?).encode(writer)?;
-                v.encode_value(writer)
-            }
+            Self::Builtin(v) => lysis_der::encode_enumerated(*v, writer),
             Self::Plugin(i) => i.encode(writer),
             Self::Other(a) => a.encode(writer),
         }
@@ -644,26 +623,13 @@ impl RecordKind {
     }
 }
 
-/// Encode a DER length.
-#[must_use]
-pub fn encode_length(len: u64) -> Vec<u8> {
-    if len < 0x80 {
-        return vec![u8::try_from(len).expect("checked above")];
-    }
-    let bytes = len.to_be_bytes();
-    let skip = bytes.iter().take_while(|b| **b == 0).count();
-    let mut out = vec![0x80 | u8::try_from(8 - skip).expect("at most eight")];
-    out.extend_from_slice(&bytes[skip..]);
-    out
-}
+/// Encode a DER length, in its shortest form.
+pub use lysis_der::encode_length;
 
 /// Wrap the DER encoding of a record's value in its `LysisRecord` tag.
 #[must_use]
 pub fn wrap_record(kind: RecordKind, inner: &[u8]) -> Vec<u8> {
-    let mut out = vec![kind.tag_byte()];
-    out.extend(encode_length(inner.len() as u64));
-    out.extend_from_slice(inner);
-    out
+    lysis_der::wrap(kind.tag_byte(), inner)
 }
 
 /// Encode a value as a complete record.
@@ -678,6 +644,7 @@ pub fn encode_record(kind: RecordKind, value: &impl Encode) -> der::Result<Vec<u
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
+    use der::asn1::ContextSpecificRef;
 
     fn time() -> GeneralizedTime {
         GeneralizedTime::from_unix_duration(std::time::Duration::from_secs(1_766_102_400))
@@ -889,6 +856,14 @@ mod tests {
         let back = ArchiveHeader::from_der(&h.to_der().expect("der")).expect("decode");
         assert_eq!(back.version, 2);
         assert_eq!(peek_version(&h.to_der().expect("der")).expect("peek"), 2);
+        // A version past u32 is still read as a version.
+        let mut v = Vec::new();
+        ID_LYSIS_ARCHIVE.encode_to_vec(&mut v).expect("oid");
+        lysis_der::non_default(0, 1 << 40, 0)
+            .encode_to_vec(&mut v)
+            .expect("version");
+        let big = lysis_der::wrap(0x30, &v);
+        assert_eq!(peek_version(&big).expect("peek"), 1 << 40);
     }
 
     #[test]

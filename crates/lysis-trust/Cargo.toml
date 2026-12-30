@@ -17,6 +17,7 @@ dev-roots = []
 
 [dependencies]
 der.workspace = true
+lysis-der.workspace = true
 x509-cert.workspace = true
 spki.workspace = true
 sha2.workspace = true

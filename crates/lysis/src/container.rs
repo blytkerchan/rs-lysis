@@ -218,22 +218,7 @@ fn read_record_header(r: &mut dyn Read) -> Result<Option<(RecordKind, u64, u64)>
 
 /// Read a DER length, rejecting non-minimal forms.
 fn read_length(r: &mut dyn Read) -> Result<(u64, u64)> {
-    let mut first = [0u8; 1];
-    r.read_exact(&mut first)?;
-    if first[0] < 0x80 {
-        return Ok((u64::from(first[0]), 1));
-    }
-    let n = usize::from(first[0] & 0x7f);
-    if n == 0 || n > 8 {
-        return format_err("record length is indefinite or too long");
-    }
-    let mut buf = [0u8; 8];
-    r.read_exact(&mut buf[8 - n..])?;
-    let len = u64::from_be_bytes(buf);
-    if buf[8 - n] == 0 || len < 0x80 {
-        return format_err("record length is not in its shortest form");
-    }
-    Ok((len, 1 + n as u64))
+    Ok(lysis_der::read_length(r)?)
 }
 
 /// List the records of a file from the start, checking only their framing.
@@ -580,7 +565,7 @@ impl ReaderState {
         let value = read_value(inner, hlen)?;
         let header_end = hhdr + hlen;
         let version = crate::format::peek_version(&value)?;
-        if version != crate::format::VERSION_V1 {
+        if version != u64::from(crate::format::VERSION_V1) {
             return Err(Error::Unsupported(format!("format version {version}")));
         }
         let header = ArchiveHeader::from_der(&value).map_err(|e| match e.kind() {
@@ -1642,14 +1627,7 @@ impl<F: Read + Write + Seek> ContainerWriter<F> {
 /// lengths beyond what `der` handles (blob payloads can exceed 4 GiB).
 /// Returns the tag octet, the header length and the content length.
 fn tlv_header(buf: &[u8], pos: usize) -> Result<(u8, u64, u64)> {
-    let mut rd = buf
-        .get(pos..)
-        .filter(|b| !b.is_empty())
-        .ok_or_else(|| Error::Format("blob record is cut short".into()))?;
-    let tag = rd[0];
-    rd = &rd[1..];
-    let (len, n) = read_length(&mut rd)?;
-    Ok((tag, 1 + n, len))
+    Ok(lysis_der::tlv_header(buf, pos)?)
 }
 
 /// Parse a blob record's value up to its payload. `buf` holds the first
@@ -1663,7 +1641,7 @@ fn parse_blob_prefix(buf: &[u8], rlen: u64) -> Result<BlobInfo> {
     if seq_hdr.checked_add(seq_len) != Some(rlen) {
         return format_err("blob SEQUENCE length doesn't match its record");
     }
-    let start = usize::try_from(seq_hdr).expect("at most 9");
+    let start = usize::try_from(seq_hdr).expect("at most 10");
     let mut rd = SliceReader::new(&buf[start..])?;
     let key = Digest::decode(&mut rd)?;
     if Tag::peek(&rd)? == der::TagNumber(0).context_specific(true) {

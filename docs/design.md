@@ -663,6 +663,8 @@ Choices for Ronald, with my recommendation:
 
 ## File format (DER)
 
+**In the code (2026-12-30, step 6a2).** The DER that `der_derive` 0.8 can't express is written once, in the workspace crate `lysis-der` (Ronald, 2026-12-30: the hand-written DER goes in its own crate). The crate holds context-tagged DEFAULT fields that are left out and refused when written out, EXPLICIT choices, ENUMERATED values, lengths in their shortest form up to `u64::MAX`, and element-by-element reading with a cap on length octets. The header, the step 6 types, the container's record framing, plugin trust's timestamp and CRL reader, the plugin protocol's message framing and the preflate plugin's header walk all use it. Two readers got stricter, as DER requires: the plugin protocol refuses a message whose length isn't in its shortest form, and the preflate plugin's header walk refuses that and a high-tag-number tag.
+
 ### Layout
 
 **Decided: a sequence of DER records.** The file is a series of self-contained DER values, each one a `LysisRecord`: one `ArchiveHeader` first, then `Blob` records as they are written, then the `Manifest`, then a fixed-size `Trailer`.

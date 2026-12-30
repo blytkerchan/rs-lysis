@@ -24,6 +24,14 @@ The workspace forbids `unsafe`, except in these named crates:
 Keep it there, small, with a `// SAFETY:` comment on every block, and don't
 add `unsafe` anywhere else.
 
+## Hand-written DER
+
+Where `der` and `der_derive` can't express what the format needs
+(context-tagged DEFAULT fields, EXPLICIT choices, ENUMERATED values,
+lengths past `der`'s limits, element-by-element reading), use the helpers
+in `crates/lysis-der`, and add any new one there with its tests. Don't
+write tag, length or framing code anywhere else.
+
 ## The preflate plugin
 
 `crates/lysis-preflate` is a plugin program, released on its own. It

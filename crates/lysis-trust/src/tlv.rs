@@ -6,50 +6,19 @@
 use crate::error::{Error, ErrorKind, Result, damaged};
 
 /// One DER element: its tag octet, its value and the whole encoding.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct Tlv<'a> {
-    pub(crate) tag: u8,
-    pub(crate) value: &'a [u8],
-    pub(crate) whole: &'a [u8],
+pub(crate) use lysis_der::Tlv;
+
+/// Low tag numbers and definite, minimal lengths of at most four octets.
+const MAX_LENGTH_OCTETS: u8 = 4;
+
+fn not_der(_: lysis_der::Malformed) -> Error {
+    Error::new(ErrorKind::Damaged, "a timestamp or CRL isn't DER")
 }
 
 /// Read one element from the front of `input`; return it and the rest. Only
 /// low tag numbers and definite, minimal lengths of at most four octets.
 pub(crate) fn read(input: &[u8]) -> Result<(Tlv<'_>, &[u8])> {
-    let bad = || Error::new(ErrorKind::Damaged, "a timestamp or CRL isn't DER");
-    let (&tag, rest) = input.split_first().ok_or_else(bad)?;
-    if tag & 0x1f == 0x1f {
-        return Err(bad());
-    }
-    let (&first, mut rest) = rest.split_first().ok_or_else(bad)?;
-    let len = if first < 0x80 {
-        usize::from(first)
-    } else {
-        let n = usize::from(first & 0x7f);
-        if n == 0 || n > 4 || rest.len() < n || rest[0] == 0 {
-            return Err(bad());
-        }
-        let len = rest[..n]
-            .iter()
-            .fold(0usize, |l, b| (l << 8) | usize::from(*b));
-        if len < 0x80 {
-            return Err(bad());
-        }
-        rest = &rest[n..];
-        len
-    };
-    if rest.len() < len {
-        return Err(bad());
-    }
-    let header = input.len() - rest.len();
-    Ok((
-        Tlv {
-            tag,
-            value: &rest[..len],
-            whole: &input[..header + len],
-        },
-        &rest[len..],
-    ))
+    lysis_der::read_tlv(input, MAX_LENGTH_OCTETS).map_err(not_der)
 }
 
 /// Read exactly one element of `tag`, with nothing after it.
@@ -63,31 +32,19 @@ pub(crate) fn only(input: &[u8], tag: u8) -> Result<Tlv<'_>> {
 
 /// Whether `t` is a DER INTEGER: present and minimally encoded.
 pub(crate) fn is_integer(t: &Tlv<'_>) -> bool {
-    t.tag == 0x02
-        && match t.value {
-            [] => false,
-            [0x00, b, ..] => b & 0x80 != 0,
-            [0xff, b, ..] => b & 0x80 == 0,
-            _ => true,
-        }
+    lysis_der::is_der_integer(t)
 }
 
 /// Every element in `value`, in order.
-pub(crate) fn elements(mut value: &[u8]) -> Result<Vec<Tlv<'_>>> {
-    let mut out = Vec::new();
-    while !value.is_empty() {
-        let (t, rest) = read(value)?;
-        out.push(t);
-        value = rest;
-    }
-    Ok(out)
+pub(crate) fn elements(value: &[u8]) -> Result<Vec<Tlv<'_>>> {
+    lysis_der::elements(value, MAX_LENGTH_OCTETS).map_err(not_der)
 }
 
 /// Every element of a SET OF, which DER requires in ascending order of
 /// their encodings.
 pub(crate) fn set_of(value: &[u8]) -> Result<Vec<Tlv<'_>>> {
     let items = elements(value)?;
-    if items.windows(2).any(|w| w[0].whole > w[1].whole) {
+    if !lysis_der::in_der_order(&items) {
         return damaged("a SET OF in a timestamp isn't in DER order");
     }
     Ok(items)
