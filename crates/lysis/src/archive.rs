@@ -11,12 +11,14 @@ use std::path::{Path, PathBuf};
 
 use der::asn1::GeneralizedTime;
 
+use crate::chunk::{self, Cut};
+pub use crate::chunk::{ChunkSizes, Chunking};
 use crate::codec::{self, CandidateSize, CodecSettings, Plan};
 use crate::container::{BlobInfo, ContainerReader, ContainerWriter, PayloadReader};
 use crate::error::{Error, Result, format_err};
 use crate::format::{
-    ArchiveHeader, Codec, CodecInfo, Content, Digest, FileEntry, Manifest, PrepStep, StepId,
-    TransformUse, VERSION_V1,
+    ArchiveHeader, ChunkingParams, Codec, CodecInfo, Content, Digest, FileEntry, Manifest,
+    PrepStep, StepId, TransformUse, VERSION_V1,
 };
 use crate::hash::{HashAlgorithm, Hasher};
 use crate::limits::{self, ReaderLimits};
@@ -45,6 +47,9 @@ pub struct Options {
     /// this isn't offered to one. At most the reader's default
     /// `max-plugin-stream`, so a default reader can read what is written.
     pub max_plugin_stream: u64,
+    /// Whether streams are cut into content-defined chunks, and how:
+    /// `None` is the default sizes, [`ChunkSizes::default`].
+    pub chunking: Option<Chunking>,
 }
 
 impl Default for Options {
@@ -57,6 +62,7 @@ impl Default for Options {
             jobs: std::thread::available_parallelism().map_or(1, std::num::NonZero::get),
             temp_dir: None,
             max_plugin_stream: limits::MAX_PLUGIN_STREAM.default,
+            chunking: None,
         }
     }
 }
@@ -85,7 +91,21 @@ impl Options {
                 "max-plugin-stream must be 1 KiB to the reader's default of 1 GiB".into(),
             ));
         }
+        if let Some(Chunking::On(sizes)) = &self.chunking {
+            sizes.check()?;
+        }
         self.codec_settings.check(&ReaderLimits::default())
+    }
+
+    /// The chunk sizes this writer cuts with, or `None` when chunking is
+    /// off.
+    #[must_use]
+    pub fn chunk_sizes(&self) -> Option<ChunkSizes> {
+        match self.chunking {
+            None => Some(ChunkSizes::default()),
+            Some(Chunking::Off) => None,
+            Some(Chunking::On(s)) => Some(s),
+        }
     }
 }
 
@@ -137,7 +157,32 @@ pub enum Outcome {
         fallbacks: Vec<(Codec, String)>,
         /// What a prep step made of the file, when one took it.
         prep: Option<PrepReport>,
+        /// How the written stream was cut, when it was: `payload_size` is
+        /// then what the new chunks' payloads add up to.
+        chunks: Option<ChunkReport>,
     },
+    /// Every chunk of the file was already in the archive: the content was
+    /// added and lists them, and nothing was raced, prepped or compressed.
+    ChunksFound {
+        /// How many chunks the file was cut into.
+        chunks: usize,
+        /// Why the content wasn't read back, as for `BlobFound`.
+        not_read_back: Option<String>,
+    },
+}
+
+/// How a written stream was cut into chunks.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ChunkReport {
+    /// How many chunks it was cut into.
+    pub count: usize,
+    /// Chunks written in this run for it.
+    pub new: usize,
+    /// Chunks already in the archive, or written earlier for it.
+    pub reused: usize,
+    /// Why the content wasn't read back, as for `Outcome::BlobFound`: a
+    /// reused chunk was made by a plugin codec no plugin here can undo.
+    pub not_read_back: Option<String>,
 }
 
 /// What a prep step made of one file.
@@ -245,10 +290,21 @@ trait Sink {
     fn check_reuse(&mut self, d: &Digest, content: bool) -> Result<()>;
     fn step_index(&mut self, step: &TransformUse) -> Result<u64>;
     fn blob_plugin_codec(&mut self, key: &Digest) -> Result<Option<TransformUse>>;
-    fn write_blob(&mut self, key: Digest, info: CodecInfo, size: u64, p: &mut File) -> Result<u64>;
+    fn write_blob(
+        &mut self,
+        key: Digest,
+        info: CodecInfo,
+        size: u64,
+        p: &mut dyn ReadSeek,
+    ) -> Result<u64>;
     fn add_content(&mut self, c: Content) -> Result<()>;
     fn add_file(&mut self, f: FileEntry) -> Result<()>;
+    fn set_chunking(&mut self, p: ChunkingParams);
 }
+
+/// A payload source, as a trait object.
+trait ReadSeek: Read + Seek {}
+impl<T: Read + Seek + ?Sized> ReadSeek for T {}
 
 impl<W: Read + Write + Seek> Sink for ContainerWriter<W> {
     fn has_content(&self, d: &Digest) -> bool {
@@ -266,14 +322,23 @@ impl<W: Read + Write + Seek> Sink for ContainerWriter<W> {
     fn has_blob(&self, d: &Digest) -> bool {
         Self::has_blob(self, d)
     }
-    fn write_blob(&mut self, key: Digest, info: CodecInfo, size: u64, p: &mut File) -> Result<u64> {
-        Self::write_blob(self, key, info, size, p)
+    fn write_blob(
+        &mut self,
+        key: Digest,
+        info: CodecInfo,
+        size: u64,
+        mut p: &mut dyn ReadSeek,
+    ) -> Result<u64> {
+        Self::write_blob(self, key, info, size, &mut p)
     }
     fn add_content(&mut self, c: Content) -> Result<()> {
         Self::add_content(self, c)
     }
     fn add_file(&mut self, f: FileEntry) -> Result<()> {
         Self::add_file(self, f)
+    }
+    fn set_chunking(&mut self, p: ChunkingParams) {
+        Self::set_chunking(self, Some(p));
     }
 }
 
@@ -343,6 +408,7 @@ fn encode_plan(
 ) -> Result<Encoded> {
     if plan == Plan::Stored {
         return Ok(Encoded {
+            plan,
             codec: plan.codec(),
             info: codec::encode(plan, settings, size, &mut io::empty(), &mut io::sink())?,
             file: None,
@@ -354,6 +420,7 @@ fn encode_plan(
     let info = codec::encode(plan, settings, size, &mut src, &mut out)?;
     let len = out.stream_position()?;
     Ok(Encoded {
+        plan,
         codec: plan.codec(),
         info,
         file: Some(out),
@@ -364,6 +431,7 @@ fn encode_plan(
 /// One candidate's output, in a temp file (stored has none: it is the
 /// source).
 struct Encoded {
+    plan: Plan,
     codec: Codec,
     info: CodecInfo,
     file: Option<File>,
@@ -392,15 +460,20 @@ impl<F: Read + Write + Seek> ArchiveWriter<F> {
     }
 
     /// Open an archive to add files to it. New content digests use
-    /// `opts.hash`, which may differ from the header's.
+    /// `opts.hash`, which may differ from the header's. When `opts` leaves
+    /// `chunking` unset, the append cuts with the sizes the archive records,
+    /// so new chunks line up with old ones; sizes this version's chunker
+    /// can't take are passed over for the defaults.
     ///
     /// # Errors
     /// If the options are out of range or the archive can't be read.
-    pub fn append(mut file: F, opts: Options) -> Result<Self> {
+    pub fn append(mut file: F, mut opts: Options) -> Result<Self> {
         opts.check()?;
         let start = file.seek(SeekFrom::End(0))?;
+        let inner = ContainerWriter::append(file)?;
+        adopt_chunking(&mut opts, inner.chunking());
         Ok(Self {
-            inner: ContainerWriter::append(file)?,
+            inner,
             core: WriterCore::new(opts),
             start,
         })
@@ -533,31 +606,21 @@ impl WriterCore {
                 restored_digest: None,
                 prepped_size: None,
             })?;
-            // A blob a plugin codec made is read back only through a plugin
-            // that can undo it; without one, the key still binds its bytes.
-            let not_read_back = match sink.blob_plugin_codec(&digest)? {
-                Some(step) => {
-                    let can = self.plugins.as_mut().map(|p| p.check(&step, Role::Codec));
-                    match can {
-                        Some(Ok(())) => None,
-                        Some(Err(e)) => Some(format!(
-                            "format {} of {}, which made its blob, can't be undone here: {e}",
-                            step.format_version, step.id
-                        )),
-                        None => Some(format!(
-                            "format {} of {} made its blob, and this writer has no plugins",
-                            step.format_version, step.id
-                        )),
-                    }
-                }
-                None => None,
-            };
+            let not_read_back = self.read_back_note(sink, &digest)?;
             if not_read_back.is_none() {
                 self.written.push(digest.clone());
             }
             Outcome::BlobFound { not_read_back }
         } else {
-            self.write_content(sink, path, &digest, size, open)?
+            // The file's own chunks, when it is cut: if every one is already
+            // in the archive, the content just lists them.
+            let cuts = self.cuts((&digest, size), &mut open()?)?;
+            match cuts {
+                Some(c) if c.iter().all(|c| sink.has_blob(&c.key)) => {
+                    self.chunks_found(sink, &digest, size, &c)?
+                }
+                cuts => self.write_content(sink, path, &digest, size, open, cuts)?,
+            }
         };
         sink.add_file(FileEntry {
             path: path.into(),
@@ -571,6 +634,175 @@ impl WriterCore {
             outcome,
         });
         Ok(())
+    }
+
+    /// Why a reused blob won't be read back when the archive is finished:
+    /// a blob a plugin codec made is read back only through a plugin that
+    /// can undo it; without one, its key still binds its bytes.
+    fn read_back_note(&mut self, sink: &mut dyn Sink, key: &Digest) -> Result<Option<String>> {
+        let Some(step) = sink.blob_plugin_codec(key)? else {
+            return Ok(None);
+        };
+        let can = self.plugins.as_mut().map(|p| p.check(&step, Role::Codec));
+        Ok(match can {
+            Some(Ok(())) => None,
+            Some(Err(e)) => Some(format!(
+                "format {} of {}, which made its blob, can't be undone here: {e}",
+                step.format_version, step.id
+            )),
+            None => Some(format!(
+                "format {} of {} made its blob, and this writer has no plugins",
+                step.format_version, step.id
+            )),
+        })
+    }
+
+    /// The chunks of the stream `whole` names (its digest and size), read
+    /// from `src`, when the writer cuts one that large; `None` when it
+    /// doesn't.
+    fn cuts(&self, whole: (&Digest, u64), src: &mut dyn Read) -> Result<Option<Vec<Cut>>> {
+        match self.opts.chunk_sizes() {
+            Some(sizes) if whole.1 > 0 && whole.1 >= sizes.threshold => {
+                let hash = whole.0.check_plain("a stream's digest")?;
+                let limit = crate::limits::MAX_RECORDS;
+                Ok(Some(chunk::cut(
+                    src,
+                    &sizes,
+                    hash,
+                    whole,
+                    (limit.name, limit.default),
+                )?))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Reuse `key`, already in the archive, as a part: check it may be
+    /// reused, and note why it won't be read back, if it won't.
+    fn reuse(
+        &mut self,
+        sink: &mut dyn Sink,
+        key: &Digest,
+        note: &mut Option<String>,
+    ) -> Result<()> {
+        sink.check_reuse(key, false)?;
+        if note.is_none() {
+            *note = self.read_back_note(sink, key)?;
+        }
+        Ok(())
+    }
+
+    /// Add a content whose every chunk is already in the archive.
+    fn chunks_found(
+        &mut self,
+        sink: &mut dyn Sink,
+        digest: &Digest,
+        size: u64,
+        cuts: &[Cut],
+    ) -> Result<Outcome> {
+        let mut not_read_back = None;
+        for c in cuts {
+            self.reuse(sink, &c.key, &mut not_read_back)?;
+        }
+        self.set_chunking(sink);
+        sink.add_content(Content {
+            original_digest: digest.clone(),
+            original_size: size,
+            prep: vec![],
+            parts: cuts.iter().map(|c| c.key.clone()).collect(),
+            restored_digest: None,
+            prepped_size: None,
+        })?;
+        if not_read_back.is_none() {
+            self.written.push(digest.clone());
+        }
+        Ok(Outcome::ChunksFound {
+            chunks: cuts.len(),
+            not_read_back,
+        })
+    }
+
+    /// Record the chunk sizes in the manifest, once a content is cut.
+    fn set_chunking(&self, sink: &mut dyn Sink) {
+        if let Some(sizes) = self.opts.chunk_sizes() {
+            sink.set_chunking(sizes.params());
+        }
+    }
+
+    /// Write a cut stream, read from `src`, as its chunks: each new one
+    /// encoded with the winner's plan, `jobs` at a time, checked against its
+    /// key, and stored as it is when the plan doesn't shrink it or fails.
+    /// Returns the parts, the new payloads' total and the report.
+    fn write_chunks(
+        &mut self,
+        sink: &mut dyn Sink,
+        src: &mut dyn ReadSeek,
+        plan: Plan,
+        cuts: &[Cut],
+        fallbacks: &mut Vec<(Codec, String)>,
+    ) -> Result<(Vec<Digest>, u64, ChunkReport)> {
+        let mut report = ChunkReport {
+            count: cuts.len(),
+            ..ChunkReport::default()
+        };
+        let mut pending: Vec<(&Cut, Vec<u8>)> = Vec::new();
+        let mut queued = std::collections::HashSet::new();
+        let mut payload = 0u64;
+        // As many chunks at once as the race runs candidates, so encoding
+        // the chunks takes no more memory than the race did.
+        let at_once = codec::plans(&self.opts.codec_settings, &self.opts.exclude_codecs)
+            .len()
+            .clamp(1, self.opts.jobs);
+        let mut failed = false;
+        for (i, c) in cuts.iter().enumerate() {
+            if sink.has_blob(&c.key) || queued.contains(c.key.bytes()) {
+                if !queued.contains(c.key.bytes()) {
+                    self.reuse(sink, &c.key, &mut report.not_read_back)?;
+                }
+                report.reused += 1;
+            } else {
+                pending.push((c, read_chunk(src, c, self.opts.hash)?));
+                queued.insert(c.key.bytes().to_vec());
+                report.new += 1;
+            }
+            if pending.len() == at_once || (i + 1 == cuts.len() && !pending.is_empty()) {
+                let settings = &self.opts.codec_settings;
+                let encoded: Vec<Result<(CodecInfo, Option<Vec<u8>>)>> =
+                    std::thread::scope(|scope| {
+                        let handles: Vec<_> = pending
+                            .iter()
+                            .map(|(c, data)| {
+                                scope.spawn(move || encode_chunk(plan, settings, data, &c.key))
+                            })
+                            .collect();
+                        handles
+                            .into_iter()
+                            .map(|h| h.join().unwrap_or_else(|p| std::panic::resume_unwind(p)))
+                            .collect()
+                    });
+                for ((c, data), e) in pending.drain(..).zip(encoded) {
+                    let (info, out) = match e {
+                        Ok(r) => r,
+                        Err(e) => {
+                            // The first failure only: the rest are stored too.
+                            if !std::mem::replace(&mut failed, true) {
+                                fallbacks.push((plan.codec(), format!("a chunk, stored: {e}")));
+                            }
+                            (stored_info(settings, c.len)?, None)
+                        }
+                    };
+                    let bytes = out.as_deref().unwrap_or(&data);
+                    payload += bytes.len() as u64;
+                    sink.write_blob(c.key.clone(), info, c.len, &mut io::Cursor::new(bytes))?;
+                }
+            }
+        }
+        self.set_chunking(sink);
+        Ok((
+            cuts.iter().map(|c| c.key.clone()).collect(),
+            payload,
+            report,
+        ))
     }
 
     /// Encode the source with every plan, `jobs` at a time. Returns the
@@ -735,6 +967,7 @@ impl WriterCore {
         digest: &Digest,
         size: u64,
         open: &Opener<'_>,
+        cuts: Option<Vec<Cut>>,
     ) -> Result<Outcome> {
         let plans = if size == 0 {
             vec![Plan::Stored]
@@ -766,13 +999,13 @@ impl WriterCore {
             None => None,
             Some(Err(report)) => {
                 let w = (plain, sizes, fallbacks);
-                return self.write_plain(sink, path, (digest, size), open, w, Some(report));
+                return self.write_plain(sink, path, (digest, size), open, w, (Some(report), cuts));
             }
             Some(Ok(s)) => Some(s),
         };
         let Some(s) = stream.as_mut() else {
             let w = (plain, sizes, fallbacks);
-            return self.write_plain(sink, path, (digest, size), open, w, None);
+            return self.write_plain(sink, path, (digest, size), open, w, (None, cuts));
         };
         // The same plans on the prepped stream, each counted with its
         // params. One wins only when it is smaller than the file's own
@@ -819,7 +1052,7 @@ impl WriterCore {
         let Some(i) = winner else {
             let report = lost(prepped_sizes);
             let w = (plain, sizes, fallbacks);
-            return self.write_plain(sink, path, (digest, size), open, w, Some(report));
+            return self.write_plain(sink, path, (digest, size), open, w, (Some(report), cuts));
         };
         // A table that can't take the step keeps the file unprepped.
         let index = match sink.step_index(&s.step) {
@@ -832,18 +1065,33 @@ impl WriterCore {
                     )),
                 };
                 let w = (plain, sizes, fallbacks);
-                return self.write_plain(sink, path, (digest, size), open, w, Some(report));
+                return self.write_plain(sink, path, (digest, size), open, w, (Some(report), cuts));
             }
             Err(e) => return Err(e),
         };
         drop(plain);
+        drop(cuts);
         let won = prepped.swap_remove(i);
-        let mut payload = match won.file {
-            Some(f) => f,
-            None => s.spool.reopen()?,
-        };
-        payload.seek(SeekFrom::Start(0))?;
-        sink.write_blob(s.key.clone(), won.info.clone(), prepped_size, &mut payload)?;
+        // The prepped stream is what is cut, when it is large enough.
+        let (parts, payload_size, chunks) =
+            match self.cuts((&s.key, prepped_size), &mut &s.data[..])? {
+                Some(c) => {
+                    let mut src = io::Cursor::new(&s.data[..]);
+                    let (parts, n, r) =
+                        self.write_chunks(sink, &mut src, won.plan, &c, &mut fallbacks)?;
+                    (parts, n, Some(r))
+                }
+                None => {
+                    let mut payload = match won.file {
+                        Some(f) => f,
+                        None => s.spool.reopen()?,
+                    };
+                    payload.seek(SeekFrom::Start(0))?;
+                    sink.write_blob(s.key.clone(), won.info.clone(), prepped_size, &mut payload)?;
+                    (vec![s.key.clone()], won.size, None)
+                }
+            };
+        let read_back = chunks.as_ref().is_none_or(|c| c.not_read_back.is_none());
         let params = (!s.params.is_empty())
             .then(|| der::asn1::OctetString::new(s.params.clone()))
             .transpose()?;
@@ -857,14 +1105,16 @@ impl WriterCore {
                 output_size: prepped_size,
                 params,
             }],
-            parts: vec![s.key.clone()],
+            parts,
             restored_digest: None,
             prepped_size: Some(prepped_size),
         })?;
-        self.written.push(digest.clone());
+        if read_back {
+            self.written.push(digest.clone());
+        }
         Ok(Outcome::Written {
             codec: won.codec,
-            payload_size: won.size,
+            payload_size,
             candidates: sizes,
             fallbacks,
             prep: Some(PrepReport {
@@ -874,6 +1124,7 @@ impl WriterCore {
                     candidates: prepped_sizes,
                 },
             }),
+            chunks,
         })
     }
 
@@ -884,8 +1135,8 @@ impl WriterCore {
         path: &str,
         (digest, size): (&Digest, u64),
         open: &Opener<'_>,
-        (winner, sizes, fallbacks): (Encoded, Vec<CandidateSize>, Vec<(Codec, String)>),
-        prep: Option<PrepReport>,
+        (winner, sizes, mut fallbacks): (Encoded, Vec<CandidateSize>, Vec<(Codec, String)>),
+        (prep, cuts): (Option<PrepReport>, Option<Vec<Cut>>),
     ) -> Result<Outcome> {
         if winner.codec == Codec::Stored && fallbacks.iter().any(|(_, w)| !w.starts_with("prepped"))
         {
@@ -898,16 +1149,24 @@ impl WriterCore {
                 ))));
             }
         }
-        let parts = if size == 0 {
-            Vec::new()
-        } else {
-            let mut payload = match winner.file {
-                Some(f) => f,
-                None => open()?,
-            };
-            payload.seek(SeekFrom::Start(0))?;
-            sink.write_blob(digest.clone(), winner.info.clone(), size, &mut payload)?;
-            vec![digest.clone()]
+        let (parts, payload_size, chunks) = match (size, cuts) {
+            (0, _) => (Vec::new(), 0, None),
+            (_, Some(c)) => {
+                drop(winner.file);
+                let mut src = open()?;
+                let (parts, n, r) =
+                    self.write_chunks(sink, &mut src, winner.plan, &c, &mut fallbacks)?;
+                (parts, n, Some(r))
+            }
+            (_, None) => {
+                let mut payload = match winner.file {
+                    Some(f) => f,
+                    None => open()?,
+                };
+                payload.seek(SeekFrom::Start(0))?;
+                sink.write_blob(digest.clone(), winner.info.clone(), size, &mut payload)?;
+                (vec![digest.clone()], winner.size, None)
+            }
         };
         sink.add_content(Content {
             original_digest: digest.clone(),
@@ -917,13 +1176,16 @@ impl WriterCore {
             restored_digest: None,
             prepped_size: None,
         })?;
-        self.written.push(digest.clone());
+        if chunks.as_ref().is_none_or(|c| c.not_read_back.is_none()) {
+            self.written.push(digest.clone());
+        }
         Ok(Outcome::Written {
             codec: winner.codec,
-            payload_size: winner.size,
+            payload_size,
             candidates: sizes,
             fallbacks,
             prep,
+            chunks,
         })
     }
 }
@@ -1102,6 +1364,80 @@ fn round_trip(e: &mut Encoded, digest: &Digest, size: u64) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+/// Cut with the sizes an archive records, when `opts` leaves chunking unset
+/// and they were cut by the same chunker version, so new chunks line up
+/// with old ones; anything else gets the defaults. FastCDC 2020 is the only
+/// algorithm the format names.
+fn adopt_chunking(opts: &mut Options, recorded: Option<&ChunkingParams>) {
+    let Some(p) = recorded.filter(|_| opts.chunking.is_none()) else {
+        return;
+    };
+    let sizes = ChunkSizes {
+        threshold: p.threshold,
+        min: p.min_size,
+        avg: p.avg_size,
+        max: p.max_size,
+    };
+    if p.implementation == chunk::CHUNKER_IMPL && sizes.check().is_ok() {
+        opts.chunking = Some(Chunking::On(sizes));
+    }
+}
+
+/// A chunk's octets, read from `src` and checked against its key: a file
+/// that changed since it was cut is refused, never stored under the wrong
+/// key.
+fn read_chunk(src: &mut dyn ReadSeek, c: &Cut, hash: HashAlgorithm) -> Result<Vec<u8>> {
+    let mut data = buffer(c.len, "a chunk")?;
+    src.seek(SeekFrom::Start(c.offset))?;
+    io::Read::take(&mut *src, c.len).read_to_end(&mut data)?;
+    if data.len() as u64 != c.len || Digest::of(hash, &data) != c.key {
+        return Err(Error::Io(io::Error::other(
+            "the file changed while it was read",
+        )));
+    }
+    Ok(data)
+}
+
+/// The `stored` codec's info.
+fn stored_info(settings: &CodecSettings, len: u64) -> Result<CodecInfo> {
+    codec::encode(
+        Plan::Stored,
+        settings,
+        len,
+        &mut io::empty(),
+        &mut io::sink(),
+    )
+}
+
+/// Encode one chunk with `plan` and decode it again, checking it against
+/// `key`: the payload, or `None` to store the chunk as it is, when the plan
+/// is `stored` or doesn't make it smaller.
+fn encode_chunk(
+    plan: Plan,
+    settings: &CodecSettings,
+    data: &[u8],
+    key: &Digest,
+) -> Result<(CodecInfo, Option<Vec<u8>>)> {
+    let len = data.len() as u64;
+    if plan == Plan::Stored {
+        return Ok((stored_info(settings, len)?, None));
+    }
+    let mut out = Vec::new();
+    let info = codec::encode(plan, settings, len, &mut &data[..], &mut out)?;
+    if out.len() >= data.len() {
+        return Ok((stored_info(settings, len)?, None));
+    }
+    let mut w = HashWriter::new(key.check_plain("a chunk's key")?);
+    codec::decode(&info, len, &mut &out[..], &mut w, &ReaderLimits::default())?;
+    if w.len != len || w.hasher.finalize() != key.bytes() {
+        return Err(Error::DigestMismatch(format!(
+            "the {} codec doesn't restore a chunk",
+            codec::name(plan.codec())
+        )));
+    }
+    Ok((info, Some(out)))
 }
 
 /// What [`ArchiveReader::verify`] checked.
@@ -1728,6 +2064,103 @@ mod tests {
         );
     }
 
+    #[test]
+    fn an_append_adopts_only_recorded_sizes_it_can_cut_with() {
+        let recorded = ChunkSizes {
+            threshold: 65536,
+            min: 4096,
+            avg: 8192,
+            max: 32768,
+        }
+        .params();
+        let mut opts = Options::default();
+        adopt_chunking(&mut opts, Some(&recorded));
+        assert!(
+            matches!(opts.chunking, Some(Chunking::On(s)) if s.min == 4096 && s.threshold == 65536)
+        );
+        // Sizes set in the options win.
+        let mut off = Options {
+            chunking: Some(Chunking::Off),
+            ..Options::default()
+        };
+        adopt_chunking(&mut off, Some(&recorded));
+        assert!(matches!(off.chunking, Some(Chunking::Off)));
+        // Nothing recorded, or sizes this chunker can't take: the defaults.
+        let mut none = Options::default();
+        adopt_chunking(&mut none, None);
+        assert!(none.chunking.is_none());
+        let odd = ChunkingParams {
+            min_size: 4095,
+            ..recorded.clone()
+        };
+        adopt_chunking(&mut none, Some(&odd));
+        assert!(none.chunking.is_none());
+        let older = ChunkingParams {
+            implementation: "fastcdc 4.0.0".into(),
+            ..recorded
+        };
+        adopt_chunking(&mut none, Some(&older));
+        assert!(none.chunking.is_none());
+    }
+
+    #[test]
+    fn a_chunk_that_changed_since_it_was_cut_is_refused() {
+        let hash = HashAlgorithm::default();
+        let data = text(100);
+        let c = Cut {
+            offset: 10,
+            len: 20,
+            key: Digest::of(hash, &data[10..30]),
+        };
+        let mut src = Cursor::new(data.clone());
+        assert_eq!(read_chunk(&mut src, &c, hash).expect("read"), &data[10..30]);
+        let other = Cut {
+            key: Digest::of(hash, b"something else"),
+            ..c.clone()
+        };
+        let e = read_chunk(&mut src, &other, hash).expect_err("changed");
+        assert!(e.to_string().contains("changed while it was read"), "{e}");
+        let past = Cut { offset: 90, ..c };
+        assert!(read_chunk(&mut src, &past, hash).is_err(), "cut short");
+    }
+
+    #[test]
+    fn chunks_are_encoded_only_when_that_makes_them_smaller() {
+        let hash = HashAlgorithm::default();
+        let settings = CodecSettings::default();
+        let zstd = Plan::Zstd {
+            level: 3,
+            long_distance: false,
+        };
+        let t = text(20_000);
+        let key = Digest::of(hash, &t);
+        let (info, out) = encode_chunk(zstd, &settings, &t, &key).expect("encode");
+        assert_eq!(info.codec, StepId::Builtin(Codec::Zstd as u32));
+        assert!(out.expect("encoded").len() < t.len());
+        let (info, out) = encode_chunk(Plan::Stored, &settings, &t, &key).expect("stored");
+        assert_eq!(info.codec, StepId::Builtin(Codec::Stored as u32));
+        assert!(out.is_none());
+        // Octets zstd can't shrink are stored.
+        let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+        let noise: Vec<u8> = (0..4096)
+            .map(|_| {
+                x ^= x >> 12;
+                x ^= x << 25;
+                x ^= x >> 27;
+                (x.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 56) as u8
+            })
+            .collect();
+        let (info, out) =
+            encode_chunk(zstd, &settings, &noise, &Digest::of(hash, &noise)).expect("noise");
+        assert_eq!(info.codec, StepId::Builtin(Codec::Stored as u32));
+        assert!(out.is_none());
+        // A key the decoded chunk doesn't match is a failure, never a blob
+        // under the wrong key.
+        let wrong = Digest::of(hash, b"other");
+        let e = encode_chunk(zstd, &settings, &t, &wrong).expect_err("wrong key");
+        assert!(matches!(e, Error::DigestMismatch(_)), "{e}");
+    }
+
     fn text(n: usize) -> Vec<u8> {
         b"lorem ipsum dolor sit amet "
             .iter()
@@ -1958,12 +2391,17 @@ mod tests {
         };
         let mut encoded = vec![
             Encoded {
+                plan: Plan::Stored,
                 codec: Codec::Stored,
                 info: stored_info,
                 file: None,
                 size: data.len() as u64,
             },
             Encoded {
+                plan: Plan::Zstd {
+                    level: 3,
+                    long_distance: false,
+                },
                 codec: Codec::Zstd,
                 info: zstd_info.clone(),
                 file: Some(junk),
@@ -1998,6 +2436,10 @@ mod tests {
         .expect("encode");
         let len = other.stream_position().expect("pos");
         let mut only = vec![Encoded {
+            plan: Plan::Zstd {
+                level: 3,
+                long_distance: false,
+            },
             codec: Codec::Zstd,
             info,
             file: Some(other),

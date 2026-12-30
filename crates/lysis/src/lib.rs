@@ -11,6 +11,7 @@
 #![cfg_attr(coverage_nightly, feature(coverage_attribute))]
 
 pub mod archive;
+pub mod chunk;
 pub mod codec;
 pub mod container;
 pub mod error;

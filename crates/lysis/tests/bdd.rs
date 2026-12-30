@@ -7,7 +7,10 @@ use cucumber::{World, given, then, when};
 use der::asn1::GeneralizedTime;
 use der::{Decode, Encode};
 use lysis::HashAlgorithm;
-use lysis::archive::{ArchiveReader, ArchiveWriter, FileMeta, Options, Outcome, Report};
+use lysis::archive::{
+    ArchiveReader, ArchiveWriter, ChunkReport, ChunkSizes, Chunking, FileMeta, Options, Outcome,
+    Report,
+};
 use lysis::codec::{CandidateSize, XzParams, ZstdParams};
 use lysis::container::{ContainerReader, ContainerWriter, TrailerInfo, read_trailer, walk_records};
 use lysis::format::{
@@ -37,6 +40,8 @@ struct LibWorld {
     plugins: Option<FakePlugins>,
     max_plugin_stream: Option<u64>,
     prep: Option<FakePrep>,
+    /// The options the archive was started with, for an append.
+    options: Option<Options>,
 }
 
 /// What the fake plugins do with what they are asked to undo.
@@ -2387,6 +2392,270 @@ fn prep_asked_takes(world: &mut LibWorld, path: String) {
 fn prep_asked_nothing(world: &mut LibWorld) {
     let log = world.prep.as_ref().expect("prep").log.borrow().clone();
     assert!(log.is_empty(), "{log:?}");
+}
+
+// Chunking.
+
+fn chunking_options(threshold: u64, min: u64, max: u64, avg: u64) -> Options {
+    Options {
+        chunking: Some(Chunking::On(ChunkSizes {
+            threshold,
+            min,
+            avg,
+            max,
+        })),
+        ..Options::default()
+    }
+}
+
+#[given(
+    expr = "a new archive chunking files of at least {int} octets into chunks of {int} to {int} octets, {int} on average"
+)]
+fn new_chunking(world: &mut LibWorld, threshold: u64, min: u64, max: u64, avg: u64) {
+    let opts = chunking_options(threshold, min, max, avg);
+    world.options = Some(opts.clone());
+    world.archive_writer =
+        Some(ArchiveWriter::create(Cursor::new(Vec::new()), opts).expect("create"));
+}
+
+#[given(
+    expr = "a new archive with prep plugins that work, chunking files of at least {int} octets into chunks of {int} to {int} octets, {int} on average"
+)]
+fn new_prep_chunking(world: &mut LibWorld, threshold: u64, min: u64, max: u64, avg: u64) {
+    let prep = FakePrep::new(PrepMode::Work);
+    let opts = chunking_options(threshold, min, max, avg);
+    world.options = Some(opts.clone());
+    let mut w = ArchiveWriter::create(Cursor::new(Vec::new()), opts).expect("create");
+    w.set_prep_plugins(Box::new(prep.clone()));
+    world.archive_writer = Some(w);
+    world.prep = Some(prep);
+}
+
+#[given("a new archive with chunking off")]
+fn new_chunking_off(world: &mut LibWorld) {
+    let opts = Options {
+        chunking: Some(Chunking::Off),
+        ..Options::default()
+    };
+    world.options = Some(opts.clone());
+    world.archive_writer =
+        Some(ArchiveWriter::create(Cursor::new(Vec::new()), opts).expect("create"));
+}
+
+#[when(
+    expr = "I try to start an archive chunking files of at least {int} octets into chunks of {int} to {int} octets, {int} on average"
+)]
+fn try_chunking(world: &mut LibWorld, threshold: u64, min: u64, max: u64, avg: u64) {
+    world.error = ArchiveWriter::create(
+        Cursor::new(Vec::new()),
+        chunking_options(threshold, min, max, avg),
+    )
+    .err()
+    .map(|e| e.to_string());
+}
+
+/// Bytes no codec can shrink, unlike [`random_bytes`]'s.
+fn other_random_bytes(n: usize) -> Vec<u8> {
+    let mut x: u64 = 0x1234_5678_9abc_def1;
+    (0..n)
+        .map(|_| {
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            (x.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 56) as u8
+        })
+        .collect()
+}
+
+#[when(expr = "I add {string} holding {int} other random bytes, then the bytes of {string}")]
+fn add_prefix_then(world: &mut LibWorld, path: String, n: usize, other: String) {
+    let mut data = other_random_bytes(n);
+    data.extend_from_slice(&world.added[&other]);
+    add_bytes(world, &path, data);
+}
+
+#[when(expr = "I add {string} holding the bytes of {string} with {int} octets inserted at {int}")]
+fn add_inserted(world: &mut LibWorld, path: String, other: String, n: usize, at: usize) {
+    let mut data = world.added[&other].clone();
+    let extra = other_random_bytes(n);
+    data.splice(at..at, extra);
+    add_bytes(world, &path, data);
+}
+
+#[when(
+    expr = "I add {string} holding {int} bytes of repeated text, then {int} random bytes, then {int} bytes of repeated text"
+)]
+fn add_mixed(world: &mut LibWorld, path: String, a: usize, b: usize, c: usize) {
+    let mut data = repeated_text(a);
+    data.extend(other_random_bytes(b));
+    data.extend(repeated_text(c));
+    add_bytes(world, &path, data);
+}
+
+/// The decoded sizes of a content's parts, in order.
+fn part_sizes(world: &LibWorld, path: &str) -> Vec<u64> {
+    let c = content_of_path(world, path);
+    let mut r = ContainerReader::open(Cursor::new(world.archive.clone())).expect("open");
+    c.parts
+        .iter()
+        .map(|k| r.blob_info(k).expect("blob").decoded_size)
+        .collect()
+}
+
+#[when(expr = "I append {string} holding the first {int} chunks of {string}")]
+fn append_first_chunks(world: &mut LibWorld, path: String, n: usize, other: String) {
+    let len: u64 = part_sizes(world, &other).iter().take(n).sum();
+    let data = world.added[&other][..usize::try_from(len).expect("small")].to_vec();
+    let opts = world.options.clone().unwrap_or_default();
+    world.archive_writer =
+        Some(ArchiveWriter::append(Cursor::new(world.archive.clone()), opts).expect("append"));
+    add_bytes(world, &path, data);
+    finish_new(world);
+}
+
+#[when(
+    expr = "I append {string} holding the first {int} chunks of {string}, with prep plugins that work"
+)]
+fn append_first_chunks_prep(world: &mut LibWorld, path: String, n: usize, other: String) {
+    let len: u64 = part_sizes(world, &other).iter().take(n).sum();
+    let data = world.added[&other][..usize::try_from(len).expect("small")].to_vec();
+    let opts = world.options.clone().unwrap_or_default();
+    let prep = FakePrep::new(PrepMode::Work);
+    let mut w = ArchiveWriter::append(Cursor::new(world.archive.clone()), opts).expect("append");
+    w.set_prep_plugins(Box::new(prep.clone()));
+    world.archive_writer = Some(w);
+    world.prep = Some(prep);
+    add_bytes(world, &path, data);
+    finish_new(world);
+}
+
+#[when(
+    expr = "I append {string} holding the bytes of {string} with {int} octets inserted at {int}, with the default options"
+)]
+fn append_inserted_default(world: &mut LibWorld, path: String, other: String, n: usize, at: usize) {
+    world.archive_writer = Some(
+        ArchiveWriter::append(Cursor::new(world.archive.clone()), Options::default())
+            .expect("append"),
+    );
+    add_inserted(world, path, other, n, at);
+    finish_new(world);
+}
+
+#[then(expr = "the content of {string} has {int} part(s)")]
+fn parts_count(world: &mut LibWorld, path: String, n: usize) {
+    assert_eq!(content_of_path(world, &path).parts.len(), n);
+}
+
+#[then(expr = "the content of {string} has more than {int} part(s)")]
+fn parts_more(world: &mut LibWorld, path: String, n: usize) {
+    let got = content_of_path(world, &path).parts.len();
+    assert!(got > n, "{got} parts");
+}
+
+#[then(expr = "the content of {string} has more than {int} parts, none longer than {int} octets")]
+fn parts_bounded(world: &mut LibWorld, path: String, n: usize, max: u64) {
+    let sizes = part_sizes(world, &path);
+    assert!(sizes.len() > n, "{} parts", sizes.len());
+    assert!(sizes.iter().all(|&s| s <= max), "{sizes:?}");
+}
+
+#[then(expr = "the parts of {string} add up to {int} octets")]
+fn parts_sum(world: &mut LibWorld, path: String, n: u64) {
+    assert_eq!(part_sizes(world, &path).iter().sum::<u64>(), n);
+}
+
+#[then("the manifest records no chunking")]
+fn no_chunking(world: &mut LibWorld) {
+    let r = ContainerReader::open(Cursor::new(world.archive.clone())).expect("open");
+    assert!(r.manifest().chunking.is_none());
+}
+
+#[then(
+    expr = "the manifest records FastCDC 2020 by {string} with a threshold of {int} and chunks of {int}, {int} and {int} octets"
+)]
+fn records_chunking(
+    world: &mut LibWorld,
+    implementation: String,
+    threshold: u64,
+    min: u64,
+    avg: u64,
+    max: u64,
+) {
+    let r = ContainerReader::open(Cursor::new(world.archive.clone())).expect("open");
+    let c = r.manifest().chunking.clone().expect("chunking");
+    assert_eq!(c.algorithm, lysis::format::ChunkingAlgorithm::FastCdc2020);
+    assert_eq!(c.implementation, implementation);
+    assert_eq!(
+        (c.threshold, c.min_size, c.avg_size, c.max_size),
+        (threshold, min, avg, max)
+    );
+}
+
+fn chunk_report(world: &LibWorld, path: &str) -> ChunkReport {
+    let report = world.report.as_ref().expect("no report");
+    let f = report.files.iter().find(|f| f.path == path).expect("file");
+    match &f.outcome {
+        Outcome::Written { chunks, .. } => chunks.clone().expect("chunked"),
+        o => panic!("{path} wasn't written: {o:?}"),
+    }
+}
+
+#[then(expr = "the report says {string} was cut into as many chunks as it has parts, all new")]
+fn chunks_all_new(world: &mut LibWorld, path: String) {
+    let c = chunk_report(world, &path);
+    assert_eq!(c.count, content_of_path(world, &path).parts.len());
+    assert_eq!((c.new, c.reused), (c.count, 0));
+}
+
+#[then(expr = "the report says {string} reused at least {int} chunks")]
+fn chunks_reused(world: &mut LibWorld, path: String, n: usize) {
+    let c = chunk_report(world, &path);
+    assert!(c.reused >= n, "{c:?}");
+    assert_eq!(c.new + c.reused, c.count);
+}
+
+#[then(expr = "the report says {string} reused all but at most {int} of its chunks")]
+fn chunks_mostly_reused(world: &mut LibWorld, path: String, n: usize) {
+    let c = chunk_report(world, &path);
+    assert!(c.new <= n, "{c:?}");
+    assert!(c.reused > 0, "{c:?}");
+}
+
+#[then(expr = "the report says every chunk of {string} was already in the archive")]
+fn chunks_found(world: &mut LibWorld, path: String) {
+    let report = world.report.as_ref().expect("no report");
+    let f = report.files.iter().find(|f| f.path == path).expect("file");
+    let parts = content_of_path(world, &path).parts.len();
+    assert_eq!(
+        f.outcome,
+        Outcome::ChunksFound {
+            chunks: parts,
+            not_read_back: None
+        }
+    );
+}
+
+#[then(expr = "the archive stores fewer blobs than {string} has parts")]
+fn fewer_blobs(world: &mut LibWorld, path: String) {
+    let r = ContainerReader::open(Cursor::new(world.archive.clone())).expect("open");
+    let blobs = r.manifest().blobs.len();
+    let parts = content_of_path(world, &path).parts.len();
+    assert!(blobs < parts, "{blobs} blobs for {parts} parts");
+}
+
+#[then(
+    expr = "some chunks of {string} are kept with the codec {string} and some with another codec"
+)]
+fn mixed_codecs(world: &mut LibWorld, path: String, codec: String) {
+    let c = content_of_path(world, &path);
+    let mut r = ContainerReader::open(Cursor::new(world.archive.clone())).expect("open");
+    let names: Vec<&str> = c
+        .parts
+        .iter()
+        .map(|k| name_of(r.blob_info(k).expect("blob").codec.codec))
+        .collect();
+    assert!(names.contains(&codec.as_str()), "{names:?}");
+    assert!(names.iter().any(|n| *n != codec), "{names:?}");
 }
 
 #[tokio::main]
