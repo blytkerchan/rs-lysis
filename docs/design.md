@@ -499,10 +499,11 @@ Encryption is optional. Without it, archives are exactly as described above. Wit
 - Each **key epoch** (see "Appending" below) has a random 32-octet **content key** (CK), drawn from the operating system's random generator.
 - CK is wrapped by one or more **key slots**. Whoever can open any one slot gets CK.
   - **Recipient slot.** The writer encapsulates to the recipient's encapsulation key with the PQ/T hybrid protocol KEM from Ronald's white paper "KEM for AMP and DNP3-SL" (v0.6, 18 December 2026, section 9), using the Lysis parameterisation below. The KEM's 32-octet output is the key-encryption key (KEK).
-  - **Password slot.** P = Argon2id(password, salt, parameters), 32 octets. Then KEK = HKDF with the epoch's hash: HKDF-Extract with an empty salt and P as the input key, then HKDF-Expand to 32 octets with info = `"Lysis password KEK"` followed by the DER encoding of the slot's `KekContext` (below). PBKDF2, where it is kept, takes Argon2id's place in the same steps.
+  - **Password slot.** P = Argon2id(password, salt, parameters), 32 octets. Then KEK = HKDF with the epoch's hash: HKDF-Extract with the slot's own random 32-octet `kekSalt` and P as the input key, then HKDF-Expand to 32 octets with info = `"Lysis password KEK"` followed by the DER encoding of the slot's `KekContext` (below). PBKDF2, where it is kept, takes Argon2id's place in the same steps.
   - **Key wrap** (decided by Ronald, 2026-12-19). Every slot wraps CK with AES-256 Key Wrap (RFC 3394) under its KEK, which gives 40 octets. Key Wrap is made for wrapping keys, needs no nonce and is what CMS uses. The algorithm is named by OID in the epoch record (`keyWrap`, today `id-aes256-wrap`, `2.16.840.1.101.3.4.1.45`, parameters absent as RFC 3565 says), so a later version can choose another wrap. Its 64-bit integrity check is enough here, because forging a wrapped key can only be tried one decryption at a time.
-  - **Binding.** Both kinds of KEK are derived from a `KekContext`: the DER `ArchiveHeader`, the epoch number, the epoch's AEAD, key-wrap and hash identifiers, and the slot's own public parameters (for a recipient slot its `PqtKemParams`, recipient digest and salt; for a password slot its `kdf` identifier with all its parameters, salt included). A slot copied into another archive or another epoch, or one whose OIDs were changed, gives a different KEK, so the unwrap's integrity check fails and nothing is downgraded.
-- **CK goes through HKDF-Extract first.** Everything derived from CK starts from PRK = HKDF-Extract(empty salt, CK) with the epoch's hash, because RFC 5869 wants a PRK at least as long as the hash's output, and CK is 32 octets while SHA-384 and SHA-512 give 48 and 64.
+  - **Binding.** Both kinds of KEK are derived from a `KekContext`: the DER `ArchiveHeader`, the epoch number, the epoch's AEAD, key-wrap and hash identifiers, and the slot's own public parameters (for a recipient slot its `PqtKemParams`, recipient digest and salt; for a password slot its `kdf` identifier with all its parameters, salt included, and its `kekSalt`). A slot copied into another archive or another epoch, or one whose OIDs were changed, gives a different KEK, so the unwrap's integrity check fails and nothing is downgraded.
+- **CK goes through HKDF-Extract first.** Everything derived from CK starts from PRK = HKDF-Extract(`ckSalt`, CK) with the epoch's hash, because RFC 5869 wants a PRK at least as long as the hash's output, and CK is 32 octets while SHA-384 and SHA-512 give 48 and 64. `ckSalt` is a random 32-octet value stored in the epoch record.
+- **No empty HKDF salts** (Ronald, 2026-12-30). Every HKDF-Extract in Lysis takes a pseudo-random salt, not an empty one, so the step stays a PRF when either input is seen as the key (the dual-PRF argument). Ronald's rule is a public digest of the contents where that works, and a random value otherwise. A digest of the contents doesn't work here: the salt is needed before anything is decrypted, so it would have to be stored in the clear, and a stored plaintext digest would let anyone confirm a guessed file. So every salt is random and stored beside what it salts: `ckSalt` in the epoch record, `kekSalt` in each password slot, and the per-record `salt` of every sealed blob and manifest (already random). `ckSalt` is bound through the CK commitment and the manifest's `keyEpochDigest`; `kekSalt` is in the slot's `KekContext`.
 - **Key commitment** (security review, Ronald, 2026-12-19). The epoch record carries `ckCommitment`, 32 octets: HKDF-Expand(PRK, info = `"Lysis CK commitment"` followed by the DER of a `CommitmentContext`, which holds the DER `ArchiveHeader` and the epoch number). After a slot unwraps CK (the key-wrap check passed), a reader recomputes the commitment and compares in constant time; a mismatch means the archive is refused, not that the next slot is tried. A slot whose unwrap fails (a wrong password, or a slot for someone else) is simply skipped. The key-wrap checks only show that each slot holds *some* key, so without the commitment a writer could give different recipients different keys and so different contents.
 - From the PRK, HKDF-Expand with the epoch's hash derives four subkeys, each with its own info string: the blob master key, the manifest master key, the index key (keyed digests for dedup) and the chunker seed (64 bits, for keyed FastCDC). The two master keys never encrypt anything themselves; every sealed record gets its own key from them (see "Encrypting blobs and the manifest").
 
@@ -905,6 +906,7 @@ KeyEpoch ::= SEQUENCE {
     hash         [0] AlgorithmIdentifier OPTIONAL,
                                          -- for the CK subkeys, password KEKs and keyed
                                          -- digests; absent = the header's digestAlgorithm
+    ckSalt       OCTET STRING (SIZE (32)),  -- random per epoch; PRK = HKDF-Extract(ckSalt, CK)
     ckCommitment OCTET STRING (SIZE (32)),  -- HKDF-Expand(PRK, "Lysis CK commitment" ||
                                          -- DER(CommitmentContext)); checked after unwrapping
     slots        SEQUENCE SIZE (1..256) OF KeySlot  -- at most 16 of them password slots
@@ -947,6 +949,8 @@ HybridKemParams ::= SEQUENCE {
 PasswordSlot ::= SEQUENCE {
     kdf         AlgorithmIdentifier,     -- id-vlinder-argon2id with Argon2idParams,
                                          -- or id-PBKDF2 with PBKDF2-params (RFC 8018)
+    kekSalt     OCTET STRING (SIZE (32)),  -- random per slot; the HKDF-Extract salt
+                                         -- that turns the KDF's output into the KEK
     wrappedKey  OCTET STRING (SIZE (40))  -- AES-256 Key Wrap of CK under the KEK
 }
 
@@ -963,7 +967,9 @@ KekContext ::= SEQUENCE {
             kem          PqtKemParams,
             recipientId  Digest,
             salt         OCTET STRING (SIZE (32)) },
-        password  [1] AlgorithmIdentifier  -- the slot's kdf, salt included
+        password  [1] SEQUENCE {
+            kdf      AlgorithmIdentifier,  -- the slot's kdf, its salt included
+            kekSalt  OCTET STRING (SIZE (32)) }
     }
 }
 
