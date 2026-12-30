@@ -9,7 +9,8 @@ use std::sync::OnceLock;
 use lysis::container::{ContainerReader, ContainerWriter, check_path, read_trailer, walk_records};
 use lysis::der::{Decode, Encode};
 use lysis::format::{
-    ArchiveHeader, Codec, Digest, Manifest, RecordKind, Trailer, peek_version, wrap_record,
+    ArchiveHeader, Argon2idParams, Codec, Digest, KeyEpoch, Manifest, RecordKind, Sealed, Sealing,
+    Trailer, peek_version, wrap_record,
 };
 
 /// Find and check the trailer. This target only looks for panics and hangs:
@@ -39,6 +40,117 @@ pub fn der_records(data: &[u8]) {
         assert_eq!(t.to_der().expect("re-encode trailer"), data, "trailer");
         let _ = t.offset();
         let _ = t.compute_check();
+    }
+    if let Ok(e) = KeyEpoch::from_der(data) {
+        assert_eq!(e.to_der().expect("re-encode epoch"), data, "key epoch");
+        let _ = e.check();
+    }
+    if let Ok(p) = Argon2idParams::from_der(data) {
+        assert_eq!(
+            p.to_der().expect("re-encode params"),
+            data,
+            "Argon2id parameters"
+        );
+    }
+    if let Ok(s) = Sealing::from_der(data) {
+        assert_eq!(s.to_der().expect("re-encode sealing"), data, "sealing");
+    }
+    if let Ok(s) = Sealed::from_der(data) {
+        assert_eq!(s.to_der().expect("re-encode sealed"), data, "sealed");
+    }
+}
+
+/// The header the password-slot target opens epochs under.
+fn fuzz_header() -> &'static [u8] {
+    static HEADER: OnceLock<Vec<u8>> = OnceLock::new();
+    HEADER.get_or_init(|| {
+        ArchiveHeader {
+            version: lysis::format::VERSION_V1,
+            digest_algorithm: lysis::HashAlgorithm::Sha2_256,
+            created: lysis::der::asn1::GeneralizedTime::from_unix_duration(
+                std::time::Duration::from_secs(1_767_225_600),
+            )
+            .expect("time"),
+            tool: None,
+        }
+        .to_der()
+        .expect("header")
+    })
+}
+
+/// Limits small enough that no input makes a run slow.
+fn password_limits() -> lysis::crypt::PasswordLimits {
+    lysis::crypt::PasswordLimits {
+        max_memory_kib: 256,
+        max_iterations: 2,
+        max_parallelism: 2,
+        budget_kib_iterations: 1024,
+    }
+}
+
+/// Open the input as a key epoch with the password "pw", and as a sealed
+/// record under a fixed key.
+///
+/// - A decoded epoch encodes back to the same octets.
+/// - Opening never runs Argon2id past the limits it was given, and a slot
+///   that opens gives a key that matches the commitment.
+/// - A sealed record opens only if its framing is canonical, and what
+///   opens seals back to the same octets.
+pub fn password_slots(data: &[u8]) {
+    use lysis::crypt::{Aead, OpenReader, RecordKey, SealWriter};
+    if let Ok(e) = KeyEpoch::from_der(data) {
+        assert_eq!(e.to_der().expect("re-encode epoch"), data, "key epoch");
+        let mut budget = lysis::crypt::PasswordBudget::new(password_limits());
+        let opened = lysis::crypt::open_epoch(fuzz_header(), &e, b"pw", &mut budget);
+        if opened.is_ok() {
+            // Every Argon2id slot was charged, whichever opened, counted here
+            // from the slots themselves.
+            let cost: u64 = e
+                .slots
+                .iter()
+                .filter_map(|s| match s {
+                    lysis::format::KeySlot::Password(p) => {
+                        lysis::format::Argon2idParams::from_identifier(&p.kdf).ok()
+                    }
+                    lysis::format::KeySlot::Recipient(_) => None,
+                })
+                .map(|p| p.memory_kib * p.iterations)
+                .sum();
+            assert_eq!(budget.spent(), cost, "every Argon2id slot is charged");
+        }
+        if let Ok(Some((ck, keys))) = opened {
+            // The key that opened matches the commitment the epoch carries.
+            let ctx = lysis::crypt::EpochContext {
+                header: fuzz_header(),
+                epoch: e.epoch,
+                aead: lysis::crypt::Aead::from_oid(&e.aead).expect("an epoch that opened"),
+                hash: e.hash.as_ref().map_or_else(
+                    || {
+                        lysis::format::ArchiveHeader::from_der(fuzz_header())
+                            .expect("header")
+                            .digest_algorithm
+                    },
+                    |id| lysis::HashAlgorithm::from_identifier(id).expect("hash"),
+                ),
+            };
+            let again = lysis::crypt::epoch_keys_for(&ctx, &e, &ck).expect("keys");
+            assert_eq!(again.commitment, keys.commitment, "the same keys");
+            assert_eq!(&again.commitment[..], e.ck_commitment.as_bytes());
+        }
+    }
+    let key = RecordKey::from_parts([7; 32], [9; 7]);
+    let mut src = Cursor::new(data);
+    let len = data.len() as u64;
+    if let Ok(mut r) = OpenReader::new(&mut src, Aead::Aes256GcmSiv, &key, b"aad", 4096, len) {
+        let mut plain = Vec::new();
+        if std::io::Read::read_to_end(&mut r, &mut plain).is_ok() {
+            let mut again = Vec::new();
+            let mut w = SealWriter::new(&mut again, Aead::Aes256GcmSiv, &key, b"aad", 4096)
+                .expect("writer");
+            std::io::Write::write_all(&mut w, &plain).expect("seal");
+            w.finish().expect("finish");
+            assert_eq!(again, data, "an opened record seals back to itself");
+        }
     }
 }
 
@@ -666,6 +778,83 @@ mod tests {
             ("spare-root", lysis_testkit::signed_der(&m, 1)),
             ("tampered", signed.to_der().expect("encode")),
         ]
+    }
+
+    fn epoch_seeds() -> Vec<(&'static str, Vec<u8>)> {
+        use lysis::crypt::{
+            Aead, ContentKey, EpochContext, PasswordSpec, RecordKey, SealWriter, make_epoch,
+        };
+        let ctx = EpochContext {
+            header: fuzz_header(),
+            epoch: 0,
+            aead: Aead::Aes256GcmSiv,
+            hash: lysis::HashAlgorithm::Sha2_256,
+        };
+        let mut params = lysis::format::Argon2idParams::new([1; 32]);
+        params.memory_kib = 64;
+        params.iterations = 1;
+        params.parallelism = 1;
+        let ck = ContentKey::from_bytes([3; 32]);
+        let one = make_epoch(
+            &ctx,
+            &ck,
+            &[PasswordSpec::new(b"pw", params.clone())],
+            &lysis::crypt::PasswordLimits::default(),
+        )
+        .expect("epoch");
+        let two = make_epoch(
+            &ctx,
+            &ck,
+            &[
+                PasswordSpec::new(b"other", params.clone()),
+                PasswordSpec::new(b"pw", params),
+            ],
+            &lysis::crypt::PasswordLimits::default(),
+        )
+        .expect("epoch");
+        let key = RecordKey::from_parts([7; 32], [9; 7]);
+        let mut sealed = Vec::new();
+        let mut w =
+            SealWriter::new(&mut sealed, Aead::Aes256GcmSiv, &key, b"aad", 4096).expect("w");
+        std::io::Write::write_all(&mut w, &[0x5a; 5000]).expect("seal");
+        w.finish().expect("finish");
+        vec![
+            ("one-slot", one.to_der().expect("der")),
+            ("two-slots", two.to_der().expect("der")),
+            ("sealed-5000", sealed),
+        ]
+    }
+
+    /// Writes the epoch seeds: run with `--ignored`. The salts are random,
+    /// so each run gives other octets.
+    #[test]
+    #[ignore = "writes the seeds"]
+    fn write_epoch_seeds() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("seeds/epochs");
+        std::fs::create_dir_all(&dir).expect("dir");
+        for (name, der) in epoch_seeds() {
+            std::fs::write(dir.join(name), der).expect("write");
+        }
+    }
+
+    /// The epoch seeds open with "pw" within the fuzz limits, and the sealed
+    /// one opens under the target's key.
+    #[test]
+    fn the_epoch_seeds_open() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("seeds/epochs");
+        for name in ["one-slot", "two-slots"] {
+            let der = std::fs::read(dir.join(name)).expect("seed");
+            let e = KeyEpoch::from_der(&der).expect("an epoch");
+            let opened = lysis::crypt::open_epoch(
+                fuzz_header(),
+                &e,
+                b"pw",
+                &mut lysis::crypt::PasswordBudget::new(password_limits()),
+            );
+            assert!(matches!(opened, Ok(Some(_))), "{name}: {opened:?}");
+            password_slots(&der);
+        }
+        password_slots(&std::fs::read(dir.join("sealed-5000")).expect("seed"));
     }
 
     /// Writes the plugin manifest seeds: run with `--ignored` after the test

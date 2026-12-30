@@ -13,10 +13,15 @@ use lysis::archive::{
 };
 use lysis::codec::{CandidateSize, XzParams, ZstdParams};
 use lysis::container::{ContainerReader, ContainerWriter, TrailerInfo, read_trailer, walk_records};
+use lysis::crypt::{
+    self, Aead, Argon2Profile, ContentKey, EpochContext, OpenReader, PasswordBudget,
+    PasswordLimits, PasswordSpec, SealWriter,
+};
 use lysis::format::{
     ArchiveHeader, Codec, CodecInfo, Content, Digest, FileEntry, Manifest, PrepStep, RecordKind,
     StepId, Trailer, TransformUse, VERSION_V1, encode_record,
 };
+use lysis::format::{Argon2idParams, KeyEpoch, KeySlot, PasswordSlot};
 use lysis::limits::ReaderLimits;
 
 type Writer = ContainerWriter<Cursor<Vec<u8>>>;
@@ -42,6 +47,25 @@ struct LibWorld {
     prep: Option<FakePrep>,
     /// The options the archive was started with, for an append.
     options: Option<Options>,
+    /// Password slots and sealed records.
+    crypt: CryptWorld,
+}
+
+/// The state of the password slot and sealed record scenarios.
+#[derive(Debug, Default)]
+struct CryptWorld {
+    header: Vec<u8>,
+    epoch_number: u64,
+    content_key: Option<ContentKey>,
+    epoch: Option<KeyEpoch>,
+    opened: Option<Option<ContentKey>>,
+    error: Option<lysis::Error>,
+    plain: Vec<u8>,
+    sealed: Vec<u8>,
+    released: usize,
+    aad: Vec<u8>,
+    open_aad: Option<Vec<u8>>,
+    open_label: Option<&'static [u8]>,
 }
 
 /// What the fake plugins do with what they are asked to undo.
@@ -2712,6 +2736,497 @@ fn fewer_blobs(world: &mut LibWorld, path: String) {
     assert!(blobs < parts, "{blobs} blobs for {parts} parts");
 }
 
+// Password slots and sealed records ---------------------------------------
+
+fn crypt_header(tool: &str) -> Vec<u8> {
+    use lysis::der::Encode as _;
+    lysis::format::ArchiveHeader {
+        version: lysis::format::VERSION_V1,
+        digest_algorithm: lysis::HashAlgorithm::Sha2_256,
+        created: lysis::der::asn1::GeneralizedTime::from_unix_duration(
+            std::time::Duration::from_secs(1_767_225_600),
+        )
+        .expect("time"),
+        tool: Some(tool.into()),
+    }
+    .to_der()
+    .expect("header")
+}
+
+fn epoch_context(world: &LibWorld) -> EpochContext<'_> {
+    EpochContext {
+        header: &world.crypt.header,
+        epoch: world.crypt.epoch_number,
+        aead: Aead::Aes256GcmSiv,
+        hash: lysis::HashAlgorithm::Sha2_256,
+    }
+}
+
+#[given(
+    expr = "an encryption epoch {int} for a SHA-2-256 archive header, with AES-256-GCM-SIV and AES-256 Key Wrap"
+)]
+fn crypt_epoch(world: &mut LibWorld, epoch: u64) {
+    world.crypt.header = crypt_header("lysis test");
+    world.crypt.epoch_number = epoch;
+}
+
+fn profile(name: &str) -> Argon2Profile {
+    Argon2Profile::by_name(name).expect("known profile")
+}
+
+#[when(expr = "I make a password slot for {string} with the {string} profile")]
+fn make_slot(world: &mut LibWorld, password: String, name: String) {
+    let ck = ContentKey::random().expect("random");
+    let spec = PasswordSpec::new(
+        password.as_bytes(),
+        profile(&name).params(crypt::random_salt().expect("salt")),
+    );
+    let epoch = crypt::make_epoch(
+        &epoch_context(world),
+        &ck,
+        &[spec],
+        &PasswordLimits::default(),
+    )
+    .expect("epoch");
+    world.crypt.content_key = Some(ck);
+    world.crypt.epoch = Some(epoch);
+}
+
+/// An epoch holding `slot` as it is, made without running Argon2id.
+fn epoch_with(world: &mut LibWorld, slot: PasswordSlot) {
+    let ck = ContentKey::random().expect("random");
+    // Made with one cheap slot, which `slot` then takes the place of.
+    let mut cheap = Argon2idParams::new([4u8; 32]);
+    cheap.memory_kib = 8;
+    cheap.iterations = 1;
+    cheap.parallelism = 1;
+    let spec = PasswordSpec::new(b"cheap", cheap);
+    let mut epoch = crypt::make_epoch(
+        &epoch_context(world),
+        &ck,
+        &[spec],
+        &PasswordLimits::default(),
+    )
+    .expect("epoch");
+    epoch.slots = vec![KeySlot::Password(slot)];
+    world.crypt.content_key = Some(ck);
+    world.crypt.epoch = Some(epoch);
+}
+
+fn unopenable_slot(params: &Argon2idParams) -> PasswordSlot {
+    PasswordSlot {
+        kdf: params.identifier(),
+        kek_salt: lysis::der::asn1::OctetString::new(vec![1u8; 32]).expect("salt"),
+        wrapped_key: lysis::der::asn1::OctetString::new(vec![2u8; 40]).expect("wrapped"),
+    }
+}
+
+#[when(expr = "I make a password slot for {string} with the {string} profile, without deriving")]
+fn make_slot_underived(world: &mut LibWorld, _password: String, name: String) {
+    let params = profile(&name).params([3u8; 32]);
+    epoch_with(world, unopenable_slot(&params));
+}
+
+#[when(
+    expr = "I make a password slot for {string} with memory {int} KiB, {int} iterations and {int} lanes, without deriving"
+)]
+fn make_slot_params(
+    world: &mut LibWorld,
+    _password: String,
+    memory: u64,
+    iterations: u64,
+    lanes: u64,
+) {
+    let mut params = profile("owasp-12mib").params([3u8; 32]);
+    params.memory_kib = memory;
+    params.iterations = iterations;
+    params.parallelism = lanes;
+    epoch_with(world, unopenable_slot(&params));
+}
+
+#[when("I make a password slot whose KDF is PBKDF2")]
+fn make_pbkdf2_slot(world: &mut LibWorld) {
+    let params = profile("owasp-12mib").params([3u8; 32]);
+    let mut slot = unopenable_slot(&params);
+    slot.kdf.algorithm = lysis::der::asn1::ObjectIdentifier::new_unwrap("1.2.840.113549.1.5.12");
+    epoch_with(world, slot);
+}
+
+fn the_slot(world: &mut LibWorld) -> &mut PasswordSlot {
+    match world
+        .crypt
+        .epoch
+        .as_mut()
+        .expect("an epoch")
+        .slots
+        .first_mut()
+    {
+        Some(KeySlot::Password(p)) => p,
+        other => panic!("not a password slot: {other:?}"),
+    }
+}
+
+fn change_params(world: &mut LibWorld, f: impl FnOnce(&mut Argon2idParams)) {
+    let slot = the_slot(world);
+    let mut params = Argon2idParams::from_identifier(&slot.kdf).expect("Argon2id");
+    f(&mut params);
+    slot.kdf = params.identifier();
+}
+
+#[when("the slot is moved to an archive with another header")]
+fn moved_header(world: &mut LibWorld) {
+    world.crypt.header = crypt_header("lysis other");
+}
+
+#[when(expr = "the slot is moved to epoch {int}")]
+fn moved_epoch(world: &mut LibWorld, epoch: u64) {
+    world.crypt.epoch_number = epoch;
+    world.crypt.epoch.as_mut().expect("an epoch").epoch = epoch;
+}
+
+#[when(expr = "the slot's Argon2id memory is changed to {int} KiB")]
+fn changed_memory(world: &mut LibWorld, memory: u64) {
+    change_params(world, |p| p.memory_kib = memory);
+}
+
+#[when("the slot's KEK salt is changed")]
+fn changed_kek_salt(world: &mut LibWorld) {
+    let slot = the_slot(world);
+    let mut salt = slot.kek_salt.as_bytes().to_vec();
+    salt[0] ^= 1;
+    slot.kek_salt = lysis::der::asn1::OctetString::new(salt).expect("salt");
+}
+
+#[when("the slot's Argon2id salt is changed")]
+fn changed_argon2_salt(world: &mut LibWorld) {
+    change_params(world, |p| {
+        let mut salt = p.salt.as_bytes().to_vec();
+        salt[0] ^= 1;
+        p.salt = lysis::der::asn1::OctetString::new(salt).expect("salt");
+    });
+}
+
+#[when("a PBKDF2 slot is put before it")]
+fn pbkdf2_before(world: &mut LibWorld) {
+    let params = profile("owasp-12mib").params([3u8; 32]);
+    let mut slot = unopenable_slot(&params);
+    slot.kdf.algorithm = lysis::der::asn1::ObjectIdentifier::new_unwrap("1.2.840.113549.1.5.12");
+    let epoch = world.crypt.epoch.as_mut().expect("an epoch");
+    epoch.slots.insert(0, KeySlot::Password(slot));
+}
+
+#[when("a PBKDF2 slot with a 7-octet wrapped key is put after it")]
+fn bad_pbkdf2_after(world: &mut LibWorld) {
+    let params = profile("owasp-12mib").params([3u8; 32]);
+    let mut slot = unopenable_slot(&params);
+    slot.kdf.algorithm = lysis::der::asn1::ObjectIdentifier::new_unwrap("1.2.840.113549.1.5.12");
+    slot.wrapped_key = lysis::der::asn1::OctetString::new(vec![2u8; 7]).expect("wrapped");
+    let epoch = world.crypt.epoch.as_mut().expect("an epoch");
+    epoch.slots.push(KeySlot::Password(slot));
+}
+
+#[when(expr = "a slot with {int} Argon2id iterations is put after it")]
+fn costly_after(world: &mut LibWorld, iterations: u64) {
+    let mut params = profile("owasp-12mib").params([3u8; 32]);
+    params.iterations = iterations;
+    let epoch = world.crypt.epoch.as_mut().expect("an epoch");
+    epoch
+        .slots
+        .push(KeySlot::Password(unopenable_slot(&params)));
+}
+
+#[when("the epoch is said to use SHA-3-256")]
+fn epoch_hash(world: &mut LibWorld) {
+    world.crypt.epoch.as_mut().expect("an epoch").hash =
+        Some(lysis::HashAlgorithm::Sha3_256.identifier());
+}
+
+#[when("the epoch's commitment is changed")]
+fn changed_commitment(world: &mut LibWorld) {
+    let epoch = world.crypt.epoch.as_mut().expect("an epoch");
+    let mut c = epoch.ck_commitment.as_bytes().to_vec();
+    c[0] ^= 1;
+    epoch.ck_commitment = lysis::der::asn1::OctetString::new(c).expect("commitment");
+}
+
+fn open_slot(world: &mut LibWorld, password: &str, limits: &PasswordLimits) {
+    let epoch = world.crypt.epoch.clone().expect("an epoch");
+    let mut budget = PasswordBudget::new(*limits);
+    match crypt::open_epoch(
+        world.crypt.header.as_slice(),
+        &epoch,
+        password.as_bytes(),
+        &mut budget,
+    ) {
+        Ok(opened) => world.crypt.opened = Some(opened.map(|(ck, _)| ck)),
+        Err(e) => world.crypt.error = Some(e),
+    }
+}
+
+#[when(expr = "I open the slot with {string}")]
+fn open_with(world: &mut LibWorld, password: String) {
+    open_slot(world, &password, &PasswordLimits::default());
+}
+
+#[when(expr = "I open the slot with {string} within a budget of {int} KiB-iterations")]
+fn open_within(world: &mut LibWorld, password: String, budget: u64) {
+    let limits = PasswordLimits {
+        budget_kib_iterations: budget,
+        ..PasswordLimits::default()
+    };
+    open_slot(world, &password, &limits);
+}
+
+#[then("the slot gives back the content key")]
+fn slot_opened(world: &mut LibWorld) {
+    let opened = world.crypt.opened.as_ref().expect("opened, not failed");
+    let ck = opened.as_ref().expect("the slot opens");
+    assert_eq!(
+        ck.bytes(),
+        world.crypt.content_key.as_ref().expect("key").bytes()
+    );
+}
+
+#[then("the content key matches the epoch's commitment")]
+fn commitment_matches(world: &mut LibWorld) {
+    let epoch = world.crypt.epoch.as_ref().expect("an epoch");
+    let ck = world.crypt.content_key.as_ref().expect("key");
+    let keys = crypt::epoch_keys_for(&epoch_context(world), epoch, ck).expect("keys");
+    crypt::check_commitment(&keys, epoch.ck_commitment.as_bytes()).expect("commitment");
+}
+
+#[then("the slot doesn't open")]
+fn slot_closed(world: &mut LibWorld) {
+    assert!(world.crypt.error.is_none(), "{:?}", world.crypt.error);
+    assert!(
+        matches!(world.crypt.opened, Some(None)),
+        "{:?}",
+        world.crypt.opened
+    );
+}
+
+#[then(expr = "opening the slot fails, saying {string}")]
+fn opening_slot_fails(world: &mut LibWorld, text: String) {
+    let e = world.crypt.error.as_ref().expect("an error");
+    assert!(e.to_string().contains(&text), "{e}");
+}
+
+#[then("no key was derived")]
+fn nothing_derived(world: &mut LibWorld) {
+    assert!(
+        matches!(world.crypt.error, Some(lysis::Error::Limit(_))),
+        "a limit is checked before any derivation: {:?}",
+        world.crypt.error
+    );
+}
+
+#[then("the slot's Argon2id parameters hold only the salt")]
+fn only_salt(world: &mut LibWorld) {
+    use lysis::der::Encode as _;
+    let slot = the_slot(world).clone();
+    let params = Argon2idParams::from_identifier(&slot.kdf).expect("Argon2id");
+    // SEQUENCE { OCTET STRING (32) }: 2 + 2 + 32 octets.
+    assert_eq!(params.to_der().expect("der").len(), 36);
+}
+
+#[when(expr = "the epoch names the AEAD {string}")]
+fn epoch_aead(world: &mut LibWorld, oid: String) {
+    make_slot_underived(world, String::new(), "owasp-12mib".into());
+    world.crypt.epoch.as_mut().expect("an epoch").aead =
+        lysis::der::asn1::ObjectIdentifier::new(&oid).expect("oid");
+}
+
+#[then(expr = "checking the epoch fails, saying {string}")]
+fn epoch_check_fails(world: &mut LibWorld, text: String) {
+    let e = world
+        .crypt
+        .epoch
+        .as_ref()
+        .expect("an epoch")
+        .check()
+        .expect_err("refused");
+    assert!(e.to_string().contains(&text), "{e}");
+}
+
+#[then("the epoch record round-trips through DER")]
+fn epoch_der(world: &mut LibWorld) {
+    use lysis::der::{Decode as _, Encode as _};
+    let epoch = world.crypt.epoch.as_ref().expect("an epoch");
+    let der = epoch.to_der().expect("der");
+    assert_eq!(&KeyEpoch::from_der(&der).expect("decode"), epoch);
+    epoch.check().expect("valid");
+}
+
+#[then("the epoch's CK salt is 32 random octets")]
+fn ck_salt(world: &mut LibWorld) {
+    let salt = world
+        .crypt
+        .epoch
+        .as_ref()
+        .expect("an epoch")
+        .ck_salt
+        .as_bytes();
+    assert_eq!(salt.len(), 32);
+    assert!(salt.iter().any(|b| *b != 0));
+}
+
+#[then(expr = "checking an epoch with no slots fails, saying {string}")]
+fn no_slots(world: &mut LibWorld, text: String) {
+    let mut epoch = world.crypt.epoch.clone().expect("an epoch");
+    epoch.slots.clear();
+    let e = epoch.check().expect_err("refused");
+    assert!(e.to_string().contains(&text), "{e}");
+}
+
+const BLOB_LABEL: &[u8] = b"Lysis blob";
+const MANIFEST_LABEL: &[u8] = b"Lysis manifest";
+
+fn record_key(label: &[u8], aad: &[u8]) -> crypt::RecordKey {
+    crypt::record_key(
+        lysis::HashAlgorithm::Sha2_256,
+        &[9u8; 32],
+        &[8u8; 32],
+        label,
+        aad,
+    )
+    .expect("record key")
+}
+
+fn seal_into(world: &mut LibWorld, n: usize, segment: u64) -> lysis::Result<()> {
+    world.crypt.plain = repeated_text(n);
+    world.crypt.aad = b"the associated data".to_vec();
+    let key = record_key(BLOB_LABEL, &world.crypt.aad);
+    let mut out = Vec::new();
+    let mut w = SealWriter::new(
+        &mut out,
+        Aead::Aes256GcmSiv,
+        &key,
+        &world.crypt.aad,
+        segment,
+    )?;
+    std::io::Write::write_all(&mut w, &world.crypt.plain)?;
+    w.finish()?;
+    world.crypt.sealed = out;
+    Ok(())
+}
+
+#[when(expr = "I seal {int} octets in segments of {int} octets")]
+fn seal(world: &mut LibWorld, n: usize, segment: u64) {
+    seal_into(world, n, segment).expect("sealed");
+}
+
+#[when(expr = "I try to seal {int} octets in segments of {int} octets")]
+fn try_seal(world: &mut LibWorld, n: usize, segment: u64) {
+    world.crypt.error = seal_into(world, n, segment).err();
+}
+
+#[then(expr = "sealing fails, saying {string}")]
+fn sealing_fails(world: &mut LibWorld, text: String) {
+    let e = world.crypt.error.as_ref().expect("an error");
+    assert!(e.to_string().contains(&text), "{e}");
+}
+
+#[then(expr = "the sealed record is {int} octets")]
+fn sealed_len(world: &mut LibWorld, n: usize) {
+    assert_eq!(world.crypt.sealed.len(), n);
+    assert_eq!(
+        crypt::sealed_len(world.crypt.plain.len() as u64, 4096),
+        Some(n as u64)
+    );
+}
+
+fn open_sealed(world: &mut LibWorld) -> lysis::Result<Vec<u8>> {
+    let aad = world
+        .crypt
+        .open_aad
+        .clone()
+        .unwrap_or_else(|| world.crypt.aad.clone());
+    let key = record_key(world.crypt.open_label.unwrap_or(BLOB_LABEL), &aad);
+    let sealed = world.crypt.sealed.clone();
+    let mut src = Cursor::new(&sealed[..]);
+    let mut r = OpenReader::new(
+        &mut src,
+        Aead::Aes256GcmSiv,
+        &key,
+        &aad,
+        4096,
+        sealed.len() as u64,
+    )?;
+    let mut out = Vec::new();
+    let mut buf = [0u8; 1000];
+    loop {
+        match std::io::Read::read(&mut r, &mut buf) {
+            Ok(0) => return Ok(out),
+            Ok(n) => {
+                out.extend_from_slice(&buf[..n]);
+                world.crypt.released = out.len();
+            }
+            Err(e) => return Err(lysis::Error::from(e)),
+        }
+    }
+}
+
+#[then("opening it gives back the same octets")]
+fn opened_same(world: &mut LibWorld) {
+    let out = open_sealed(world).expect("opens");
+    assert_eq!(out, world.crypt.plain);
+}
+
+#[when("one bit of the third segment is flipped")]
+fn flip_third(world: &mut LibWorld) {
+    world.crypt.sealed[2 * 4112 + 10] ^= 0x10;
+}
+
+#[when("the last segment is cut off")]
+fn cut_last(world: &mut LibWorld) {
+    world.crypt.sealed.truncate(2 * 4112);
+}
+
+#[when("the second and third segments are swapped")]
+fn swap_segments(world: &mut LibWorld) {
+    let s = &mut world.crypt.sealed;
+    let third: Vec<u8> = s[2 * 4112..].to_vec();
+    let second: Vec<u8> = s[4112..2 * 4112].to_vec();
+    s.truncate(4112);
+    s.extend(third);
+    s.extend(second);
+}
+
+#[when(expr = "{int} stray octets are added at the end")]
+fn stray(world: &mut LibWorld, n: usize) {
+    world.crypt.sealed.extend(std::iter::repeat_n(0u8, n));
+}
+
+#[when(expr = "it is cut to {int} octets past the second segment")]
+fn cut_past_second(world: &mut LibWorld, n: usize) {
+    world.crypt.sealed.truncate(2 * 4112 + n);
+}
+
+#[when("it is opened with other associated data")]
+fn other_aad(world: &mut LibWorld) {
+    world.crypt.open_aad = Some(b"other associated data".to_vec());
+}
+
+#[when("it is opened as a manifest, not a blob")]
+fn as_manifest(world: &mut LibWorld) {
+    world.crypt.open_label = Some(MANIFEST_LABEL);
+}
+
+#[then(expr = "opening it fails, saying {string}")]
+fn opening_it_fails(world: &mut LibWorld, text: String) {
+    let e = open_sealed(world).expect_err("refused");
+    assert!(e.to_string().contains(&text), "{e}");
+}
+
+#[then(expr = "at most {int} octets were released")]
+fn released_at_most(world: &mut LibWorld, n: usize) {
+    assert!(
+        world.crypt.released <= n,
+        "{} released",
+        world.crypt.released
+    );
+}
+
 #[then(
     expr = "some chunks of {string} are kept with the codec {string} and some with another codec"
 )]
@@ -2727,10 +3242,28 @@ fn mixed_codecs(world: &mut LibWorld, path: String, codec: String) {
     assert!(names.iter().any(|n| *n != codec), "{names:?}");
 }
 
-#[tokio::main]
-async fn main() {
-    LibWorld::cucumber()
-        .fail_on_skipped()
-        .run_and_exit("tests/features")
-        .await;
+/// Stack for the thread the scenarios run on. In a debug build each step
+/// sits under some 35 nested futures of about 28 KiB each, which is more
+/// than the 1 MiB that Windows gives a program's main thread.
+const SCENARIO_STACK: usize = 16 << 20;
+
+fn main() {
+    let runner = std::thread::Builder::new()
+        .name("scenarios".into())
+        .stack_size(SCENARIO_STACK)
+        .spawn(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .expect("a runtime")
+                .block_on(
+                    LibWorld::cucumber()
+                        .fail_on_skipped()
+                        .run_and_exit("tests/features"),
+                );
+        })
+        .expect("the scenario thread");
+    if let Err(panic) = runner.join() {
+        std::panic::resume_unwind(panic);
+    }
 }

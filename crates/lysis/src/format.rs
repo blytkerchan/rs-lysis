@@ -1,5 +1,5 @@
-//! The ASN.1 types of the `Lysis-Format-1` module (see `docs/design.md`),
-//! for unencrypted archives. Encryption records come with the encryption work.
+//! The ASN.1 types of the `Lysis-Format-1` module (see `docs/design.md`).
+//! The encryption records are in [`crate::crypt`] and re-exported here.
 //!
 //! Types with a `DEFAULT` field are encoded by hand, because DER requires the
 //! default to be left out and a reader to reject it when it is spelled out.
@@ -11,6 +11,11 @@ use der::{
 };
 
 use crate::hash::HashAlgorithm;
+
+pub use crate::crypt::{
+    Argon2idParams, BlobAad, CommitmentContext, KekContext, KekSlot, KeyEpoch, KeySlot,
+    ManifestAad, PasswordKekSlot, PasswordSlot, PreviousRecord, Sealed, Sealing,
+};
 
 /// Vlinder Software's IANA Private Enterprise Number arc.
 pub const ID_VLINDER: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.6.1.4.1.49974");

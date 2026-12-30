@@ -14,6 +14,7 @@ pub mod archive;
 pub mod chunk;
 pub mod codec;
 pub mod container;
+pub mod crypt;
 pub mod error;
 pub mod files;
 pub mod format;
