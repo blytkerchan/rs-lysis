@@ -144,7 +144,7 @@ mod imp {
         }
         if meta.uid() != uid {
             return Err(format!(
-                "{shown}: it belongs to user {}, not you (user {uid}); lysis only reads a config file you own",
+                "{shown}: it belongs to user {}, not you (user {uid}); lysis only reads such a file when it is yours",
                 meta.uid()
             ));
         }

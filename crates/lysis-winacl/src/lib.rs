@@ -51,6 +51,8 @@ const WRITE_RIGHTS: u32 = 0x0002 // FILE_WRITE_DATA
 /// rights to change it, for a file that holds a secret.
 const SECRET_RIGHTS: u32 = WRITE_RIGHTS
     | 0x0001 // FILE_READ_DATA
+    | 0x0020 // FILE_EXECUTE: a section mapped to execute can be read
+    | 0x2000_0000 // GENERIC_EXECUTE
     | 0x8000_0000; // GENERIC_READ
 
 struct Local(*mut core::ffi::c_void);
@@ -209,7 +211,7 @@ fn check_rights(
     }
     if d.dacl.is_null() {
         return Err(format!(
-            "{shown}: it has no access list, so everyone can write to it; {fix}"
+            "{shown}: it has no access list, so everyone can {verb} it; {fix}"
         ));
     }
     let mut info = ACL_SIZE_INFORMATION {
