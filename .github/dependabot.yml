@@ -10,6 +10,16 @@ updates:
       - dependencies
       - github-actions
 
+  # The crypt vector script's pinned, hashed requirements.
+  - package-ecosystem: pip
+    directory: /tools/crypt-vectors
+    schedule:
+      interval: weekly
+      day: monday
+    labels:
+      - dependencies
+      - python
+
   - package-ecosystem: cargo
     directories:
       - /

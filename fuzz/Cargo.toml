@@ -128,6 +128,13 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "password_slots"
+path = "fuzz_targets/password_slots.rs"
+test = false
+doc = false
+bench = false
+
 # The seed tests sign with SLH-DSA, which is slow unoptimised.
 [profile.dev.package.lysis-testkit]
 opt-level = 3

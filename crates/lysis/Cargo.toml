@@ -22,6 +22,15 @@ liblzma-sys.workspace = true
 # Content-defined chunking. Pinned exactly: the manifest records its version
 # as the chunker's impl.
 fastcdc = { version = "=5.0.0", default-features = false }
+# Password encryption (step 6). RustCrypto, pure Rust, pinned exactly where
+# the crate is pre-1.0 and its output must not change under an archive.
+hmac = { version = "=0.13.0", features = ["zeroize"] }
+argon2 = { version = "=0.6.0", default-features = false, features = ["alloc", "zeroize"] }
+aes-kw = { version = "=0.3.1", default-features = false, features = ["zeroize"] }
+aes-gcm-siv = { version = "=0.12.1", default-features = false, features = ["aes", "alloc", "zeroize"] }
+zeroize = "1.9.2"
+subtle = "2.6.1"
+getrandom = "0.4.4"
 
 [target.'cfg(unix)'.dependencies]
 # Extract walks folders relative to open handles, never through a link.

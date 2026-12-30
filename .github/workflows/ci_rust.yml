@@ -30,6 +30,20 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
 
+  crypt-vectors:
+    name: the crypt vectors match their script
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      # The runner's own Python, in a virtual environment, with wheels only
+      # and every file checked against the hashes in requirements.txt.
+      - run: |
+          python3 -m venv /tmp/venv
+          /tmp/venv/bin/pip install --quiet --require-hashes --only-binary :all: \
+            -r tools/crypt-vectors/requirements.txt
+          /tmp/venv/bin/python -I tools/crypt-vectors/make_vectors.py > crates/lysis/tests/data/crypt-vectors.json
+          git diff --exit-code crates/lysis/tests/data/crypt-vectors.json
+
   release-guard:
     name: release builds can't trust developer roots
     needs: lint
@@ -216,6 +230,8 @@ jobs:
             seeds: seeds/archives
           - target: der_records
             seeds: seeds/der
+          - target: password_slots
+            seeds: seeds/epochs
           - target: open_archive
             seeds: seeds/archives
           - target: sealed_manifest
