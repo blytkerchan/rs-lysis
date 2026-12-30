@@ -1117,6 +1117,8 @@ struct WriterState {
     /// Maps keyed by the DER of the digest.
     blobs: BTreeMap<Vec<u8>, BlobLocation>,
     contents: BTreeMap<Vec<u8>, Content>,
+    /// How many parts `contents` lists, all told.
+    parts: u64,
     files: BTreeMap<String, FileEntry>,
     /// Set while a record is half written; a failure leaves it set.
     failed: bool,
@@ -1158,6 +1160,7 @@ impl WriterState {
             chunking: None,
             blobs: BTreeMap::new(),
             contents: BTreeMap::new(),
+            parts: 0,
             files: BTreeMap::new(),
             failed: false,
             max_manifest: MAX_MANIFEST_RECORD,
@@ -1273,6 +1276,7 @@ impl WriterState {
                 "that content is already in the archive".into(),
             ));
         }
+        self.parts += content.parts.len() as u64;
         self.contents.insert(k, content);
         Ok(())
     }
@@ -1334,6 +1338,7 @@ impl WriterState {
             previous_digest: Some(reader.manifest_digest.clone()),
             chunking: m.chunking.clone(),
             blobs: m.blobs.into_iter().map(|b| (b.key.der_key(), b)).collect(),
+            parts: m.contents.iter().map(|c| c.parts.len() as u64).sum(),
             contents: m
                 .contents
                 .into_iter()
@@ -1517,6 +1522,14 @@ impl<W: Write + Seek> ContainerWriter<W> {
     /// Set the chunking parameters recorded in the manifest.
     pub fn set_chunking(&mut self, chunking: Option<crate::format::ChunkingParams>) {
         self.state.chunking = chunking;
+    }
+
+    /// How many entries the manifest will hold that grow with chunking:
+    /// its blobs and the parts its contents list, the chain's and this
+    /// run's.
+    #[must_use]
+    pub fn entries(&self) -> u64 {
+        self.state.blobs.len() as u64 + self.state.parts
     }
 
     /// The chunking parameters the manifest will record: on an append, the

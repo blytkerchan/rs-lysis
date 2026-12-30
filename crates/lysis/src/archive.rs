@@ -235,6 +235,51 @@ pub struct Report {
     /// Contents written in this run and read back from the finished archive
     /// the way extract reads them.
     pub checked: usize,
+    /// On an append, how this run's chunk sizes compare with the ones the
+    /// archive records; `None` when they are the same or it records none.
+    pub chunk_sizes: Option<ChunkSizesUsed>,
+    /// Files stored as one part because cutting them would take more
+    /// chunks than the archive can still list.
+    pub stored_whole: Vec<String>,
+}
+
+/// How an append's chunk sizes compare with the ones the archive records.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ChunkSizesUsed {
+    /// The options left chunking unset, so the append cuts with the sizes
+    /// the archive records.
+    Adopted(ChunkSizes),
+    /// The append cuts with other sizes (`now`), or not at all (`None`), so
+    /// its new chunks won't line up with the archive's. The sizes it cuts
+    /// with are recorded once it cuts a stream.
+    Changed {
+        /// What the archive records.
+        recorded: ChunkingParams,
+        /// The sizes this append cuts with.
+        now: Option<ChunkSizes>,
+    },
+}
+
+/// About how many manifest octets a blob's index entry, or one part a
+/// content lists, takes with digests of `hash`: an upper estimate (twice the
+/// digest; measured at about 53 octets with 32-octet digests and 85 with
+/// 64-octet ones).
+fn manifest_octets_per_entry(hash: HashAlgorithm) -> u64 {
+    2 * hash.output_len() as u64
+}
+
+/// How many more chunks a stream may be cut into, when the manifest already
+/// holds `entries` blobs and parts with digests of `hash`: each chunk may
+/// add both a blob and a part, and the blobs must stay within the default
+/// `max-records` and the blobs and parts within the default `max-manifest`.
+/// File entries aren't counted, so an archive of very many small files can
+/// still reach `max-manifest` on its own.
+fn chunk_budget(hash: HashAlgorithm, entries: u64) -> u64 {
+    crate::limits::MAX_RECORDS
+        .default
+        .min(crate::limits::MAX_MANIFEST.default / manifest_octets_per_entry(hash))
+        .saturating_sub(entries)
+        / 2
 }
 
 impl Report {
@@ -300,6 +345,7 @@ trait Sink {
     fn add_content(&mut self, c: Content) -> Result<()>;
     fn add_file(&mut self, f: FileEntry) -> Result<()>;
     fn set_chunking(&mut self, p: ChunkingParams);
+    fn entries(&self) -> u64;
 }
 
 /// A payload source, as a trait object.
@@ -339,6 +385,9 @@ impl<W: Read + Write + Seek> Sink for ContainerWriter<W> {
     }
     fn set_chunking(&mut self, p: ChunkingParams) {
         Self::set_chunking(self, Some(p));
+    }
+    fn entries(&self) -> u64 {
+        Self::entries(self)
     }
 }
 
@@ -463,7 +512,8 @@ impl<F: Read + Write + Seek> ArchiveWriter<F> {
     /// `opts.hash`, which may differ from the header's. When `opts` leaves
     /// `chunking` unset, the append cuts with the sizes the archive records,
     /// so new chunks line up with old ones; sizes this version's chunker
-    /// can't take are passed over for the defaults.
+    /// didn't record, or can't take, are passed over for the defaults. The
+    /// report's `chunk_sizes` says which.
     ///
     /// # Errors
     /// If the options are out of range or the archive can't be read.
@@ -471,12 +521,10 @@ impl<F: Read + Write + Seek> ArchiveWriter<F> {
         opts.check()?;
         let start = file.seek(SeekFrom::End(0))?;
         let inner = ContainerWriter::append(file)?;
-        adopt_chunking(&mut opts, inner.chunking());
-        Ok(Self {
-            inner,
-            core: WriterCore::new(opts),
-            start,
-        })
+        let used = choose_chunking(&mut opts, inner.chunking());
+        let mut core = WriterCore::new(opts);
+        core.report.chunk_sizes = used;
+        Ok(Self { inner, core, start })
     }
 
     /// Add the file at `source` under `path`. The file is read once to hash
@@ -614,7 +662,7 @@ impl WriterCore {
         } else {
             // The file's own chunks, when it is cut: if every one is already
             // in the archive, the content just lists them.
-            let cuts = self.cuts((&digest, size), &mut open()?)?;
+            let cuts = self.cuts(sink, (&digest, size), &mut open()?)?;
             match cuts {
                 Some(c) if c.iter().all(|c| sink.has_blob(&c.key)) => {
                     self.chunks_found(sink, &digest, size, &c)?
@@ -657,23 +705,38 @@ impl WriterCore {
         })
     }
 
+    /// Whether the writer cuts a stream of `size` octets.
+    fn would_cut(&self, size: u64) -> bool {
+        self.opts
+            .chunk_sizes()
+            .is_some_and(|s| size > 0 && size >= s.threshold)
+    }
+
     /// The chunks of the stream `whole` names (its digest and size), read
     /// from `src`, when the writer cuts one that large; `None` when it
-    /// doesn't.
-    fn cuts(&self, whole: (&Digest, u64), src: &mut dyn Read) -> Result<Option<Vec<Cut>>> {
+    /// doesn't, or when cutting it would take more chunks than the archive
+    /// can still list (see [`Self::stored_whole`]).
+    fn cuts(
+        &self,
+        sink: &dyn Sink,
+        whole: (&Digest, u64),
+        src: &mut dyn Read,
+    ) -> Result<Option<Vec<Cut>>> {
         match self.opts.chunk_sizes() {
-            Some(sizes) if whole.1 > 0 && whole.1 >= sizes.threshold => {
+            Some(sizes) if self.would_cut(whole.1) => {
                 let hash = whole.0.check_plain("a stream's digest")?;
-                let limit = crate::limits::MAX_RECORDS;
-                Ok(Some(chunk::cut(
-                    src,
-                    &sizes,
-                    hash,
-                    whole,
-                    (limit.name, limit.default),
-                )?))
+                let budget = chunk_budget(hash, sink.entries());
+                chunk::cut(src, &sizes, hash, whole, budget)
             }
             _ => Ok(None),
+        }
+    }
+
+    /// Name `path` in the report when the stream written for it, of `size`
+    /// octets, is one part only because it would pass the chunk budget.
+    fn stored_whole(&mut self, path: &str, size: u64) {
+        if self.would_cut(size) {
+            self.report.stored_whole.push(path.into());
         }
     }
 
@@ -1074,7 +1137,7 @@ impl WriterCore {
         let won = prepped.swap_remove(i);
         // The prepped stream is what is cut, when it is large enough.
         let (parts, payload_size, chunks) =
-            match self.cuts((&s.key, prepped_size), &mut &s.data[..])? {
+            match self.cuts(sink, (&s.key, prepped_size), &mut &s.data[..])? {
                 Some(c) => {
                     let mut src = io::Cursor::new(&s.data[..]);
                     let (parts, n, r) =
@@ -1082,6 +1145,7 @@ impl WriterCore {
                     (parts, n, Some(r))
                 }
                 None => {
+                    self.stored_whole(path, prepped_size);
                     let mut payload = match won.file {
                         Some(f) => f,
                         None => s.spool.reopen()?,
@@ -1159,6 +1223,7 @@ impl WriterCore {
                 (parts, n, Some(r))
             }
             (_, None) => {
+                self.stored_whole(path, size);
                 let mut payload = match winner.file {
                     Some(f) => f,
                     None => open()?,
@@ -1366,23 +1431,31 @@ fn round_trip(e: &mut Encoded, digest: &Digest, size: u64) -> Result<()> {
     Ok(())
 }
 
-/// Cut with the sizes an archive records, when `opts` leaves chunking unset
-/// and they were cut by the same chunker version, so new chunks line up
-/// with old ones; anything else gets the defaults. FastCDC 2020 is the only
-/// algorithm the format names.
-fn adopt_chunking(opts: &mut Options, recorded: Option<&ChunkingParams>) {
-    let Some(p) = recorded.filter(|_| opts.chunking.is_none()) else {
-        return;
-    };
+/// The chunk sizes an append cuts with, against the ones the archive
+/// records: when `opts` leaves chunking unset, the recorded ones, if the
+/// same chunker version recorded them and it can take them (FastCDC 2020 is
+/// the only algorithm the format names). Returns how they compare.
+fn choose_chunking(
+    opts: &mut Options,
+    recorded: Option<&ChunkingParams>,
+) -> Option<ChunkSizesUsed> {
+    let p = recorded?;
     let sizes = ChunkSizes {
         threshold: p.threshold,
         min: p.min_size,
         avg: p.avg_size,
         max: p.max_size,
     };
-    if p.implementation == chunk::CHUNKER_IMPL && sizes.check().is_ok() {
+    let same_chunker = p.implementation == chunk::CHUNKER_IMPL;
+    if opts.chunking.is_none() && same_chunker && sizes.check().is_ok() {
         opts.chunking = Some(Chunking::On(sizes));
+        return Some(ChunkSizesUsed::Adopted(sizes));
     }
+    let now = opts.chunk_sizes();
+    (now != Some(sizes) || !same_chunker).then(|| ChunkSizesUsed::Changed {
+        recorded: p.clone(),
+        now,
+    })
 }
 
 /// A chunk's octets, read from `src` and checked against its key: a file
@@ -2066,41 +2139,174 @@ mod tests {
 
     #[test]
     fn an_append_adopts_only_recorded_sizes_it_can_cut_with() {
-        let recorded = ChunkSizes {
+        let sizes = ChunkSizes {
             threshold: 65536,
             min: 4096,
             avg: 8192,
             max: 32768,
-        }
-        .params();
+        };
+        let recorded = sizes.params();
         let mut opts = Options::default();
-        adopt_chunking(&mut opts, Some(&recorded));
-        assert!(
-            matches!(opts.chunking, Some(Chunking::On(s)) if s.min == 4096 && s.threshold == 65536)
-        );
-        // Sizes set in the options win.
+        let used = choose_chunking(&mut opts, Some(&recorded));
+        assert_eq!(used, Some(ChunkSizesUsed::Adopted(sizes)));
+        assert_eq!(opts.chunking, Some(Chunking::On(sizes)));
+        // Sizes set in the options win, and differ, or are the same.
         let mut off = Options {
             chunking: Some(Chunking::Off),
             ..Options::default()
         };
-        adopt_chunking(&mut off, Some(&recorded));
-        assert!(matches!(off.chunking, Some(Chunking::Off)));
-        // Nothing recorded, or sizes this chunker can't take: the defaults.
+        let used = choose_chunking(&mut off, Some(&recorded));
+        assert!(matches!(
+            used,
+            Some(ChunkSizesUsed::Changed { now: None, .. })
+        ));
+        assert_eq!(off.chunking, Some(Chunking::Off));
+        let mut same = Options {
+            chunking: Some(Chunking::On(sizes)),
+            ..Options::default()
+        };
+        assert_eq!(choose_chunking(&mut same, Some(&recorded)), None);
+        // Nothing recorded: nothing to say.
         let mut none = Options::default();
-        adopt_chunking(&mut none, None);
-        assert!(none.chunking.is_none());
+        assert_eq!(choose_chunking(&mut none, None), None);
+        // Sizes this chunker can't take, or another version's: the defaults.
         let odd = ChunkingParams {
             min_size: 4095,
             ..recorded.clone()
         };
-        adopt_chunking(&mut none, Some(&odd));
+        let used = choose_chunking(&mut none, Some(&odd));
         assert!(none.chunking.is_none());
+        assert_eq!(
+            used,
+            Some(ChunkSizesUsed::Changed {
+                recorded: odd,
+                now: Some(ChunkSizes::default())
+            })
+        );
         let older = ChunkingParams {
             implementation: "fastcdc 4.0.0".into(),
             ..recorded
         };
-        adopt_chunking(&mut none, Some(&older));
-        assert!(none.chunking.is_none());
+        let mut set = Options {
+            chunking: Some(Chunking::On(sizes)),
+            ..Options::default()
+        };
+        let used = choose_chunking(&mut set, Some(&older));
+        assert!(matches!(used, Some(ChunkSizesUsed::Changed { now: Some(s), .. }) if s == sizes));
+    }
+
+    #[test]
+    fn the_chunk_budget_keeps_a_manifest_readable() {
+        let h = HashAlgorithm::Sha2_256;
+        let most = limits::MAX_RECORDS
+            .default
+            .min(limits::MAX_MANIFEST.default / 64);
+        assert_eq!(chunk_budget(h, 0), most / 2);
+        assert_eq!(chunk_budget(h, 10), (most - 10) / 2);
+        assert_eq!(chunk_budget(h, u64::MAX), 0);
+        // Longer digests leave room for fewer chunks.
+        let long = chunk_budget(HashAlgorithm::Sha2_512, 0);
+        assert_eq!(long, limits::MAX_MANIFEST.default / 128 / 2);
+    }
+
+    /// A container writer whose manifest looks nearly full: `room` entries
+    /// short of the budget's limit.
+    struct Full {
+        cw: ContainerWriter<Cursor<Vec<u8>>>,
+        room: u64,
+    }
+
+    impl Sink for Full {
+        fn has_content(&self, d: &Digest) -> bool {
+            self.cw.has_content(d)
+        }
+        fn has_blob(&self, d: &Digest) -> bool {
+            self.cw.has_blob(d)
+        }
+        fn check_reuse(&mut self, d: &Digest, content: bool) -> Result<()> {
+            self.cw.check_reuse(d, content)
+        }
+        fn step_index(&mut self, step: &TransformUse) -> Result<u64> {
+            Sink::step_index(&mut self.cw, step)
+        }
+        fn blob_plugin_codec(&mut self, key: &Digest) -> Result<Option<TransformUse>> {
+            Sink::blob_plugin_codec(&mut self.cw, key)
+        }
+        fn write_blob(
+            &mut self,
+            key: Digest,
+            info: CodecInfo,
+            size: u64,
+            p: &mut dyn ReadSeek,
+        ) -> Result<u64> {
+            Sink::write_blob(&mut self.cw, key, info, size, p)
+        }
+        fn add_content(&mut self, c: Content) -> Result<()> {
+            self.cw.add_content(c)
+        }
+        fn add_file(&mut self, f: FileEntry) -> Result<()> {
+            self.cw.add_file(f)
+        }
+        fn set_chunking(&mut self, p: ChunkingParams) {
+            Sink::set_chunking(&mut self.cw, p);
+        }
+        fn entries(&self) -> u64 {
+            let most = chunk_budget(HashAlgorithm::default(), 0) * 2;
+            most - self.room + self.cw.entries()
+        }
+    }
+
+    #[test]
+    fn a_file_past_the_chunk_budget_is_stored_whole() {
+        let header = ArchiveHeader {
+            version: VERSION_V1,
+            digest_algorithm: HashAlgorithm::Sha2_256,
+            created: GeneralizedTime::from_unix_duration(Duration::from_secs(1)).expect("time"),
+            tool: None,
+        };
+        let cw = ContainerWriter::create(Cursor::new(Vec::new()), &header).expect("create");
+        // Room for 12 chunks: each may add a blob and a part.
+        let mut sink = Full { cw, room: 24 };
+        let opts = Options {
+            chunking: Some(Chunking::On(ChunkSizes {
+                threshold: 1,
+                min: 1024,
+                avg: 2048,
+                max: 4096,
+            })),
+            jobs: 1,
+            ..Options::default()
+        };
+        let mut core = WriterCore::new(opts);
+        let dir = tempfile::tempdir().expect("dir");
+        let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+        let noise: Vec<u8> = (0..64 * 1024)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (x >> 24) as u8
+            })
+            .collect();
+        let (big, small) = (dir.path().join("big"), dir.path().join("small"));
+        std::fs::write(&big, &noise).expect("big");
+        std::fs::write(&small, &noise[..8192]).expect("small");
+        let open = || Ok(File::open(&big)?);
+        let open2 = || Ok(File::open(&small)?);
+        core.add(&mut sink, "small", &open2, FileMeta::default())
+            .expect("small");
+        let used = sink.cw.entries();
+        assert!(used > 2, "the small file was cut: {used} entries");
+        core.add(&mut sink, "big", &open, FileMeta::default())
+            .expect("big");
+        // The big file is one blob and one part.
+        assert_eq!(sink.cw.entries(), used + 2);
+        assert_eq!(core.report.stored_whole, vec!["big".to_owned()]);
+        let parts = &core.report.files;
+        assert!(matches!(
+            parts[1].outcome,
+            Outcome::Written { chunks: None, .. }
+        ));
     }
 
     #[test]

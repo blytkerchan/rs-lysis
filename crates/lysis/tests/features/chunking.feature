@@ -73,6 +73,33 @@ Feature: Block-level deduplication with content-defined chunks
     And the report says "b.bin" reused all but at most 3 of its chunks
     And extracting "b.bin" gives back what was added
 
+  Scenario: The report says which recorded sizes an append adopted
+    When I add "a.bin" holding 262144 random bytes
+    And I finish the new archive
+    And I append "b.bin" holding the bytes of "a.bin" with 7 octets inserted at 131072, with the default options
+    Then the report says the append adopted a threshold of 65536 and chunks of 4096, 8192 and 32768 octets
+
+  Scenario: An append with other chunk sizes uses and records them, and says so
+    When I add "a.bin" holding 262144 random bytes
+    And I finish the new archive
+    And I append "b.bin" holding the bytes of "a.bin" with 7 octets inserted at 131072, chunking files of at least 65536 octets into chunks of 2048 to 16384 octets, 4096 on average
+    Then the manifest records FastCDC 2020 by "fastcdc 5.0.0" with a threshold of 65536 and chunks of 2048, 4096 and 16384 octets
+    And the report says new chunks won't line up with the archive's, cut at 4096, 8192 and 32768 octets
+    And extracting "b.bin" gives back what was added
+
+  Scenario: An append with chunking off says new chunks won't line up
+    When I add "a.bin" holding 262144 random bytes
+    And I finish the new archive
+    And I append "b.bin" holding the bytes of "a.bin" with 7 octets inserted at 131072, with chunking off
+    Then the content of "b.bin" has 1 part
+    And the report says new chunks won't line up with the archive's, cut at 4096, 8192 and 32768 octets
+
+  Scenario: An append with the sizes the archive records says nothing about them
+    When I add "a.bin" holding 262144 random bytes
+    And I finish the new archive
+    And I append "b.bin" holding the bytes of "a.bin" with 7 octets inserted at 131072, chunking files of at least 65536 octets into chunks of 4096 to 32768 octets, 8192 on average
+    Then the report says nothing about the chunk sizes
+
   Scenario: Repeated chunks within one file are stored once
     When I add "notes.txt" holding 1048576 bytes of repeated text
     And I finish the new archive

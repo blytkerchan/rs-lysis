@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use clap::Args;
 use lysis::HashAlgorithm;
-use lysis::archive::Options;
+use lysis::archive::{ChunkSizes, Chunking, Options};
 use lysis::codec::{CodecSettings, XzPreset};
 use lysis::format::Codec;
 use lysis::limits::{self, LimitSpec, ReaderLimits};
@@ -133,6 +133,22 @@ pub struct SettingArgs {
     /// How many candidates run at once.
     #[arg(long, value_name = "N")]
     pub jobs: Option<usize>,
+    /// Store each file whole: no block-level dedup.
+    #[arg(long)]
+    pub no_chunking: bool,
+    /// The smallest file that is cut into chunks. Any `--chunk-` flag turns
+    /// chunking on, whatever the config file says.
+    #[arg(long, value_name = "SIZE", value_parser = parse_size, conflicts_with = "no_chunking")]
+    pub chunk_threshold: Option<u64>,
+    /// The smallest chunk, except a stream's last.
+    #[arg(long, value_name = "SIZE", value_parser = parse_size, conflicts_with = "no_chunking")]
+    pub chunk_min: Option<u64>,
+    /// The average chunk the chunker aims for.
+    #[arg(long, value_name = "SIZE", value_parser = parse_size, conflicts_with = "no_chunking")]
+    pub chunk_avg: Option<u64>,
+    /// The largest chunk.
+    #[arg(long, value_name = "SIZE", value_parser = parse_size, conflicts_with = "no_chunking")]
+    pub chunk_max: Option<u64>,
     /// Where temp files go.
     #[arg(long, value_name = "DIR")]
     pub temp_dir: Option<PathBuf>,
@@ -290,6 +306,17 @@ impl<'de> Deserialize<'de> for ExpansionMap {
     }
 }
 
+/// The config file's `chunking` block.
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+struct ChunkingFile {
+    enabled: Option<bool>,
+    threshold: Option<SizeValue>,
+    min: Option<SizeValue>,
+    avg: Option<SizeValue>,
+    max: Option<SizeValue>,
+}
+
 /// The config file. Keys are the long flag names; an unknown key is an
 /// error.
 #[derive(Default, Deserialize)]
@@ -305,6 +332,7 @@ struct FileSettings {
     xz_dict_max: Option<SizeValue>,
     jobs: Option<usize>,
     temp_dir: Option<PathBuf>,
+    chunking: Option<ChunkingFile>,
     max_header: Option<SizeValue>,
     max_blob_prefix: Option<SizeValue>,
     max_manifest: Option<SizeValue>,
@@ -459,6 +487,8 @@ pub struct Settings {
     pub jobs: Setting<usize>,
     /// `temp-dir`.
     pub temp_dir: Setting<Option<PathBuf>>,
+    /// The `chunking` block and the chunk flags.
+    pub chunking: ChunkSettings,
     /// The reader limits, in the order of [`limits::ALL`].
     pub limits: [Setting<u64>; limits::COUNT],
     /// The plugin settings.
@@ -481,6 +511,7 @@ impl Default for Settings {
             xz_dict_max: Setting::default(u64::from(c.xz_dict_max)),
             jobs: Setting::default(o.jobs),
             temp_dir: Setting::default(None),
+            chunking: ChunkSettings::default(),
             limits: limits::ALL.map(|spec| Setting::default(spec.default)),
             plugins: PluginSettings::new(None),
         }
@@ -510,6 +541,7 @@ impl Settings {
         }
         s.apply_args(args);
         s.plugins.apply_args(args.plugins())?;
+        s.chunking.check()?;
         s.options().check().map_err(|e| e.to_string())?;
         s.limits().check().map_err(|e| e.to_string())?;
         Ok(s)
@@ -540,6 +572,13 @@ impl Settings {
         self.xz_dict_max.set(f.xz_dict_max.map(|v| v.0), &src);
         self.jobs.set(f.jobs, &src);
         self.temp_dir.set(f.temp_dir.map(Some), &src);
+        let c = f.chunking.unwrap_or_default();
+        let size = |v: Option<SizeValue>| v.map(|v| v.0);
+        self.chunking.enabled.set(c.enabled, &src);
+        self.chunking.threshold.set(size(c.threshold), &src);
+        self.chunking.min.set(size(c.min), &src);
+        self.chunking.avg.set(size(c.avg), &src);
+        self.chunking.max.set(size(c.max), &src);
         Ok(())
     }
 
@@ -558,6 +597,19 @@ impl Settings {
         self.xz_dict_max.set(a.xz_dict_max, &src);
         self.jobs.set(a.jobs, &src);
         self.temp_dir.set(a.temp_dir.clone().map(Some), &src);
+        let sized = [a.chunk_threshold, a.chunk_min, a.chunk_avg, a.chunk_max]
+            .iter()
+            .any(Option::is_some);
+        let enabled = match (a.no_chunking, sized) {
+            (true, _) => Some(false),
+            (false, true) => Some(true),
+            (false, false) => None,
+        };
+        self.chunking.enabled.set(enabled, &src);
+        self.chunking.threshold.set(a.chunk_threshold, &src);
+        self.chunking.min.set(a.chunk_min, &src);
+        self.chunking.avg.set(a.chunk_avg, &src);
+        self.chunking.max.set(a.chunk_max, &src);
         for (setting, value) in self.limits.iter_mut().zip(a.limits()) {
             setting.set(value, &src);
         }
@@ -585,8 +637,7 @@ impl Settings {
                 .limits()
                 .max_plugin_stream
                 .min(limits::MAX_PLUGIN_STREAM.default),
-            // The default chunk sizes; their settings come with step 5b.
-            chunking: None,
+            chunking: self.chunking.options(),
         }
     }
 
@@ -647,10 +698,88 @@ impl Settings {
                 &self.temp_dir.source,
             ),
         ];
+        out.extend(self.chunking.lines());
         for (spec, s) in limits::ALL.iter().zip(&self.limits) {
             out.push(line(spec.name, show_limit(spec, s.value), &s.source));
         }
         out.extend(self.plugins.lines());
+        out
+    }
+}
+
+/// The chunk settings, each with where it came from.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ChunkSettings {
+    /// `chunking.enabled`, or `--no-chunking`.
+    pub enabled: Setting<bool>,
+    /// `chunking.threshold`, or `--chunk-threshold`.
+    pub threshold: Setting<u64>,
+    /// `chunking.min`, or `--chunk-min`.
+    pub min: Setting<u64>,
+    /// `chunking.avg`, or `--chunk-avg`.
+    pub avg: Setting<u64>,
+    /// `chunking.max`, or `--chunk-max`.
+    pub max: Setting<u64>,
+}
+
+impl Default for ChunkSettings {
+    fn default() -> Self {
+        let d = ChunkSizes::default();
+        Self {
+            enabled: Setting::default(true),
+            threshold: Setting::default(d.threshold),
+            min: Setting::default(d.min),
+            avg: Setting::default(d.avg),
+            max: Setting::default(d.max),
+        }
+    }
+}
+
+impl ChunkSettings {
+    /// The writer's chunking: unset when chunking is on and no size was
+    /// set, so an append cuts with the sizes its archive records.
+    fn options(&self) -> Option<Chunking> {
+        let sizes = [&self.threshold, &self.min, &self.avg, &self.max];
+        if self.enabled.value && sizes.iter().all(|s| s.source == Source::Default) {
+            None
+        } else if self.enabled.value {
+            Some(Chunking::On(ChunkSizes {
+                threshold: self.threshold.value,
+                min: self.min.value,
+                avg: self.avg.value,
+                max: self.max.value,
+            }))
+        } else {
+            Some(Chunking::Off)
+        }
+    }
+
+    /// Check the sizes, naming each and where it came from, since some may
+    /// be defaults the user never set.
+    fn check(&self) -> Result<(), String> {
+        let Some(Chunking::On(sizes)) = self.options() else {
+            return Ok(());
+        };
+        sizes
+            .check()
+            .map_err(|e| format!("{e}; the chunk sizes are {}", self.lines()[1..].join(", ")))
+    }
+
+    fn lines(&self) -> Vec<String> {
+        let on = if self.enabled.value { "on" } else { "off" };
+        let mut out = vec![format!("chunking: {on} ({})", self.enabled.source)];
+        for (k, s) in [
+            ("threshold", &self.threshold),
+            ("min", &self.min),
+            ("avg", &self.avg),
+            ("max", &self.max),
+        ] {
+            out.push(format!(
+                "chunking.{k}: {} ({})",
+                show_size(s.value),
+                s.source
+            ));
+        }
         out
     }
 }

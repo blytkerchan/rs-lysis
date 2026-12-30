@@ -108,6 +108,30 @@ fn a_folder(world: &mut CliWorld, folder: String, a: String, na: usize, b: Strin
     }
 }
 
+#[given(
+    expr = "a folder {string} holding {string} with {int} random bytes and {string}, a copy of it with {int} octets inserted at {int}"
+)]
+fn a_folder_with_a_copy(
+    world: &mut CliWorld,
+    folder: String,
+    a: String,
+    n: usize,
+    b: String,
+    inserted: usize,
+    at: usize,
+) {
+    let root = world.dir().join(folder);
+    fs::create_dir_all(&root).expect("mkdir");
+    let data = noise(n);
+    let mut copy = data.clone();
+    copy.splice(
+        at..at,
+        (0..inserted).map(|i| u8::try_from(i % 251).expect("small")),
+    );
+    fs::write(root.join(a), data).expect("write");
+    fs::write(root.join(b), copy).expect("write");
+}
+
 #[given(expr = "a config file holding {string}")]
 fn a_config_file(world: &mut CliWorld, text: String) {
     let path = world.config_file();
@@ -188,6 +212,20 @@ fn it_fails_with(world: &mut CliWorld, code: i32) {
 fn output_starts_with(world: &mut CliWorld, prefix: String) {
     let stdout = world.stdout();
     assert!(stdout.starts_with(&prefix), "stdout was: {stdout}");
+}
+
+/// The archive is about one copy of the shared bytes, not two: the
+/// chunks of the second file that differ add at most `n` largest chunks.
+#[then(expr = "the archive holds the shared bytes once, give or take {int} largest chunks")]
+fn stored_once(world: &mut CliWorld, n: u64) {
+    let dir = world.dir();
+    let archive = fs::metadata(dir.join("out.lys")).expect("archive").len();
+    let one = fs::metadata(dir.join("in/a.bin")).expect("a.bin").len();
+    assert!(
+        archive <= one + n * 256 * 1024,
+        "{archive} octets for two files of {one}"
+    );
+    assert!(archive < 2 * one, "{archive} octets for two files of {one}");
 }
 
 #[then(expr = "the output mentions {string}")]
