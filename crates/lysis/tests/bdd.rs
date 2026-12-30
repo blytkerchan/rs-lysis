@@ -3242,10 +3242,28 @@ fn mixed_codecs(world: &mut LibWorld, path: String, codec: String) {
     assert!(names.iter().any(|n| *n != codec), "{names:?}");
 }
 
-#[tokio::main]
-async fn main() {
-    LibWorld::cucumber()
-        .fail_on_skipped()
-        .run_and_exit("tests/features")
-        .await;
+/// Stack for the thread the scenarios run on. In a debug build each step
+/// sits under some 35 nested futures of about 28 KiB each, which is more
+/// than the 1 MiB that Windows gives a program's main thread.
+const SCENARIO_STACK: usize = 16 << 20;
+
+fn main() {
+    let runner = std::thread::Builder::new()
+        .name("scenarios".into())
+        .stack_size(SCENARIO_STACK)
+        .spawn(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .expect("a runtime")
+                .block_on(
+                    LibWorld::cucumber()
+                        .fail_on_skipped()
+                        .run_and_exit("tests/features"),
+                );
+        })
+        .expect("the scenario thread");
+    if let Err(panic) = runner.join() {
+        std::panic::resume_unwind(panic);
+    }
 }
