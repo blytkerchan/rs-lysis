@@ -31,6 +31,9 @@ clap.workspace = true
 serde.workspace = true
 serde-saphyr.workspace = true
 tempfile.workspace = true
+# Passwords are read from the terminal without echo, and wiped once used.
+rpassword = "=8.0.0"
+zeroize = "1.9.2"
 
 [target.'cfg(unix)'.dependencies]
 rustix = { workspace = true, features = ["fs"] }

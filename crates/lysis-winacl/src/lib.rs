@@ -47,6 +47,12 @@ const WRITE_RIGHTS: u32 = 0x0002 // FILE_WRITE_DATA
     | 0x1000_0000 // GENERIC_ALL
     | 0x4000_0000; // GENERIC_WRITE
 
+/// Every right that lets someone read a file's contents, on top of the
+/// rights to change it, for a file that holds a secret.
+const SECRET_RIGHTS: u32 = WRITE_RIGHTS
+    | 0x0001 // FILE_READ_DATA
+    | 0x8000_0000; // GENERIC_READ
+
 struct Local(*mut core::ffi::c_void);
 impl Drop for Local {
     fn drop(&mut self) {
@@ -174,7 +180,25 @@ fn trusted(sid: PSID, user: PSID) -> bool {
 }
 
 fn check_descriptor(d: &Descriptor, shown: &str) -> Result<(), String> {
-    const FIX: &str = "in its Properties, Security, give write access only to yourself, SYSTEM and Administrators";
+    check_rights(
+        d,
+        shown,
+        WRITE_RIGHTS,
+        (
+            "write to",
+            "in its Properties, Security, give write access only to yourself, SYSTEM and Administrators",
+        ),
+    )
+}
+
+/// Check `d` as [`check_descriptor`] does, refusing anyone else who holds
+/// any of `rights`; `what` names what they could do and how to fix it.
+fn check_rights(
+    d: &Descriptor,
+    shown: &str,
+    rights: u32,
+    (verb, fix): (&str, &str),
+) -> Result<(), String> {
     let user_buf = current_user()?;
     // SAFETY: the buffer holds a TOKEN_USER and is aligned for it.
     let user: PSID = unsafe { (*user_buf.as_ptr().cast::<TOKEN_USER>()).User.Sid };
@@ -185,7 +209,7 @@ fn check_descriptor(d: &Descriptor, shown: &str) -> Result<(), String> {
     }
     if d.dacl.is_null() {
         return Err(format!(
-            "{shown}: it has no access list, so everyone can write to it; {FIX}"
+            "{shown}: it has no access list, so everyone can write to it; {fix}"
         ));
     }
     let mut info = ACL_SIZE_INFORMATION {
@@ -221,7 +245,7 @@ fn check_descriptor(d: &Descriptor, shown: &str) -> Result<(), String> {
             ACCESS_ALLOWED_ACE_TYPE => {}
             _ => {
                 return Err(format!(
-                    "{shown}: its access list has an entry lysis can't check; {FIX}"
+                    "{shown}: its access list has an entry lysis can't check; {fix}"
                 ));
             }
         }
@@ -231,14 +255,14 @@ fn check_descriptor(d: &Descriptor, shown: &str) -> Result<(), String> {
                 .cast::<u32>()
                 .read_unaligned()
         };
-        if mask & WRITE_RIGHTS == 0 {
+        if mask & rights == 0 {
             continue;
         }
         // The SID runs on past the struct, so it is addressed from the raw
         // ACE pointer, which covers the whole entry.
         let sid: PSID = ace.wrapping_byte_add(offset_of!(ACCESS_ALLOWED_ACE, SidStart));
         if !trusted(sid, user) {
-            return Err(format!("{shown}: others can write to it; {FIX}"));
+            return Err(format!("{shown}: others can {verb} it; {fix}"));
         }
     }
     Ok(())
@@ -255,6 +279,26 @@ pub fn check_file(file: &File, path: &Path) -> Result<(), String> {
     let shown = path.display().to_string();
     let h: HANDLE = file.as_raw_handle();
     check_descriptor(&descriptor(&Target::Handle(h), &shown)?, &shown)
+}
+
+/// Check the open file `file` (at `path`) that holds a secret, such as a
+/// password: as [`check_file`] does, and its access list may grant read
+/// access only to the current user, SYSTEM and Administrators too.
+///
+/// # Errors
+/// A message naming the file and what to change.
+pub fn check_secret_file(file: &File, path: &Path) -> Result<(), String> {
+    let shown = path.display().to_string();
+    let h: HANDLE = file.as_raw_handle();
+    check_rights(
+        &descriptor(&Target::Handle(h), &shown)?,
+        &shown,
+        SECRET_RIGHTS,
+        (
+            "read",
+            "in its Properties, Security, give access only to yourself, SYSTEM and Administrators",
+        ),
+    )
 }
 
 /// Check the folder `dir` that holds the config file `file` the same way,
@@ -292,6 +336,7 @@ mod tests {
         std::fs::write(&f, "jobs: 1\n").expect("write");
         let file = File::open(&f).expect("open");
         check_file(&file, &f).expect("private");
+        check_secret_file(&file, &f).expect("secret");
         check_folder(d.path(), &f).expect("private folder");
         check_named_folder(d.path(), "the plugin folder").expect("private folder");
     }

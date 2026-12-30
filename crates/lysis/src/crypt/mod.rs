@@ -574,16 +574,46 @@ pub struct PasswordLimits {
 
 impl Default for PasswordLimits {
     fn default() -> Self {
-        Self {
-            max_memory_kib: 4 << 20,
-            max_iterations: 16,
-            max_parallelism: 64,
-            budget_kib_iterations: 64 << 20,
-        }
+        Self::from_values(crate::limits::PASSWORD_ALL.map(|s| s.default))
     }
 }
 
 impl PasswordLimits {
+    /// The limits from values in the order of
+    /// [`crate::limits::PASSWORD_ALL`], memory and budget in octets.
+    #[must_use]
+    pub const fn from_values(v: [u64; crate::limits::PASSWORD_COUNT]) -> Self {
+        Self {
+            max_memory_kib: v[0] / 1024,
+            max_iterations: v[1],
+            max_parallelism: v[2],
+            budget_kib_iterations: v[3] / 1024,
+        }
+    }
+
+    /// The limits in the order of [`crate::limits::PASSWORD_ALL`], memory
+    /// and budget in octets.
+    #[must_use]
+    pub const fn values(&self) -> [u64; crate::limits::PASSWORD_COUNT] {
+        [
+            self.max_memory_kib.saturating_mul(1024),
+            self.max_iterations,
+            self.max_parallelism,
+            self.budget_kib_iterations.saturating_mul(1024),
+        ]
+    }
+
+    /// Check that every limit is between its floor and its ceiling.
+    ///
+    /// # Errors
+    /// [`Error::Usage`] naming the first limit out of range.
+    pub fn check_range(&self) -> Result<()> {
+        crate::limits::PASSWORD_ALL
+            .iter()
+            .zip(self.values())
+            .try_for_each(|(spec, v)| crate::limits::check_one(spec, v))
+    }
+
     /// Check `params` against the limits and add their cost to `spent`.
     ///
     /// # Errors
@@ -732,6 +762,7 @@ impl Encryption {
             passwords: self.passwords.iter().map(|p| p.password.clone()).collect(),
             limits: self.limits,
             required: false,
+            slot: None,
         }
     }
 
@@ -767,6 +798,10 @@ pub struct Decryption {
     pub limits: PasswordLimits,
     /// Refuse an archive that isn't encrypted, rather than read it.
     pub required: bool,
+    /// Try the passwords on this slot alone, counting from 1 over every
+    /// slot of the epoch; every slot is still checked first, but only
+    /// this one is charged to the budget.
+    pub slot: Option<usize>,
 }
 
 impl Decryption {
@@ -789,6 +824,7 @@ impl fmt::Debug for Decryption {
             .field("passwords", &self.passwords.len())
             .field("limits", &self.limits)
             .field("required", &self.required)
+            .field("slot", &self.slot)
             .finish()
     }
 }
@@ -885,18 +921,32 @@ pub fn make_epoch(
 
 /// A password slot that passed every check, ready to try.
 struct Candidate<'a> {
+    index: usize,
     slot: &'a PasswordSlot,
     params: Argon2idParams,
     kek_salt: [u8; KEY_LEN],
 }
 
 /// Check every password slot of `epoch` before any is tried: its
-/// structure, and its cost, charged to `budget`. A slot whose
-/// KDF this version doesn't support is passed over, as a recipient slot is.
-fn candidates<'a>(epoch: &'a KeyEpoch, budget: &mut PasswordBudget) -> Result<Vec<Candidate<'a>>> {
+/// structure, and the cost of each slot to be tried (all of them, or only
+/// `chosen`, counting from 1), charged to `budget`. A slot whose KDF this
+/// version doesn't support is passed over, as a recipient slot is.
+fn candidates<'a>(
+    epoch: &'a KeyEpoch,
+    budget: &mut PasswordBudget,
+    chosen: Option<usize>,
+) -> Result<Vec<Candidate<'a>>> {
+    if let Some(n) = chosen
+        && !(1..=epoch.slots.len()).contains(&n)
+    {
+        return Err(Error::Usage(format!(
+            "there is no slot {n}: the archive has {} slots, counting from 1",
+            epoch.slots.len()
+        )));
+    }
     let mut out = Vec::new();
     let mut unsupported = None;
-    for slot in &epoch.slots {
+    for (i, slot) in epoch.slots.iter().enumerate() {
         let KeySlot::Password(slot) = slot else {
             continue;
         };
@@ -918,12 +968,21 @@ fn candidates<'a>(epoch: &'a KeyEpoch, budget: &mut PasswordBudget) -> Result<Ve
             }
             other => other?,
         };
+        if chosen.is_some_and(|n| n != i + 1) {
+            continue;
+        }
         budget.charge(&params)?;
         out.push(Candidate {
+            index: i + 1,
             slot,
             params,
             kek_salt,
         });
+    }
+    if let (Some(n), true) = (chosen, out.is_empty()) {
+        return Err(Error::Usage(format!(
+            "slot {n} isn't a password slot this version can try"
+        )));
     }
     if out.is_empty() {
         return Err(Error::Unsupported(unsupported.unwrap_or_else(|| {
@@ -931,6 +990,34 @@ fn candidates<'a>(epoch: &'a KeyEpoch, budget: &mut PasswordBudget) -> Result<Ve
         })));
     }
     Ok(out)
+}
+
+/// What trying one password slot costs: its number, counting from 1 over
+/// every slot of the epoch, and its Argon2id parameters.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SlotCost {
+    /// The slot's number, counting from 1.
+    pub slot: usize,
+    /// Its Argon2id parameters.
+    pub params: Argon2idParams,
+}
+
+/// The cost of each password slot of `epoch` that a reader would try: all
+/// of them, or only `chosen`. Nothing is derived, and no limit applies.
+///
+/// # Errors
+/// As [`open_epoch`] for the structure of the slots and a `chosen` slot.
+pub fn slot_costs(epoch: &KeyEpoch, chosen: Option<usize>) -> Result<Vec<SlotCost>> {
+    let unlimited = PasswordLimits::from_values([u64::MAX; crate::limits::PASSWORD_COUNT]);
+    Ok(
+        candidates(epoch, &mut PasswordBudget::new(unlimited), chosen)?
+            .into_iter()
+            .map(|c| SlotCost {
+                slot: c.index,
+                params: c.params,
+            })
+            .collect(),
+    )
 }
 
 /// Open `epoch`, of the archive whose DER header is `header`, with
@@ -951,20 +1038,22 @@ pub fn open_epoch(
     password: &[u8],
     budget: &mut PasswordBudget,
 ) -> Result<Option<(ContentKey, EpochKeys)>> {
-    open_epoch_with(header, epoch, &[password], budget)
+    open_epoch_with(header, epoch, &[password], None, budget)
 }
 
-/// As [`open_epoch`], trying each of `passwords` on every slot. Every slot
-/// is charged to `budget` once for each password before any Argon2id runs,
-/// so whether the epoch opens doesn't depend on the order of the
-/// passwords.
+/// As [`open_epoch`], trying each of `passwords` on every slot, or on the
+/// slot `chosen` alone (counting from 1). Every slot tried is charged to
+/// `budget` once for each password before any Argon2id runs, so whether
+/// the epoch opens doesn't depend on the order of the passwords.
 ///
 /// # Errors
-/// As [`open_epoch`].
+/// As [`open_epoch`]; `Usage` for a `chosen` slot the epoch doesn't have,
+/// or one that isn't a password slot this version can try.
 pub fn open_epoch_with(
     header: &[u8],
     epoch: &KeyEpoch,
     passwords: &[&[u8]],
+    chosen: Option<usize>,
     budget: &mut PasswordBudget,
 ) -> Result<Option<(ContentKey, EpochKeys)>> {
     epoch.check()?;
@@ -987,7 +1076,7 @@ pub fn open_epoch_with(
         aead: Aead::from_oid(&epoch.aead)?,
         hash,
     };
-    let candidates = candidates(epoch, budget)?;
+    let candidates = candidates(epoch, budget, chosen)?;
     for _ in 1..passwords.len() {
         for c in &candidates {
             budget.charge(&c.params)?;
@@ -1258,6 +1347,89 @@ mod tests {
     }
 
     #[test]
+    fn a_chosen_slot_is_the_only_one_tried_and_charged() {
+        let h = header(HashAlgorithm::Sha2_256);
+        let ctx = EpochContext {
+            header: &h,
+            epoch: 0,
+            aead: Aead::Aes256GcmSiv,
+            hash: HashAlgorithm::Sha2_256,
+        };
+        let ck = ContentKey::from_bytes([9; 32]);
+        let mut epoch = make_epoch(
+            &ctx,
+            &ck,
+            &[
+                PasswordSpec::new(b"one", small()),
+                PasswordSpec::new(b"two", small()),
+            ],
+            &PasswordLimits::default(),
+        )
+        .expect("epoch");
+        let mut budget = PasswordBudget::default();
+        let opened = open_epoch_with(&h, &epoch, &[b"two"], Some(2), &mut budget).expect("slot 2");
+        assert!(opened.is_some());
+        assert_eq!(budget.spent(), 12_288 * 3);
+        let mut budget = PasswordBudget::default();
+        assert!(
+            open_epoch_with(&h, &epoch, &[b"two"], Some(1), &mut budget)
+                .expect("slot 1")
+                .is_none()
+        );
+        for n in [0, 3] {
+            let e = open_epoch_with(
+                &h,
+                &epoch,
+                &[b"two"],
+                Some(n),
+                &mut PasswordBudget::default(),
+            )
+            .expect_err("no such slot");
+            assert!(e.to_string().contains("the archive has 2 slots"), "{e}");
+        }
+        let costs = slot_costs(&epoch, None).expect("costs");
+        assert_eq!(costs.iter().map(|c| c.slot).collect::<Vec<_>>(), vec![1, 2]);
+        assert_eq!(costs[0].params, small_with(&epoch, 0));
+        assert_eq!(slot_costs(&epoch, Some(2)).expect("one").len(), 1);
+        // A chosen slot that isn't a password slot this version can try.
+        epoch.slots[0] = KeySlot::Recipient(Any::from(der::asn1::Null));
+        let e = slot_costs(&epoch, Some(1)).expect_err("recipient");
+        assert!(e.to_string().contains("isn't a password slot"), "{e}");
+    }
+
+    fn small_with(epoch: &KeyEpoch, i: usize) -> Argon2idParams {
+        let KeySlot::Password(p) = &epoch.slots[i] else {
+            unreachable!("a password slot")
+        };
+        Argon2idParams::from_identifier(&p.kdf).expect("params")
+    }
+
+    #[test]
+    fn password_limits_have_ranges() {
+        let d = PasswordLimits::default();
+        assert_eq!(PasswordLimits::from_values(d.values()), d);
+        d.check_range().expect("defaults");
+        let low = PasswordLimits {
+            max_memory_kib: 1024,
+            ..d
+        };
+        let e = low.check_range().expect_err("low").to_string();
+        assert!(
+            e.contains("argon2-max-memory") && e.contains("floor"),
+            "{e}"
+        );
+        let high = PasswordLimits {
+            max_parallelism: 256,
+            ..d
+        };
+        let e = high.check_range().expect_err("high").to_string();
+        assert!(
+            e.contains("argon2-max-parallelism") && e.contains("ceiling"),
+            "{e}"
+        );
+    }
+
+    #[test]
     fn a_slot_with_an_unsupported_kdf_is_passed_over() {
         let h = header(HashAlgorithm::Sha2_256);
         let ctx = EpochContext {
@@ -1282,6 +1454,8 @@ mod tests {
         let e =
             open_epoch(&h, &epoch, b"pw", &mut PasswordBudget::default()).expect_err("only PBKDF2");
         assert!(e.to_string().contains("PBKDF2"), "{e}");
+        let e = slot_costs(&epoch, Some(1)).expect_err("PBKDF2 chosen");
+        assert!(e.to_string().contains("isn't a password slot"), "{e}");
     }
 
     #[test]

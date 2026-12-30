@@ -112,10 +112,10 @@ Feature: Password-encrypted archives on the command line
     When I run lysis with "config --no-config --argon2-profile owasp-46mib --segment-size 64KiB"
     Then it succeeds
     And the output mentions "argon2-profile: owasp-46mib (command line)"
-    And the output mentions "segment-size: 64 KiB (command line)"
+    And the output mentions "segment-size: 64KiB (command line)"
     And the output mentions "aead: aes-256-gcm-siv (default)"
-    And the output mentions "argon2-max-memory: 4 GiB (default)"
-    And the output mentions "argon2-budget: 64 GiB (default)"
+    And the output mentions "argon2-max-memory: 4GiB (default)"
+    And the output mentions "argon2-budget: 64GiB (default)"
 
   Scenario: A password flag is refused where nothing is encrypted or read
     When I run lysis with "config --no-config --password-file pw.txt"

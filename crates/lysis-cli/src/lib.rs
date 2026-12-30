@@ -8,6 +8,7 @@
 
 #![cfg_attr(coverage_nightly, feature(coverage_attribute))]
 
+pub mod crypt;
 pub mod perm;
 pub mod plugins;
 pub mod settings;
@@ -19,13 +20,15 @@ use std::io::{BufReader, Write};
 use std::path::{Path, PathBuf};
 
 use clap::{Parser, Subcommand};
-use lysis::archive::{ArchiveReader, ArchiveWriter, Outcome, PrepOutcome};
+use lysis::archive::{ArchiveReader, ArchiveWriter, Options, Outcome, PrepOutcome};
+use lysis::crypt::Decryption;
 use lysis::format::{StepId, TransformUse};
 use lysis::steps::Role;
 use lysis_plugin::error::escape;
 
 use lysis::files::{self, ExtractOptions};
 
+use crate::crypt::{PasswordArgs, ReadPasswordArgs};
 use crate::plugins::{DEV_BUILD, Plugins};
 use crate::settings::{Env, SettingArgs, Settings};
 
@@ -59,12 +62,16 @@ enum Command {
         #[arg(required = true, value_name = "PATH")]
         paths: Vec<PathBuf>,
         #[command(flatten)]
+        password: PasswordArgs,
+        #[command(flatten)]
         settings: SettingArgs,
     },
     /// List the files in an archive, with their sizes and codecs.
     List {
         /// The archive.
         archive: PathBuf,
+        #[command(flatten)]
+        password: ReadPasswordArgs,
         #[command(flatten)]
         settings: SettingArgs,
     },
@@ -82,12 +89,16 @@ enum Command {
         #[arg(value_name = "PATH")]
         paths: Vec<String>,
         #[command(flatten)]
+        password: ReadPasswordArgs,
+        #[command(flatten)]
         settings: SettingArgs,
     },
     /// Check every manifest and every file in an archive.
     Verify {
         /// The archive.
         archive: PathBuf,
+        #[command(flatten)]
+        password: ReadPasswordArgs,
         #[command(flatten)]
         settings: SettingArgs,
     },
@@ -171,31 +182,76 @@ fn dispatch(command: Command, env: &dyn Env, out: &mut dyn Write, err: &mut dyn 
             resolve(a)
         }
     };
+    // The settings and how to open an archive with the passwords given.
+    let opening = |a: &SettingArgs, p: &ReadPasswordArgs| {
+        let s = reading(a)?;
+        let dec = decryption(&s, p, env)?;
+        Ok::<_, Stop>((s, dec))
+    };
     match command {
         Command::Create {
             output,
             directory,
             paths,
+            password,
             settings,
-        } => create(&resolve(&settings)?, &output, &directory, &paths, out, err),
-        Command::List { archive, settings } => list(&reading(&settings)?, &archive, out, err),
+        } => {
+            let s = resolve(&settings)?;
+            let passwords = crypt::passwords(password.password, &password.password_file, true, env)
+                .map_err(usage)?;
+            let mut opts = s.options();
+            if !passwords.is_empty() {
+                opts.encryption = Some(s.crypt.encryption(&passwords).map_err(usage)?);
+            }
+            create(&s, opts, &output, &directory, &paths, out, err)
+        }
+        Command::List {
+            archive,
+            password,
+            settings,
+        } => {
+            let (s, dec) = opening(&settings, &password)?;
+            list(&s, &dec, &archive, out, err)
+        }
         Command::Extract {
             archive,
             directory,
             overwrite,
             paths,
+            password,
             settings,
         } => {
             let opts = ExtractOptions { paths, overwrite };
-            extract(&reading(&settings)?, &archive, &directory, &opts, out, err)
+            let (s, dec) = opening(&settings, &password)?;
+            extract(&s, &dec, &archive, &directory, &opts, out, err)
         }
-        Command::Verify { archive, settings } => verify(&reading(&settings)?, &archive, out, err),
+        Command::Verify {
+            archive,
+            password,
+            settings,
+        } => {
+            let (s, dec) = opening(&settings, &password)?;
+            verify(&s, &dec, &archive, out, err)
+        }
         Command::Config { settings } => show_config(&resolve(&settings)?, out),
     }
 }
 
+/// How the readers open an archive with the passwords `p` gives.
+fn decryption(s: &Settings, p: &ReadPasswordArgs, env: &dyn Env) -> Result<Decryption, Stop> {
+    if p.slot.is_some() && !p.password && p.password_file.is_empty() {
+        return Err(usage(
+            "--slot picks the slot a password is tried on; give --password or --password-file too",
+        ));
+    }
+    let passwords = crypt::passwords(p.password, &p.password_file, false, env).map_err(usage)?;
+    let slot = p.slot.map(|n| usize::try_from(n).unwrap_or(usize::MAX));
+    Ok(s.crypt.decryption(passwords, slot))
+}
+
 fn create(
     s: &Settings,
+    opts: Options,
     output: &Path,
     base: &Path,
     paths: &[PathBuf],
@@ -228,7 +284,8 @@ fn create(
         return Err(failed(e));
     }
     let prepping = prep.is_some();
-    let written = write_archive(s, output, &found.files, prep);
+    let encrypted = opts.encryption.as_ref().map(|e| e.passwords.len());
+    let written = write_archive(opts, output, &found.files, prep);
     say_notes(&notes, err)?;
     let (size, report) = written?;
     let mut needs: Vec<TransformUse> = Vec::new();
@@ -302,6 +359,10 @@ fn create(
         report.files.len() - written,
     )
     .map_err(failed)?;
+    if let Some(n) = encrypted {
+        let plural = if n == 1 { "" } else { "s" };
+        writeln!(out, "encrypted with {n} password{plural}").map_err(failed)?;
+    }
     for step in &needs {
         writeln!(out, "reading this archive needs {}", need_line(step)).map_err(failed)?;
     }
@@ -347,7 +408,7 @@ fn need_line(step: &TransformUse) -> String {
 /// Write the archive at `output` from `files`, prepping them with `prep`
 /// when it is given, and return its size and the writer's report.
 fn write_archive(
-    s: &Settings,
+    opts: Options,
     output: &Path,
     files: &[files::SourceFile],
     prep: Option<Plugins>,
@@ -358,7 +419,7 @@ fn write_archive(
     };
     let tmp = tempfile::NamedTempFile::new_in(folder)
         .map_err(|e| failed(format!("{}: {e}", folder.display())))?;
-    let mut writer = ArchiveWriter::create(tmp, s.options()).map_err(failed)?;
+    let mut writer = ArchiveWriter::create(tmp, opts).map_err(failed)?;
     if let Some(p) = prep {
         writer.set_prep_plugins(Box::new(p));
     }
@@ -375,10 +436,31 @@ fn write_archive(
     Ok((size, report))
 }
 
-fn open(s: &Settings, archive: &Path) -> Result<ArchiveReader<BufReader<File>>, Stop> {
-    let file = File::open(archive).map_err(|e| failed(format!("{}: {e}", archive.display())))?;
-    let mut r = ArchiveReader::open(BufReader::new(file), s.limits())
-        .map_err(|e| failed(format!("{}: {e}", archive.display())))?;
+/// Open `archive`, with `dec`'s passwords if any. Before any Argon2id
+/// runs, say on `err` how much memory the slots to be tried need.
+fn open(
+    s: &Settings,
+    dec: &Decryption,
+    archive: &Path,
+    err: &mut dyn Write,
+) -> Result<ArchiveReader<BufReader<File>>, Stop> {
+    let shown = archive.display();
+    let file = File::open(archive).map_err(|e| failed(format!("{shown}: {e}")))?;
+    let mut file = BufReader::new(file);
+    if !dec.passwords.is_empty() {
+        // Only a note: the open itself checks everything, so it reports
+        // any other problem.
+        match lysis::container::slot_costs(&mut file, &s.limits(), dec.slot) {
+            Ok(Some(costs)) => {
+                writeln!(err, "lysis: note: {}", crypt::memory_note(&costs, dec.slot))
+                    .map_err(failed)?;
+            }
+            Err(lysis::Error::Usage(m)) => return Err(usage(format!("{shown}: {m}"))),
+            Ok(None) | Err(_) => {}
+        }
+    }
+    let mut r = ArchiveReader::open_with(file, s.limits(), dec)
+        .map_err(|e| failed(format!("{shown}: {e}")))?;
     r.set_temp_dir(s.temp_dir.value.clone());
     Ok(r)
 }
@@ -401,8 +483,13 @@ type Notes = Option<std::rc::Rc<std::cell::RefCell<Vec<String>>>>;
 
 /// The archive's reader, undoing plugin steps with the installed plugins
 /// if any, and the notes those plugins will make.
-fn reader(s: &Settings, archive: &Path) -> Result<(ArchiveReader<BufReader<File>>, Notes), Stop> {
-    let mut r = open(s, archive)?;
+fn reader(
+    s: &Settings,
+    dec: &Decryption,
+    archive: &Path,
+    err: &mut dyn Write,
+) -> Result<(ArchiveReader<BufReader<File>>, Notes), Stop> {
+    let mut r = open(s, dec, archive, err)?;
     let plugins = plugins(s);
     let notes = plugins.as_ref().map(Plugins::notes);
     if let Some(p) = plugins {
@@ -471,8 +558,14 @@ fn name_step(
     }
 }
 
-fn list(s: &Settings, archive: &Path, out: &mut dyn Write, err: &mut dyn Write) -> Done {
-    let mut r = open(s, archive)?;
+fn list(
+    s: &Settings,
+    dec: &Decryption,
+    archive: &Path,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Done {
+    let mut r = open(s, dec, archive, err)?;
     let mut installed = plugins(s);
     let notes = installed.as_ref().map(Plugins::notes);
     let mut needs = Vec::new();
@@ -512,13 +605,14 @@ fn list_entries(
 
 fn extract(
     s: &Settings,
+    dec: &Decryption,
     archive: &Path,
     dir: &Path,
     opts: &ExtractOptions,
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Done {
-    let (mut r, notes) = reader(s, archive)?;
+    let (mut r, notes) = reader(s, dec, archive, err)?;
     let report = r.extract_to(dir, opts).map_err(failed);
     say_notes(&notes, err)?;
     let report = report?;
@@ -530,8 +624,14 @@ fn extract(
     .map_err(failed)
 }
 
-fn verify(s: &Settings, archive: &Path, out: &mut dyn Write, err: &mut dyn Write) -> Done {
-    let (mut r, notes) = reader(s, archive)?;
+fn verify(
+    s: &Settings,
+    dec: &Decryption,
+    archive: &Path,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Done {
+    let (mut r, notes) = reader(s, dec, archive, err)?;
     let v = r
         .verify()
         .map_err(|e| failed(format!("{}: {e}", archive.display())));
@@ -575,6 +675,28 @@ mod tests {
         }
         fn home(&self) -> Option<PathBuf> {
             None
+        }
+        fn read_password(&self, _: &str) -> io::Result<Option<zeroize::Zeroizing<String>>> {
+            Ok(None)
+        }
+    }
+
+    /// A terminal where these passwords are typed, in order, or that fails
+    /// once they run out.
+    struct Typed(std::cell::RefCell<Vec<&'static str>>);
+    impl Env for Typed {
+        fn var(&self, _: &str) -> Option<OsString> {
+            None
+        }
+        fn home(&self) -> Option<PathBuf> {
+            None
+        }
+        fn read_password(&self, _: &str) -> io::Result<Option<zeroize::Zeroizing<String>>> {
+            let mut left = self.0.borrow_mut();
+            if left.is_empty() {
+                return Err(io::Error::other("the terminal closed"));
+            }
+            Ok(Some(zeroize::Zeroizing::new(left.remove(0).to_owned())))
         }
     }
 
@@ -789,6 +911,205 @@ mod tests {
         fs::write(&bad, b"not an archive").expect("write");
         let (code, _, _) = lysis(&["list", &p(&bad)]);
         assert_eq!(code, FAILED);
+    }
+
+    fn lysis_typing(args: &[&str], typed: &[&'static str]) -> (u8, String, String) {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let argv = std::iter::once("lysis")
+            .chain(args.iter().copied())
+            .map(OsString::from)
+            .collect();
+        let env = Typed(std::cell::RefCell::new(typed.to_vec()));
+        let code = run(argv, &env, &mut out, &mut err);
+        (
+            code,
+            String::from_utf8(out).expect("utf-8"),
+            String::from_utf8(err).expect("utf-8"),
+        )
+    }
+
+    #[test]
+    fn a_password_typed_twice_locks_the_archive_and_once_opens_it() {
+        let (d, out) = tree();
+        let base = p(d.path());
+        let archive = p(&out);
+        let create = fast(&[
+            "create",
+            "--no-config",
+            "--argon2-profile",
+            "owasp-12mib",
+            "--password",
+            "-o",
+            &archive,
+            "-C",
+            &base,
+            "in",
+        ]);
+        let (code, _, err) = lysis_typing(&create, &["pw", "other"]);
+        assert_eq!(code, USAGE, "{err}");
+        assert!(err.contains("don't match"), "{err}");
+        let (code, _, err) = lysis_typing(&create, &[""]);
+        assert_eq!(code, USAGE, "{err}");
+        assert!(err.contains("empty"), "{err}");
+        let (code, _, err) = lysis_typing(&create, &["pw"]);
+        assert_eq!(code, USAGE, "{err}");
+        assert!(err.contains("the terminal closed"), "{err}");
+        let (code, stdout, err) = lysis_typing(&create, &["pw", "pw"]);
+        assert_eq!(code, 0, "{err}");
+        assert!(stdout.contains("encrypted with 1 password\n"), "{stdout}");
+        let list = ["list", "--no-config", "--password", &archive];
+        let (code, stdout, err) = lysis_typing(&list, &["pw"]);
+        assert_eq!(code, 0, "{err}");
+        assert!(stdout.contains("a.txt"), "{stdout}");
+        assert!(err.contains("the password slot needs 12 MiB"), "{err}");
+        let (code, _, err) = lysis_typing(&list, &["wrong"]);
+        assert_eq!(code, FAILED, "{err}");
+        let (code, _, err) = lysis(&list);
+        assert_eq!(code, USAGE, "{err}");
+        assert!(err.contains("there is none"), "{err}");
+    }
+
+    #[test]
+    fn two_password_files_and_the_encryption_settings() {
+        let (d, out) = tree();
+        let base = p(d.path());
+        let archive = p(&out);
+        let mut files = Vec::new();
+        for (name, pw) in [("one", "first"), ("two", "second")] {
+            let f = d.path().join(name);
+            fs::write(&f, pw).expect("write");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&f, fs::Permissions::from_mode(0o600)).expect("chmod");
+            }
+            files.push(p(&f));
+        }
+        let (code, stdout, err) = lysis(&fast(&[
+            "create",
+            "--no-config",
+            "--argon2-profile",
+            "owasp-12mib",
+            "--argon2-memory",
+            "10MiB",
+            "--argon2-iterations",
+            "2",
+            "--argon2-parallelism",
+            "2",
+            "--aead",
+            "aes-256-gcm-siv",
+            "--password-file",
+            &files[0],
+            "--password-file",
+            &files[1],
+            "-o",
+            &archive,
+            "-C",
+            &base,
+            "in",
+        ]));
+        assert_eq!(code, 0, "{err}");
+        assert!(stdout.contains("encrypted with 2 passwords"), "{stdout}");
+        let (code, _, err) = lysis(&[
+            "verify",
+            "--no-config",
+            "--password-file",
+            &files[1],
+            "--slot",
+            "2",
+            &archive,
+        ]);
+        assert_eq!(code, 0, "{err}");
+        assert!(err.contains("slot 2 needs 10 MiB"), "{err}");
+        let (code, _, err) = lysis(&["verify", "--no-config", "--slot", "2", &archive]);
+        assert_eq!(code, USAGE, "{err}");
+        assert!(err.contains("--slot picks"), "{err}");
+        let (code, stdout, _) = lysis(&[
+            "config",
+            "--no-config",
+            "--aead",
+            "aes-256-gcm-siv",
+            "--argon2-memory",
+            "10MiB",
+            "--argon2-iterations",
+            "2",
+            "--argon2-parallelism",
+            "2",
+            "--argon2-max-iterations",
+            "8",
+        ]);
+        assert_eq!(code, 0);
+        for want in [
+            "aead: aes-256-gcm-siv (command line)",
+            "argon2-memory: 10MiB (command line)",
+            "argon2-iterations: 2 (command line)",
+            "argon2-parallelism: 2 (command line)",
+            "argon2-max-iterations: 8 (command line)",
+        ] {
+            assert!(stdout.contains(want), "{want}: {stdout}");
+        }
+        let (_, stdout, _) = lysis(&["config", "--no-config"]);
+        assert!(
+            stdout.contains("argon2-memory: the profile's (2GiB) (default)"),
+            "{stdout}"
+        );
+        let (code, _, err) = lysis(&["config", "--no-config", "--argon2-budget", "1GiB"]);
+        assert_eq!(code, USAGE, "{err}");
+        assert!(err.contains("argon2-budget"), "{err}");
+        let (code, _, err) = lysis(&["config", "--no-config", "--argon2-profile", "fast"]);
+        assert_eq!(code, USAGE, "{err}");
+        assert!(err.contains("owasp-12mib"), "{err}");
+    }
+
+    #[test]
+    fn the_memory_note_names_the_slots_and_their_need() {
+        let cost = |slot, memory_kib| lysis::crypt::SlotCost {
+            slot,
+            params: lysis::crypt::Argon2idParams {
+                memory_kib,
+                ..lysis::crypt::Argon2idParams::new([0; 32])
+            },
+        };
+        assert_eq!(
+            crypt::memory_note(&[cost(1, 12_288), cost(2, 47_104)], None),
+            "the 2 password slots need up to 46 MiB of memory"
+        );
+        assert_eq!(
+            crypt::memory_note(&[cost(3, 1)], Some(3)),
+            "slot 3 needs 1 KiB of memory"
+        );
+        assert_eq!(
+            crypt::memory_note(&[], None),
+            "the 0 password slots need up to 0 bytes of memory"
+        );
+    }
+
+    #[test]
+    fn password_files_lose_their_last_line_break_and_must_hold_one() {
+        let d = tempfile::tempdir().expect("d");
+        let f = d.path().join("pw");
+        for (text, want) in [
+            (&b"pw\r\n"[..], &b"pw"[..]),
+            (b"pw\n", b"pw"),
+            (b"pw", b"pw"),
+            (b"p w\n\n", b"p w\n"),
+        ] {
+            fs::write(&f, text).expect("write");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&f, fs::Permissions::from_mode(0o600)).expect("chmod");
+            }
+            assert_eq!(&crypt::password_file(&f).expect("read")[..], want);
+        }
+        fs::write(&f, "\r\n").expect("write");
+        let e = crypt::password_file(&f).expect_err("empty");
+        assert!(e.contains("holds no password"), "{e}");
+        let big = "x".repeat(usize::try_from(crypt::MAX_PASSWORD_FILE).expect("small") + 1);
+        fs::write(&f, big).expect("write");
+        let e = crypt::password_file(&f).expect_err("big");
+        assert!(e.contains("more than"), "{e}");
     }
 
     #[test]
