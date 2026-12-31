@@ -18,10 +18,10 @@ Feature: Symbolic links on the command line
     And "restored/in/l" is a link to "sub/b.bin"
     And "restored/in/sub/b.bin" holds the same bytes as "in/sub/b.bin"
 
-  Scenario: A link out of the tree is left out and named
+  Scenario: A link out of the tree is left out and named when it isn't followed
     Given a link "in/out" to "../../elsewhere"
     And a link "in/abs" to "/etc"
-    When I run lysis with "create --no-config -o out.lys in"
+    When I run lysis with "create --no-config --no-follow-links -o out.lys in"
     Then it succeeds
     And the error output mentions "skipped in/out: it leads out of the archive"
     And the error output mentions "skipped in/abs"
@@ -90,7 +90,7 @@ Feature: Symbolic links on the command line
 
   Scenario: A single link that leads out is nothing to archive
     Given a link "in/out" to "../../elsewhere"
-    When I run lysis with "create --no-config -o out.lys in/out"
+    When I run lysis with "create --no-config --no-follow-links -o out.lys in/out"
     Then it fails with exit code 1
     And the error output mentions "nothing to archive"
     And "out.lys" doesn't exist
@@ -151,6 +151,8 @@ Feature: Symbolic links on the command line
     When I run lysis with "create --no-config --outside-links copy -C src -o out.lys in"
     Then it succeeds
     And the error output mentions "copied in/out"
+    And the error output mentions "../../lib/x.txt"
+    And the output mentions "1 copied from a link"
     When I run lysis with "extract --no-config out.lys -C restored"
     Then it succeeds
     And "restored/in/out" is a file, not a link
@@ -163,8 +165,8 @@ Feature: Symbolic links on the command line
     And a link "src/in/gone" to "/nothing/here"
     When I run lysis with "create --no-config --outside-links copy -C src -o out.lys in"
     Then it succeeds
-    And the error output mentions "skipped in/far: it leads out of the archive, and only a file is copied"
-    And the error output mentions "skipped in/gone"
+    And the error output mentions "skipped in/far: it points to a folder, and only a file is copied"
+    And the error output mentions "skipped in/gone: it points to nothing on disk"
     When I run lysis with "extract --no-config out.lys -C restored"
     Then "restored/in/far" doesn't exist
     And "restored/in/gone" doesn't exist
@@ -209,3 +211,56 @@ Feature: Symbolic links on the command line
     When I run lysis with "create -C src -o out.lys in" and LYSIS_CONFIG naming the config file
     Then it succeeds
     And the error output mentions "skipped in/out"
+
+  Scenario: A link through a link out of the tree stays a link to the copy
+    Given a folder "src/in" holding "a.txt" that starts with "alpha"
+    And a folder "lib" holding "x.txt" that starts with "far away"
+    And a link "src/in/c" to "../../lib/x.txt"
+    And a link "src/in/b" to "c"
+    When I run lysis with "create --no-config -C src -o out.lys in"
+    Then it succeeds
+    When I run lysis with "extract --no-config out.lys -C restored"
+    Then "restored/in/c" is a file, not a link
+    And "restored/in/b" is a link to "c"
+
+  Scenario: Links out of the tree are copied even when links inside it are left out
+    Given a folder "src/in" holding "a.txt" that starts with "alpha"
+    And a folder "lib" holding "x.txt" that starts with "far away"
+    And a link "src/in/out" to "../../lib/x.txt"
+    And a link "src/in/l" to "a.txt"
+    When I run lysis with "create --no-config --inside-links skip -C src -o out.lys in"
+    Then it succeeds
+    When I run lysis with "extract --no-config out.lys -C restored"
+    Then "restored/in/out" is a file, not a link
+    And "restored/in/l" doesn't exist
+
+  Scenario: Only a regular file is copied, never a pipe
+    Given a folder "src/in" holding "a.txt" that starts with "alpha"
+    And a pipe "lib/fifo"
+    And a link "src/in/p" to "../../lib/fifo"
+    When I run lysis with "create --no-config -C src -o out.lys in"
+    Then it succeeds
+    And the error output mentions "skipped in/p: it points to something that isn't a file"
+
+  Scenario: A link to another computer is never followed
+    Given a folder "src/in" holding "a.txt" that starts with "alpha"
+    And a link "src/in/net" to "//host/share/x"
+    When I run lysis with "create --no-config -C src -o out.lys in"
+    Then it succeeds
+    And the error output mentions "skipped in/net: it leads to another computer"
+
+  Scenario: An append doesn't copy the archive into itself
+    Given a folder "src/in" holding "a.txt" that starts with "alpha"
+    When I run lysis with "create --no-config -C src -o out.lys in"
+    And a link "src/in/self" to "../../out.lys"
+    And I run lysis with "append --no-config -C src out.lys in"
+    Then it succeeds
+    And the error output mentions "skipped in/self: it points to the archive itself"
+
+  @linux
+  Scenario: Nothing under /proc, /sys or /dev is copied
+    Given a folder "src/in" holding "a.txt" that starts with "alpha"
+    And a link "src/in/env" to "/proc/self/environ"
+    When I run lysis with "create --no-config -C src -o out.lys in"
+    Then it succeeds
+    And the error output mentions "skipped in/env: it points into /proc, /sys or /dev"

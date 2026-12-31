@@ -277,6 +277,18 @@ fn is_link_to(world: &mut CliWorld, path: String, target: String) {
     );
 }
 
+#[cfg(unix)]
+#[given(expr = "a pipe {string}")]
+fn a_pipe(world: &mut CliWorld, path: String) {
+    let p = world.dir().join(path);
+    fs::create_dir_all(p.parent().expect("parent")).expect("mkdir");
+    let made = std::process::Command::new("mkfifo")
+        .arg(&p)
+        .status()
+        .expect("mkfifo");
+    assert!(made.success(), "mkfifo {}", p.display());
+}
+
 #[then(expr = "{string} is a file, not a link")]
 fn is_plain_file(world: &mut CliWorld, path: String) {
     let p = world.dir().join(path);
