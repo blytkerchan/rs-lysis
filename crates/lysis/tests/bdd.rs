@@ -19,8 +19,8 @@ use lysis::crypt::{
     PasswordBudget, PasswordLimits, PasswordSpec, SealWriter,
 };
 use lysis::format::{
-    ArchiveHeader, Codec, CodecInfo, Content, Digest, FileEntry, FolderEntry, Manifest, PrepStep,
-    RecordKind, StepId, Trailer, TransformUse, VERSION_V1, encode_record,
+    ArchiveHeader, Codec, CodecInfo, Content, Digest, FileEntry, FolderEntry, LinkEntry, Manifest,
+    PrepStep, RecordKind, StepId, Trailer, TransformUse, VERSION_V1, encode_record,
 };
 use lysis::format::{Argon2idParams, KeyEpoch, KeySlot, PasswordSlot};
 use lysis::limits::ReaderLimits;
@@ -3982,6 +3982,62 @@ fn archive_with_folder(world: &mut LibWorld, file: String, folder: String) {
     })
     .expect("folder");
     world.archive = w.finish().expect("finish").into_inner();
+}
+
+fn link(path: &str, target: &str) -> LinkEntry {
+    LinkEntry {
+        path: path.to_owned(),
+        target: target.to_owned(),
+        modified: None,
+    }
+}
+
+#[given(expr = "an archive holding the file {string} and the link {string} to {string}")]
+fn archive_with_link(world: &mut LibWorld, file: String, path: String, target: String) {
+    let mut w = ContainerWriter::create(Cursor::new(Vec::new()), &header(HashAlgorithm::default()))
+        .expect("create");
+    add_stored(&mut w, &file, file.as_bytes());
+    w.add_link(link(&path, &target)).expect("link");
+    world.archive = w.finish().expect("finish").into_inner();
+}
+
+#[when(expr = "I add the link {string} to {string}")]
+fn add_link(world: &mut LibWorld, path: String, target: String) {
+    let w = world.writer.as_mut().expect("no archive open");
+    w.add_link(link(&path, &target)).expect("link");
+}
+
+#[when(expr = "I append the link {string} to {string}")]
+fn append_link(world: &mut LibWorld, path: String, target: String) {
+    append_change(world, false, |w| w.add_link(link(&path, &target)));
+    assert!(world.error.is_none(), "{:?}", world.error);
+}
+
+#[then(expr = "the archive lists the link {string} to {string}")]
+fn lists_link(world: &mut LibWorld, path: String, target: String) {
+    let r = container(world);
+    let got = r
+        .manifest()
+        .links
+        .iter()
+        .flatten()
+        .find(|l| l.path == path)
+        .unwrap_or_else(|| panic!("no link {path:?}"));
+    assert_eq!(got.target, target);
+}
+
+#[then("the archive lists no links")]
+fn lists_no_links(world: &mut LibWorld) {
+    assert_eq!(container(world).manifest().links, None);
+}
+
+#[when(expr = "the newest manifest also lists the link {string} to {string}")]
+fn also_lists_link(world: &mut LibWorld, path: String, target: String) {
+    rewrite_newest(world, |m| {
+        let v = m.links.get_or_insert_with(Vec::new);
+        v.push(link(&path, &target));
+        v.sort_by(|a, b| a.path.cmp(&b.path));
+    });
 }
 
 #[then(expr = "the archive lists the empty folder {string}")]
