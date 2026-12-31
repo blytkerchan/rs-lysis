@@ -46,6 +46,11 @@ Feature: Timestamps on plugin signatures
     When the plugin is checked
     Then it is accepted as "lysis-test-plugin" version 3
 
+  Scenario: SHA-256 with NULL parameters isn't signing-certificate-v2's DEFAULT, so it may be written out
+    Given the timestamp names its authority's certificate with SHA-256 and NULL parameters
+    When the plugin is checked
+    Then it is accepted as "lysis-test-plugin" version 3
+
   Scenario: A time with a fraction of a second is accepted
     Given the timestamp's time has a fraction of a second
     When the plugin is checked

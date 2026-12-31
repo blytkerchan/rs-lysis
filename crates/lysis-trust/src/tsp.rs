@@ -118,7 +118,7 @@ fn alg(t: &Tlv<'_>) -> Result<AlgorithmIdentifier> {
 
 /// A digest algorithm the policy allows, at least 384 bits long.
 fn strong_digest(t: &Tlv<'_>, policy: &TrustPolicy, what: &str) -> Result<DigestAlgorithm> {
-    match DigestAlgorithm::from_identifier(&alg(t)?) {
+    match DigestAlgorithm::from_cms_identifier(&alg(t)?) {
         Some(d) if policy.digest_allows(d) && d.output_len() >= MIN_DIGEST => Ok(d),
         _ => refused(format!(
             "a timestamp's {what} isn't a digest of 384 bits or more that the trust policy allows"
@@ -216,11 +216,11 @@ fn signer_info<'c>(parts: &Parts<'_>, certs: &'c [Cert], policy: &TrustPolicy) -
     };
     let digest_alg = it.next().filter(|t| t.tag == SEQUENCE).ok_or_else(bad)?;
     let digest = strong_digest(digest_alg, policy, "attribute digest")?;
-    if !parts
-        .digest_algorithms
-        .iter()
-        .any(|d| d.whole == digest_alg.whole)
-    {
+    // The same digest, its parameters absent or NULL (RFC 5754).
+    let listed = |d: &Tlv<'_>| {
+        alg(d).is_ok_and(|a| DigestAlgorithm::from_cms_identifier(&a) == Some(digest))
+    };
+    if !parts.digest_algorithms.iter().any(listed) {
         return refused("a timestamp's SignerInfo uses a digest its SignedData doesn't list");
     }
     let Some(attrs) = it.next_if(|t| t.tag == 0xa0) else {
@@ -317,9 +317,11 @@ fn ess_cert_id(v: &Tlv<'_>, tsa: &Cert, policy: &TrustPolicy) -> Result<()> {
             (DigestAlgorithm::Sha256, h)
         }
         [a, h, ..] if a.tag == SEQUENCE && h.tag == OCTET_STRING => {
-            match DigestAlgorithm::from_identifier(&alg(a)?) {
-                // DER leaves out a DEFAULT value.
-                Some(DigestAlgorithm::Sha256) => return Err(bad()),
+            let a = alg(a)?;
+            match DigestAlgorithm::from_cms_identifier(&a) {
+                // DER leaves out a DEFAULT value: SHA-256 with its
+                // parameters absent. With NULL it is another value.
+                Some(DigestAlgorithm::Sha256) if a.parameters.is_none() => return Err(bad()),
                 Some(d) if policy.digest_allows(d) => (d, h),
                 _ => {
                     return refused(

@@ -961,6 +961,11 @@ fn ess_sha512_null(w: &mut TrustWorld) {
     w.token().ess = Ess::AlgWith(DigestAlgorithm::Sha512, NULL.to_vec());
 }
 
+#[given("the timestamp names its authority's certificate with SHA-256 and NULL parameters")]
+fn ess_sha256_null(w: &mut TrustWorld) {
+    w.token().ess = Ess::AlgWith(DigestAlgorithm::Sha256, NULL.to_vec());
+}
+
 #[given("the timestamp's attributes are digested with SHA-256")]
 fn attrs_256(w: &mut TrustWorld) {
     w.token().digest_alg = DigestAlgorithm::Sha256;

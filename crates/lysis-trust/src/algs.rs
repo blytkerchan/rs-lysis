@@ -159,6 +159,32 @@ impl DigestAlgorithm {
         Self::ALL.into_iter().find(|a| a.oid() == id.algorithm)
     }
 
+    /// The digest an `AlgorithmIdentifier` in a CMS or RFC 3161 structure
+    /// names, read as a verifier reads it: as [`Self::from_identifier`],
+    /// and a SHA-2 digest with NULL parameters too, as RFC 5754 asks
+    /// (`openssl ts -query` writes them). SHA-3 takes no parameters
+    /// (RFC 8702), and no other parameters are accepted.
+    #[must_use]
+    pub fn from_cms_identifier(id: &AlgorithmIdentifier) -> Option<Self> {
+        let null = id
+            .parameters
+            .as_ref()
+            .is_some_and(|p| der::Tagged::tag(p) == der::Tag::Null && p.value().is_empty());
+        if !null {
+            return Self::from_identifier(id);
+        }
+        Self::ALL
+            .into_iter()
+            .find(|a| a.oid() == id.algorithm)
+            .filter(|a| a.is_sha2())
+    }
+
+    /// Whether it is one of SHA-2's.
+    #[must_use]
+    pub const fn is_sha2(self) -> bool {
+        matches!(self, Self::Sha256 | Self::Sha384 | Self::Sha512)
+    }
+
     /// Its OID.
     #[must_use]
     pub const fn oid(self) -> ObjectIdentifier {
@@ -291,6 +317,30 @@ mod tests {
             parameters: Some(Any::new(Tag::Null, Vec::new()).unwrap()),
         };
         assert_eq!(DigestAlgorithm::from_identifier(&d_params), None);
+        // RFC 5754: a verifier takes NULL for SHA-2, and RFC 8702 none for
+        // SHA-3; no other parameters.
+        for d in DigestAlgorithm::ALL {
+            let null = AlgorithmIdentifier {
+                algorithm: d.oid(),
+                parameters: Some(Any::new(Tag::Null, Vec::new()).unwrap()),
+            };
+            let want = d.is_sha2().then_some(d);
+            assert_eq!(DigestAlgorithm::from_cms_identifier(&null), want, "{d:?}");
+            assert_eq!(
+                DigestAlgorithm::from_cms_identifier(&d.identifier()),
+                Some(d)
+            );
+        }
+        let octets = AlgorithmIdentifier {
+            algorithm: oids::ID_SHA512,
+            parameters: Some(Any::new(Tag::OctetString, Vec::new()).unwrap()),
+        };
+        assert_eq!(DigestAlgorithm::from_cms_identifier(&octets), None);
+        let unknown = AlgorithmIdentifier {
+            algorithm: oids::ID_ML_DSA_87,
+            parameters: Some(Any::new(Tag::Null, Vec::new()).unwrap()),
+        };
+        assert_eq!(DigestAlgorithm::from_cms_identifier(&unknown), None);
         assert_eq!(
             DigestAlgorithm::from_identifier(&SignatureAlgorithm::MlDsa87.identifier()),
             None
