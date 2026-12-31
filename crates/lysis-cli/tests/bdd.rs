@@ -246,9 +246,32 @@ fn append_changes(
     w.finish().map_err(|e| e.error).expect("finish");
 }
 
+#[given(expr = "a folder {string} holding the empty folder {string}")]
+#[when(expr = "a folder {string} holding the empty folder {string}")]
+fn a_folder_with_empty(world: &mut CliWorld, folder: String, empty: String) {
+    fs::create_dir_all(world.dir().join(folder).join(empty)).expect("mkdir");
+}
+
+#[then(expr = "{string} is an empty folder")]
+fn is_empty_folder(world: &mut CliWorld, path: String) {
+    let p = world.dir().join(path);
+    assert!(p.is_dir(), "{} isn't a folder", p.display());
+    assert_eq!(
+        fs::read_dir(&p).expect("ls").count(),
+        0,
+        "{} isn't empty",
+        p.display()
+    );
+}
+
 #[when(expr = "{string} is deleted")]
 fn deleted(world: &mut CliWorld, path: String) {
-    fs::remove_file(world.dir().join(path)).expect("delete");
+    let p = world.dir().join(path);
+    if p.is_dir() {
+        fs::remove_dir_all(p).expect("delete");
+    } else {
+        fs::remove_file(p).expect("delete");
+    }
 }
 
 #[then(expr = "the output has {int} line(s)")]

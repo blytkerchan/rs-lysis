@@ -19,8 +19,8 @@ use crate::crypt::Decryption;
 pub use crate::crypt::Encryption;
 use crate::error::{Error, Result, format_err};
 use crate::format::{
-    ArchiveHeader, ChunkingParams, Codec, CodecInfo, Content, Digest, FileEntry, Manifest,
-    PrepStep, StepId, TransformUse, VERSION_V1,
+    ArchiveHeader, ChunkingParams, Codec, CodecInfo, Content, Digest, FileEntry, FolderEntry,
+    Manifest, PrepStep, StepId, TransformUse, VERSION_V1,
 };
 use crate::hash::{Digester, HashAlgorithm, Hasher};
 use crate::limits::{self, ReaderLimits};
@@ -696,9 +696,34 @@ impl<F: Read + Write + Seek> ArchiveWriter<F> {
         self.inner.rename(old, new)
     }
 
-    /// The paths of every file in the archive as this writer has it.
+    /// The paths of every file and empty folder in the archive as this
+    /// writer has it.
     pub fn paths(&self) -> impl Iterator<Item = &str> {
         self.inner.paths()
+    }
+
+    /// Add an empty folder, as [`ContainerWriter::add_folder`] does.
+    ///
+    /// # Errors
+    /// As [`ContainerWriter::add_folder`].
+    pub fn add_folder(&mut self, path: &str, meta: FileMeta) -> Result<()> {
+        self.inner.add_folder(folder_entry(path, meta)?)
+    }
+
+    /// Add an empty folder only when nothing the archive lists is at or
+    /// under its path, as [`ContainerWriter::keep_folder`] does.
+    ///
+    /// # Errors
+    /// As [`ContainerWriter::keep_folder`].
+    pub fn keep_folder(&mut self, path: &str, meta: FileMeta) -> Result<bool> {
+        self.inner.keep_folder(folder_entry(path, meta)?)
+    }
+
+    /// Whether `path` is an empty folder in the archive as this writer has
+    /// it.
+    #[must_use]
+    pub fn is_folder(&self, path: &str) -> bool {
+        self.inner.is_folder(path)
     }
 
     /// Offer each new file to `plugins`' prep steps from now on, and read
@@ -2170,6 +2195,16 @@ impl<R: Read + Seek> ArchiveReader<R> {
         &self.inner.manifest().files
     }
 
+    /// Every empty folder, sorted by path.
+    #[must_use]
+    pub fn folders(&self) -> &[FolderEntry] {
+        self.inner
+            .manifest()
+            .empty_folders
+            .as_deref()
+            .unwrap_or_default()
+    }
+
     /// The content a file entry names, or `None` for an entry from
     /// elsewhere.
     #[must_use]
@@ -2279,6 +2314,21 @@ impl Write for Tee<'_> {
         self.a.flush()?;
         self.b.flush()
     }
+}
+
+/// The entry for an empty folder at `path`.
+fn folder_entry(path: &str, meta: FileMeta) -> Result<FolderEntry> {
+    Ok(FolderEntry {
+        path: path.to_owned(),
+        modified: meta
+            .modified
+            .map(|t| {
+                GeneralizedTime::from_system_time(t)
+                    .map_err(|e| Error::Usage(format!("the modification time of {path:?}: {e}")))
+            })
+            .transpose()?,
+        mode: meta.mode,
+    })
 }
 
 #[cfg(test)]

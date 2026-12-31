@@ -56,7 +56,7 @@ Feature: Appending, renaming and removing on the command line
     When I run lysis with "create --no-config -o out.lys in"
     And I run lysis with "remove --no-config out.lys in/sub"
     Then it succeeds
-    And the output mentions "removed 1 file"
+    And the output mentions "removed 1 path"
     And the error output mentions "still in the archive file"
     When I run lysis with "list --no-config out.lys"
     Then the output doesn't mention "b.bin"

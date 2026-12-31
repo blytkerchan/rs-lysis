@@ -110,6 +110,10 @@ enum Command {
         /// Paths in the archive.
         #[arg(required = true, value_name = "PATH")]
         paths: Vec<String>,
+        /// Keep the folder a path was in as an empty folder when nothing
+        /// is left in it.
+        #[arg(long)]
+        keep_folder: bool,
         #[command(flatten)]
         password: ReadPasswordArgs,
         #[command(flatten)]
@@ -311,11 +315,13 @@ fn dispatch(command: Command, env: &dyn Env, out: &mut dyn Write, err: &mut dyn 
         Command::Remove {
             archive,
             paths,
+            keep_folder,
             password,
             settings,
         } => {
             let (s, dec) = opening(&settings, &password)?;
-            append(&s, dec, &archive, &Change::Remove(&paths), out, err)
+            let change = Change::Remove(&paths, keep_folder);
+            append(&s, dec, &archive, &change, out, err)
         }
         Command::Extract {
             archive,
@@ -387,9 +393,9 @@ fn create(
     for (path, why) in &found.skipped {
         writeln!(err, "lysis: skipped {}: {why}", path.display()).map_err(failed)?;
     }
-    if found.files.is_empty() {
+    if found.files.is_empty() && found.folders.is_empty() {
         return Err(failed(
-            "nothing to archive: no regular files under those paths",
+            "nothing to archive: no regular files or folders under those paths",
         ));
     }
     // A plugin named for writing must be there before anything is written.
@@ -404,7 +410,7 @@ fn create(
     }
     let prepping = prep.is_some();
     let encrypted = opts.encryption.as_ref().map(|e| e.passwords.len());
-    let written = write_archive(opts, output, &found.files, prep);
+    let written = write_archive(opts, output, &found, prep);
     say_notes(&notes, err)?;
     let (size, report) = written?;
     let mut needs: Vec<TransformUse> = Vec::new();
@@ -472,9 +478,10 @@ fn create(
     }
     writeln!(
         out,
-        "{}: {} files, {written} compressed{prepped}{chunks}, {} already in the archive; {bytes} bytes in, {size} bytes written",
+        "{}: {} files{}, {written} compressed{prepped}{chunks}, {} already in the archive; {bytes} bytes in, {size} bytes written",
         output.display(),
         report.files.len(),
+        folders_note(found.folders.len()),
         report.files.len() - written,
     )
     .map_err(failed)?;
@@ -529,7 +536,7 @@ fn need_line(step: &TransformUse) -> String {
 fn write_archive(
     opts: Options,
     output: &Path,
-    files: &[files::SourceFile],
+    found: &files::Collected,
     prep: Option<Plugins>,
 ) -> Result<(u64, lysis::archive::Report), Stop> {
     let folder = match output.parent() {
@@ -542,10 +549,15 @@ fn write_archive(
     if let Some(p) = prep {
         writer.set_prep_plugins(Box::new(p));
     }
-    for f in files {
+    for f in &found.files {
         writer
             .add_file(&f.archive_path, &f.path, f.meta)
             .map_err(|e| failed(format!("{}: {e}", f.path.display())))?;
+    }
+    for f in &found.folders {
+        writer
+            .add_folder(&f.archive_path, f.meta)
+            .map_err(|e| failed(format!("{}: {e}", f.archive_path)))?;
     }
     let (tmp, report) = writer.finish().map_err(failed)?;
     tmp.as_file().sync_all().map_err(failed)?;
@@ -725,7 +737,9 @@ enum Change<'a> {
         mirror: bool,
     },
     Rename(&'a str, &'a str),
-    Remove(&'a [String]),
+    /// Remove the paths; with `true`, keep each one's folder as an empty
+    /// folder when nothing is left in it.
+    Remove(&'a [String], bool),
 }
 
 /// Append `change` to `archive`, opened with `dec`. On any failure the
@@ -836,28 +850,35 @@ fn append_collected(
     Ok(())
 }
 
-/// The files under `roots` that the archive holds and that are no longer on
-/// disk under `base`. One that is there but wasn't collected (a link, a
-/// name the format refuses) is still there, so it stays.
+/// The paths under `roots` that the archive holds and that are no longer on
+/// disk under `base`: not there, or with a file where a folder on its way
+/// was, or a folder now where a file was (one with something collected in
+/// it). One that is there but wasn't collected (a link, a name the format
+/// refuses) is still there, so it stays.
 fn gone_from_disk<'a>(
     held: impl Iterator<Item = &'a str>,
+    files: &[&str],
     roots: &[String],
     base: &Path,
+    found: &files::Collected,
 ) -> Vec<String> {
-    held.filter(|p| {
-        roots.iter().any(|r| {
-            r.is_empty()
-                || p == r
-                || p.strip_prefix(r.as_str())
-                    .is_some_and(|t| t.starts_with('/'))
+    let collected: Vec<&str> = found
+        .files
+        .iter()
+        .map(|f| f.archive_path.as_str())
+        .chain(found.folders.iter().map(|f| f.archive_path.as_str()))
+        .collect();
+    held.filter(|p| roots.iter().any(|r| r.is_empty() || at_or_under(p, r)))
+        .filter(|p| {
+            let on_disk = base.join(p.split('/').collect::<PathBuf>());
+            let gone = matches!(
+                std::fs::symlink_metadata(on_disk),
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory)
+            );
+            gone || (files.contains(p) && collected.iter().any(|c| c != p && at_or_under(c, p)))
         })
-    })
-    .filter(|p| {
-        let on_disk = base.join(p.split('/').collect::<PathBuf>());
-        matches!(std::fs::symlink_metadata(on_disk), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
-    })
-    .map(str::to_owned)
-    .collect()
+        .map(str::to_owned)
+        .collect()
 }
 
 /// Do `change` in an append to `file`; give the new size, a summary and
@@ -883,7 +904,8 @@ fn append_to(
                     .iter()
                     .map(|p| files::archive_path_of(p))
                     .collect::<lysis::Result<_>>()?;
-                removed = gone_from_disk(w.paths(), &roots, base);
+                let files: Vec<&str> = w.paths().filter(|p| !w.is_folder(p)).collect();
+                removed = gone_from_disk(w.paths(), &files, &roots, base, found);
                 for p in &removed {
                     w.remove(p)?;
                 }
@@ -891,6 +913,14 @@ fn append_to(
             for f in &found.files {
                 w.add_file(&f.archive_path, &f.path, f.meta)
                     .map_err(|e| lysis::Error::Usage(format!("{}: {e}", f.path.display())))?;
+            }
+            // A folder empty on disk that still holds files in the archive
+            // (without --mirror) isn't empty there, so it gets no entry.
+            let mut folders = 0usize;
+            for f in &found.folders {
+                if w.keep_folder(&f.archive_path, f.meta)? {
+                    folders += 1;
+                }
             }
             let (file, report) = w.finish().map_err(|e| e.error)?;
             let written = report
@@ -902,7 +932,8 @@ fn append_to(
             file.sync_all()?;
             let size = file.metadata()?.len();
             let summary = format!(
-                "{n} files, {written} compressed, {} already in the archive, {} removed",
+                "{n} files{}, {written} compressed, {} already in the archive, {} removed",
+                folders_note(folders),
                 n - written,
                 removed.len()
             );
@@ -911,23 +942,40 @@ fn append_to(
         Change::Rename(old, new) => {
             let moved = w.rename(old.trim_end_matches('/'), new)?;
             let n = moved.len();
-            (format!("renamed {n} file{}", plural(n)), Vec::new())
+            (format!("renamed {n} path{}", plural(n)), Vec::new())
         }
-        Change::Remove(paths) => {
+        Change::Remove(paths, keep) => {
             let mut gone: Vec<String> = Vec::new();
             let mut roots: Vec<&str> = Vec::new();
-            for p in *paths {
-                let p = p.trim_end_matches('/');
-                // A path an earlier one already took away is no error.
-                let covered =
-                    |r: &&str| p == *r || p.strip_prefix(*r).is_some_and(|t| t.starts_with('/'));
-                if !roots.iter().any(covered) {
+            // In order, so a folder comes before the paths in it, which it
+            // takes away too: a path under one already named is no error.
+            let mut wanted: Vec<&str> = paths.iter().map(|p| p.trim_end_matches('/')).collect();
+            wanted.sort_unstable();
+            for p in wanted {
+                if !roots.iter().any(|r| at_or_under(p, r)) {
                     gone.extend(w.remove_tree(p)?);
                     roots.push(p);
                 }
             }
+            let mut kept = 0usize;
+            if *keep {
+                // Not a folder that was itself named, or one inside it.
+                let parents: std::collections::BTreeSet<&str> = roots
+                    .iter()
+                    .filter_map(|p| p.rsplit_once('/').map(|(parent, _)| parent))
+                    .filter(|parent| !roots.iter().any(|r| at_or_under(parent, r)))
+                    .collect();
+                for parent in parents {
+                    if w.keep_folder(parent, lysis::archive::FileMeta::default())? {
+                        kept += 1;
+                    }
+                }
+            }
             let n = gone.len();
-            (format!("removed {n} file{}", plural(n)), gone)
+            (
+                format!("removed {n} path{}{}", plural(n), folders_note(kept)),
+                gone,
+            )
         }
     };
     let (file, _) = w.finish().map_err(|e| e.error)?;
@@ -935,8 +983,22 @@ fn append_to(
     Ok((file.metadata()?.len(), summary, removed))
 }
 
+/// Whether `path` is `root` or lies under it.
+fn at_or_under(path: &str, root: &str) -> bool {
+    path == root || path.strip_prefix(root).is_some_and(|t| t.starts_with('/'))
+}
+
 fn plural(n: usize) -> &'static str {
     if n == 1 { "" } else { "s" }
+}
+
+/// ", N empty folders" for a summary, or nothing when there are none.
+fn folders_note(n: usize) -> String {
+    if n == 0 {
+        String::new()
+    } else {
+        format!(", {n} empty folder{}", plural(n))
+    }
 }
 
 /// List what each append changed, oldest first.
@@ -970,13 +1032,22 @@ fn list_entries(
     needs: &mut Vec<TransformUse>,
     out: &mut dyn Write,
 ) -> Done {
+    let folders: Vec<String> = r.folders().iter().map(|f| f.path.clone()).collect();
+    let mut folders = folders.into_iter().peekable();
     for entry in r.entries().to_vec() {
+        // Both lists are sorted: merge them, so the listing is in order.
+        while let Some(f) = folders.next_if(|f| *f < entry.path) {
+            writeln!(out, "{f}/\t0\tempty folder").map_err(failed)?;
+        }
         let parts = r.parts(&entry).map_err(failed)?;
         let size: u64 = parts.iter().map(|p| p.decoded_size).sum();
         let size = r.content(&entry).map_or(size, |c| c.original_size);
         let steps = steps_of(r, &entry, plugins, needs)
             .map_err(|e| failed(format!("{}: {e}", entry.path)))?;
         writeln!(out, "{}\t{size}\t{steps}", entry.path).map_err(failed)?;
+    }
+    for f in folders {
+        writeln!(out, "{f}/\t0\tempty folder").map_err(failed)?;
     }
     Ok(())
 }
@@ -996,8 +1067,10 @@ fn extract(
     let report = report?;
     writeln!(
         out,
-        "extracted {} files, {} bytes",
-        report.files, report.bytes
+        "extracted {} files{}, {} bytes",
+        report.files,
+        folders_note(report.folders),
+        report.bytes
     )
     .map_err(failed)
 }
@@ -1172,6 +1245,7 @@ mod tests {
                     meta: lysis::archive::FileMeta::default(),
                 },
             ],
+            folders: vec![],
             skipped: vec![],
         };
         let s = Settings::resolve(&SettingArgs::default(), &NoEnv).expect("settings");
@@ -1254,7 +1328,7 @@ mod tests {
         // a trailing slash names the folder.
         let (code, o, e) = lysis(&["remove", "--no-config", &arch, "in/", "in/a.txt", "in"]);
         assert_eq!(code, 0, "{e}");
-        assert!(o.contains("removed 2 files"), "{o}");
+        assert!(o.contains("removed 2 paths"), "{o}");
         assert!(e.contains("lysis: removed in/empty"), "{e}");
         let (code, _, e) = lysis(&["rename", "--no-config", &arch, "in/", "x"]);
         assert_eq!(code, FAILED, "{e}");
@@ -1307,7 +1381,7 @@ mod tests {
         assert!(o.contains("1 removed"), "{o}");
         assert!(e.contains("it is the archive itself"), "{e}");
         let (o, _) = ok(&["rename", "--no-config", &arch, "in", "out"]);
-        assert!(o.contains("renamed 1 file;"), "{o}");
+        assert!(o.contains("renamed 1 path;"), "{o}");
         let (o, _) = ok(&["list", "--no-config", &arch]);
         assert!(o.starts_with("out/a.txt\t"), "{o}");
         // A failed append leaves the archive as it was.
@@ -1317,7 +1391,7 @@ mod tests {
         assert!(e.contains("isn't in the archive"), "{e}");
         assert_eq!(fs::read(&out).expect("read"), before);
         let (o, _) = ok(&["remove", "--no-config", &arch, "out/"]);
-        assert!(o.contains("removed 1 file;"), "{o}");
+        assert!(o.contains("removed 1 path;"), "{o}");
         // --as wants OLD=NEW.
         for bad in ["x", "=y", "x="] {
             let (code, _, e) = lysis(&["extract", "--no-config", &arch, "--as", bad]);
@@ -1794,5 +1868,73 @@ mod tests {
         );
         let argv = ["lysis", "config"].map(OsString::from).to_vec();
         assert_eq!(run(argv, &NoEnv, &mut Broken, &mut Vec::new()), FAILED);
+    }
+
+    #[test]
+    fn empty_folders_in_process() {
+        let d = tempfile::tempdir().expect("d");
+        fs::create_dir_all(d.path().join("only/a")).expect("a");
+        fs::create_dir_all(d.path().join("only/z")).expect("z");
+        let dir = p(d.path());
+        let arch = p(&d.path().join("out.lys"));
+        let ok = |args: &[&str]| {
+            let (code, o, e) = lysis(args);
+            assert_eq!(code, 0, "{args:?}: {o}{e}");
+            (o, e)
+        };
+        // An archive of folders alone.
+        let (o, _) = ok(&fast(&[
+            "create",
+            "--no-config",
+            "-C",
+            &dir,
+            "-o",
+            &arch,
+            "only",
+        ]));
+        assert!(o.contains("0 files, 2 empty folders"), "{o}");
+        fs::write(d.path().join("only/m.txt"), b"m").expect("m");
+        fs::write(d.path().join("top.txt"), b"t").expect("top");
+        let (o, _) = ok(&fast(&[
+            "append",
+            "--no-config",
+            "-C",
+            &dir,
+            &arch,
+            "only",
+            "top.txt",
+        ]));
+        assert!(o.contains("2 files, 2 empty folders"), "{o}");
+        // Folders listed in order among the files, before and after them.
+        let (o, _) = ok(&["list", "--no-config", &arch]);
+        let names: Vec<&str> = o
+            .lines()
+            .map(|l| l.split('\t').next().unwrap_or(""))
+            .collect();
+        assert_eq!(names, ["only/a/", "only/m.txt", "only/z/", "top.txt"]);
+        // A path at the top has no folder to keep.
+        let (o, _) = ok(&["remove", "--no-config", "--keep-folder", &arch, "top.txt"]);
+        assert!(o.contains("removed 1 path;"), "{o}");
+        let (o, _) = ok(&[
+            "remove",
+            "--no-config",
+            "--keep-folder",
+            &arch,
+            "only/m.txt",
+            "only/a",
+            "only/z/",
+        ]);
+        assert!(o.contains("removed 3 paths, 1 empty folder;"), "{o}");
+        let out = d.path().join("restored");
+        let (o, _) = ok(&["extract", "--no-config", &arch, "-C", &p(&out)]);
+        assert!(o.contains("extracted 0 files, 1 empty folder,"), "{o}");
+        assert!(out.join("only").is_dir());
+        // A root with nothing in it and no name of its own: nothing to do.
+        let empty = d.path().join("empty");
+        fs::create_dir(&empty).expect("empty");
+        let x = p(&d.path().join("x.lys"));
+        let (code, _, e) = lysis(&["create", "--no-config", "-C", &p(&empty), "-o", &x, "."]);
+        assert_eq!(code, FAILED, "{e}");
+        assert!(e.contains("nothing to archive"), "{e}");
     }
 }

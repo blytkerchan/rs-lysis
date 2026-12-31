@@ -14,7 +14,7 @@ use std::path::{Component, Path, PathBuf};
 use crate::archive::{ArchiveReader, FileMeta};
 use crate::container::check_path;
 use crate::error::{Error, Result};
-use crate::format::FileEntry;
+use crate::format::{FileEntry, FolderEntry};
 
 /// A file to add: its path in the archive, where it is on disk, and what
 /// is recorded about it.
@@ -28,11 +28,24 @@ pub struct SourceFile {
     pub meta: FileMeta,
 }
 
+/// An empty folder to add: its path in the archive and what is recorded
+/// about it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SourceFolder {
+    /// The path in the archive.
+    pub archive_path: String,
+    /// Modification time and permission bits.
+    pub meta: FileMeta,
+}
+
 /// What [`collect`] found.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Collected {
     /// Regular files, sorted by archive path.
     pub files: Vec<SourceFile>,
+    /// Folders with no file or other folder collected under them (only
+    /// skipped ones, at most), sorted by archive path.
+    pub folders: Vec<SourceFolder>,
     /// Paths that can't go in an archive yet, with the reason.
     pub skipped: Vec<(PathBuf, String)>,
 }
@@ -62,10 +75,11 @@ pub fn archive_path_of(path: &Path) -> Result<String> {
 }
 
 /// Every regular file under `roots`, which must be relative paths inside
-/// the current folder. Folders are walked in name order; symbolic links,
-/// devices and other special files are skipped and listed, and so are
-/// names the format refuses (see [`check_path`]). A file named twice is
-/// kept once.
+/// the current folder, and every folder with nothing collected under it.
+/// Folders are walked in name order; symbolic links, devices and other
+/// special files are skipped and listed, and so are names the format
+/// refuses (see [`check_path`]). A file or folder named twice is kept
+/// once.
 ///
 /// # Errors
 /// `Usage` for a root that is absolute, has `..`, or doesn't exist, and
@@ -94,12 +108,19 @@ pub fn collect_in(base: &Path, roots: &[PathBuf]) -> Result<Collected> {
     found
         .files
         .dedup_by(|a, b| a.archive_path == b.archive_path);
+    found
+        .folders
+        .sort_by(|a, b| a.archive_path.cmp(&b.archive_path));
+    found
+        .folders
+        .dedup_by(|a, b| a.archive_path == b.archive_path);
     Ok(found)
 }
 
 fn walk(path: &Path, name: String, meta: &fs::Metadata, found: &mut Collected) -> Result<()> {
     let kind = meta.file_type();
     if kind.is_dir() {
+        let before = found.files.len() + found.folders.len();
         let mut children: Vec<_> = fs::read_dir(path)
             .and_then(Iterator::collect::<std::io::Result<_>>)
             .map_err(|e| at(path, &e))?;
@@ -119,6 +140,19 @@ fn walk(path: &Path, name: String, meta: &fs::Metadata, found: &mut Collected) -
             };
             let child_meta = fs::symlink_metadata(&child_path).map_err(|e| at(&child_path, &e))?;
             walk(&child_path, full, &child_meta, found)?;
+        }
+        // Nothing went in under it: an empty folder, kept as one.
+        if found.files.len() + found.folders.len() == before && !name.is_empty() {
+            match check_path(&name) {
+                Ok(()) => found.folders.push(SourceFolder {
+                    archive_path: name,
+                    meta: FileMeta {
+                        modified: meta.modified().ok(),
+                        mode: mode_of(meta),
+                    },
+                }),
+                Err(e) => found.skipped.push((path.to_owned(), e.to_string())),
+            }
         }
         return Ok(());
     }
@@ -184,6 +218,8 @@ pub struct ExtractOptions {
 pub struct ExtractReport {
     /// Files written.
     pub files: usize,
+    /// Empty folders made or found in place.
+    pub folders: usize,
     /// Bytes written.
     pub bytes: u64,
 }
@@ -192,12 +228,16 @@ pub struct ExtractReport {
 /// compiled once for every kind of source.
 trait Extract {
     fn entries(&self) -> &[FileEntry];
+    fn folders(&self) -> &[FolderEntry];
     fn extract(&mut self, path: &str, out: &mut dyn Write) -> Result<u64>;
 }
 
 impl<R: std::io::Read + std::io::Seek> Extract for ArchiveReader<R> {
     fn entries(&self) -> &[FileEntry] {
         Self::entries(self)
+    }
+    fn folders(&self) -> &[FolderEntry] {
+        Self::folders(self)
     }
     fn extract(&mut self, path: &str, out: &mut dyn Write) -> Result<u64> {
         Self::extract(self, path, out)
@@ -232,50 +272,40 @@ impl<R: std::io::Read + std::io::Seek> ArchiveReader<R> {
     }
 }
 
-fn selected<'a>(entries: &'a [FileEntry], paths: &[String]) -> Result<Vec<&'a FileEntry>> {
+/// The paths `paths` asks for, trimmed of a last `/`; each must name a
+/// file or empty folder of `all`, or a folder with one under it.
+fn wanted<'a>(all: &[&str], paths: &'a [String]) -> Result<Vec<&'a str>> {
     let wanted: Vec<&str> = paths.iter().map(|p| p.trim_end_matches('/')).collect();
     for w in &wanted {
-        if !entries.iter().any(|e| under(&e.path, w)) {
+        if !all.iter().any(|p| under(p, w)) {
             return Err(Error::Usage(format!("{w:?} isn't in the archive")));
         }
     }
-    Ok(entries
-        .iter()
-        .filter(|e| wanted.is_empty() || wanted.iter().any(|w| under(&e.path, w)))
-        .collect())
+    Ok(wanted)
 }
 
-/// Each entry with where it goes: its own path, or the new one a rename
-/// gives it.
-fn destinations(
-    all: &[FileEntry],
-    entries: Vec<FileEntry>,
-    renames: &[(String, String)],
-) -> Result<Vec<(FileEntry, String)>> {
+/// Check each rename: its `NEW` a valid path, its `OLD` in `all`.
+fn check_renames(all: &[&str], renames: &[(String, String)]) -> Result<()> {
     for (old, new) in renames {
         crate::container::check_path(new)
             .map_err(|e| Error::Usage(format!("--as {old}={new}: {e}")))?;
-        if !all.iter().any(|e| under(&e.path, old)) {
+        if !all.iter().any(|p| under(p, old)) {
             return Err(Error::Usage(format!("{old:?} isn't in the archive")));
         }
     }
-    entries
-        .into_iter()
-        .map(|e| {
-            let mut found = renames.iter().filter(|(old, _)| under(&e.path, old));
-            let to = match (found.next(), found.next()) {
-                (None, _) => e.path.clone(),
-                (Some((old, new)), None) => format!("{new}{}", &e.path[old.len()..]),
-                (Some((a, _)), Some((b, _))) => {
-                    return Err(Error::Usage(format!(
-                        "{:?} is renamed both by --as {a} and by --as {b}",
-                        e.path
-                    )));
-                }
-            };
-            Ok((e, to))
-        })
-        .collect()
+    Ok(())
+}
+
+/// Where `path` goes: its own path, or the new one a rename gives it.
+fn renamed(path: &str, renames: &[(String, String)]) -> Result<String> {
+    let mut found = renames.iter().filter(|(old, _)| under(path, old));
+    match (found.next(), found.next()) {
+        (None, _) => Ok(path.to_owned()),
+        (Some((old, new)), None) => Ok(format!("{new}{}", &path[old.len()..])),
+        (Some((a, _)), Some((b, _))) => Err(Error::Usage(format!(
+            "{path:?} is renamed both by --as {a} and by --as {b}"
+        ))),
+    }
 }
 
 fn under(path: &str, wanted: &str) -> bool {
@@ -370,6 +400,32 @@ fn destination(dir: &Path, path: &str, overwrite: bool, windows: bool) -> Result
     Ok(())
 }
 
+/// As [`destination`], for an empty folder: a folder already there is
+/// fine, a file or a link in its place is not.
+fn folder_destination(dir: &Path, path: &str, windows: bool) -> Result<()> {
+    if windows && path.split('/').any(windows_refuses) {
+        return Err(Error::Usage(format!(
+            "{path:?} can't be extracted here: Windows doesn't allow that name"
+        )));
+    }
+    let mut at = dir.to_owned();
+    for part in path.split('/') {
+        at.push(part);
+        let Ok(meta) = fs::symlink_metadata(&at) else {
+            continue;
+        };
+        let why = if meta.file_type().is_symlink() {
+            SYMLINK
+        } else if !meta.is_dir() {
+            "is a file, where the archive has a folder"
+        } else {
+            continue;
+        };
+        return Err(Error::Usage(format!("{} {why}", at.display())));
+    }
+    Ok(())
+}
+
 const SYMLINK: &str = "is a symbolic link; lysis doesn't extract through one";
 const FILE_IN_THE_WAY: &str = "is a file, but the archive has files under it";
 
@@ -379,6 +435,10 @@ trait Staging {
     /// A new temp file in the folder `dirs` (made as needed, never through
     /// a symbolic link), and its slot for [`Self::commit`].
     fn stage(&mut self, dirs: &[&str]) -> Result<(fs::File, usize)>;
+    /// Make the folder `dirs` and those on its way, never through a
+    /// symbolic link; one already there is fine. Gives the folder, open,
+    /// when this made it, so its time and mode can be set.
+    fn folder(&mut self, dirs: &[&str]) -> Result<Option<fs::File>>;
     /// Move the temp file in `slot` to `name` in its folder.
     fn commit(&mut self, slot: usize, name: &str, overwrite: bool) -> Result<()>;
     /// Remove every temp file not yet moved, and the folders this made.
@@ -391,17 +451,40 @@ fn extract_to(
     dir: &Path,
     opts: &ExtractOptions,
 ) -> Result<ExtractReport> {
-    let entries: Vec<FileEntry> = selected(reader.entries(), &opts.paths)?
-        .into_iter()
-        .cloned()
+    let all: Vec<&str> = reader
+        .entries()
+        .iter()
+        .map(|e| e.path.as_str())
+        .chain(reader.folders().iter().map(|f| f.path.as_str()))
         .collect();
-    let entries = destinations(reader.entries(), entries, &opts.renames)?;
-    let paths: Vec<&str> = entries.iter().map(|(_, to)| to.as_str()).collect();
+    let wanted = wanted(&all, &opts.paths)?;
+    check_renames(&all, &opts.renames)?;
+    let picked = |p: &str| wanted.is_empty() || wanted.iter().any(|w| under(p, w));
+    let entries: Vec<(FileEntry, String)> = reader
+        .entries()
+        .iter()
+        .filter(|e| picked(&e.path))
+        .map(|e| Ok((e.clone(), renamed(&e.path, &opts.renames)?)))
+        .collect::<Result<_>>()?;
+    let folders: Vec<(FolderEntry, String)> = reader
+        .folders()
+        .iter()
+        .filter(|f| picked(&f.path))
+        .map(|f| Ok((f.clone(), renamed(&f.path, &opts.renames)?)))
+        .collect::<Result<_>>()?;
+    let paths: Vec<&str> = entries
+        .iter()
+        .map(|(_, to)| to.as_str())
+        .chain(folders.iter().map(|(_, to)| to.as_str()))
+        .collect();
     collisions(&paths, cfg!(any(windows, target_os = "macos")))?;
-    for p in &paths {
+    for (_, p) in &entries {
         destination(dir, p, opts.overwrite, cfg!(windows))?;
     }
-    let result = stage_and_commit(reader, place, &entries, opts.overwrite);
+    for (_, p) in &folders {
+        folder_destination(dir, p, cfg!(windows))?;
+    }
+    let result = stage_and_commit(reader, place, &entries, &folders, opts.overwrite);
     if result.is_err() {
         place.abandon();
     }
@@ -412,6 +495,7 @@ fn stage_and_commit(
     reader: &mut dyn Extract,
     place: &mut dyn Staging,
     entries: &[(FileEntry, String)],
+    folders: &[(FolderEntry, String)],
     overwrite: bool,
 ) -> Result<ExtractReport> {
     let mut report = ExtractReport::default();
@@ -427,6 +511,17 @@ fn stage_and_commit(
         set_mode(&file, entry.mode)?;
         file.sync_all()?;
         staged.push((slot, name));
+    }
+    // Before any file moves into place, so a failure leaves nothing. Only
+    // a folder this made gets the archive's time and mode.
+    for (entry, p) in folders {
+        if let Some(dir) = place.folder(&p.split('/').collect::<Vec<_>>())? {
+            if let Some(t) = entry.modified {
+                dir.set_modified(t.to_system_time())?;
+            }
+            set_mode(&dir, entry.mode)?;
+        }
+        report.folders += 1;
     }
     for (slot, name) in staged {
         place.commit(slot, name, overwrite)?;
@@ -568,6 +663,17 @@ mod imp {
             }
         }
 
+        fn folder(&mut self, dirs: &[&str]) -> Result<Option<File>> {
+            let before = self.made.len();
+            let at = self.descend(dirs, true)?;
+            let made = self.made.len() > before && self.made.last().is_some_and(|m| m == dirs);
+            // A folder swapped in after mkdirat isn't ours to change: one
+            // made here belongs to this process's user.
+            let ours = rustix::fs::fstat(&at)
+                .is_ok_and(|st| st.st_uid == rustix::process::geteuid().as_raw());
+            Ok((made && ours).then(|| File::from(at)))
+        }
+
         fn commit(&mut self, slot: usize, name: &str, overwrite: bool) -> Result<()> {
             let Some((dirs, temp)) = self.staged.get_mut(slot).and_then(Option::take) else {
                 return Err(Error::Usage("nothing staged in that slot".into()));
@@ -684,6 +790,31 @@ mod imp {
             self.staged
                 .push(Some((dirs.iter().map(|s| (*s).to_owned()).collect(), path)));
             Ok((file, self.staged.len() - 1))
+        }
+
+        fn folder(&mut self, dirs: &[&str]) -> Result<Option<File>> {
+            use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+            /// Lets `CreateFileW` open a folder.
+            const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+            /// Enough to set its times, and no more.
+            const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
+            /// Opens a link or junction itself, not what it points at.
+            const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+            let owned: Vec<String> = dirs.iter().map(|s| (*s).to_owned()).collect();
+            let before = self.made.len();
+            let at = self.walk(&owned, true)?;
+            if self.made.len() == before || self.made.last() != Some(&at) {
+                return Ok(None);
+            }
+            let dir = fs::OpenOptions::new()
+                .access_mode(FILE_WRITE_ATTRIBUTES)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(&at)?;
+            // A junction swapped in after create_dir isn't ours to change.
+            let meta = dir.metadata()?;
+            let plain = meta.is_dir() && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0;
+            Ok(plain.then_some(dir))
         }
 
         fn commit(&mut self, slot: usize, name: &str, overwrite: bool) -> Result<()> {
@@ -878,7 +1009,14 @@ mod tests {
         let report = reader(bytes.clone())
             .extract_to(&dest, &ExtractOptions::default())
             .expect("extract");
-        assert_eq!(report, ExtractReport { files: 2, bytes: 9 });
+        assert_eq!(
+            report,
+            ExtractReport {
+                files: 2,
+                folders: 0,
+                bytes: 9
+            }
+        );
         let a = dest.join("in/a.txt");
         assert_eq!(fs::read(&a).expect("a"), b"alpha");
         assert_eq!(fs::read(dest.join("in/sub/b.bin")).expect("b"), b"beta");
@@ -1202,5 +1340,173 @@ mod tests {
         let e = destination(d.path(), "in/aux.c", false, true).expect_err("refused");
         assert!(e.to_string().contains("Windows"), "{e}");
         destination(d.path(), "in/aux.c", false, false).expect("fine elsewhere");
+    }
+
+    #[test]
+    fn collect_keeps_folders_with_nothing_under_them() {
+        let d = tree();
+        fs::create_dir_all(d.path().join("in/empty")).expect("empty");
+        fs::create_dir_all(d.path().join("in/deep/er")).expect("deep");
+        fs::create_dir_all(d.path().join("in/e\u{301}")).expect("nfd");
+        #[cfg(unix)]
+        {
+            fs::create_dir_all(d.path().join("in/only-a-link")).expect("link folder");
+            std::os::unix::fs::symlink("../a.txt", d.path().join("in/only-a-link/l"))
+                .expect("link");
+        }
+        let found = collect_in(d.path(), &[PathBuf::from("in/empty"), PathBuf::from("in")])
+            .expect("collect");
+        let names: Vec<_> = found
+            .folders
+            .iter()
+            .map(|f| f.archive_path.as_str())
+            .collect();
+        let want: &[&str] = if cfg!(unix) {
+            &["in/deep/er", "in/empty", "in/only-a-link"]
+        } else {
+            &["in/deep/er", "in/empty"]
+        };
+        assert_eq!(names, want);
+        assert!(found.folders[0].meta.modified.is_some());
+        assert!(
+            found.skipped.iter().any(|(_, why)| why.contains("NFC")),
+            "{:?}",
+            found.skipped
+        );
+        // An empty folder given as "." has no name of its own to keep.
+        let none = collect_in(&d.path().join("in/empty"), &[PathBuf::from(".")]).expect("dot");
+        assert!(none.folders.is_empty() && none.files.is_empty());
+    }
+
+    fn before_1970() -> FileMeta {
+        FileMeta {
+            modified: Some(UNIX_EPOCH - Duration::from_secs(1)),
+            mode: None,
+        }
+    }
+
+    fn with_folder(meta: FileMeta) -> Vec<u8> {
+        let mut w = ArchiveWriter::create(Cursor::new(Vec::new()), fast()).expect("create");
+        w.add_reader("a.txt", &mut &b"alpha"[..], FileMeta::default())
+            .expect("a");
+        w.add_folder("in/e", meta).expect("folder");
+        assert!(!w.keep_folder("in", FileMeta::default()).expect("in has e"));
+        let e = w.add_folder("x", before_1970()).expect_err("before 1970");
+        assert!(e.to_string().contains("modification time of \"x\""), "{e}");
+        let e = w.keep_folder("x", before_1970()).expect_err("before 1970");
+        assert!(e.to_string().contains("modification time"), "{e}");
+        w.finish().expect("finish").0.into_inner()
+    }
+
+    /// Set a folder's time, through a handle that may.
+    fn touch(dir: &Path, t: std::time::SystemTime) {
+        #[cfg(windows)]
+        let f = {
+            use std::os::windows::fs::OpenOptionsExt;
+            fs::OpenOptions::new()
+                .access_mode(0x0100)
+                .custom_flags(0x0200_0000)
+                .open(dir)
+                .expect("open")
+        };
+        #[cfg(not(windows))]
+        let f = fs::File::open(dir).expect("open");
+        f.set_modified(t).expect("touch");
+    }
+
+    #[test]
+    fn extract_makes_empty_folders_with_their_time_and_mode() {
+        let when = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let bytes = with_folder(FileMeta {
+            modified: Some(when),
+            mode: Some(0o4771),
+        });
+        assert_eq!(reader(bytes.clone()).folders().len(), 1);
+        let out = tempfile::tempdir().expect("out");
+        let report = reader(bytes.clone())
+            .extract_to(out.path(), &ExtractOptions::default())
+            .expect("extract");
+        assert_eq!(report.folders, 1);
+        let e = out.path().join("in/e");
+        assert!(e.is_dir());
+        assert_eq!(fs::read_dir(&e).expect("ls").count(), 0);
+        assert_eq!(fs::metadata(&e).expect("meta").modified().expect("t"), when);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&e).expect("meta").permissions().mode() & 0o7777;
+            assert_eq!(mode, 0o751, "setuid and group write are dropped");
+        }
+        // A folder already there is fine, and keeps its own time.
+        let opts = ExtractOptions {
+            overwrite: true,
+            ..ExtractOptions::default()
+        };
+        let later = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        touch(&e, later);
+        let report = reader(bytes.clone())
+            .extract_to(out.path(), &opts)
+            .expect("again");
+        assert_eq!(report.folders, 1);
+        assert_eq!(
+            fs::metadata(&e).expect("meta").modified().expect("t"),
+            later
+        );
+        // Selected by path, and moved by --as.
+        let other = tempfile::tempdir().expect("other");
+        let opts = ExtractOptions {
+            paths: vec!["in/".into()],
+            renames: vec![("in/e".into(), "x/y".into())],
+            ..ExtractOptions::default()
+        };
+        let report = reader(bytes.clone())
+            .extract_to(other.path(), &opts)
+            .expect("selected");
+        assert_eq!((report.files, report.folders), (0, 1));
+        assert!(other.path().join("x/y").is_dir());
+        let opts = ExtractOptions {
+            renames: vec![("in".into(), "a.txt".into())],
+            ..ExtractOptions::default()
+        };
+        let e = reader(bytes)
+            .extract_to(other.path(), &opts)
+            .expect_err("same name");
+        assert!(e.to_string().contains("a.txt"), "{e}");
+    }
+
+    #[test]
+    fn an_empty_folder_needs_room_on_disk() {
+        let bytes = with_folder(FileMeta::default());
+        let out = tempfile::tempdir().expect("out");
+        fs::create_dir_all(out.path().join("in")).expect("in");
+        fs::write(out.path().join("in/e"), b"a file").expect("file");
+        let e = reader(bytes.clone())
+            .extract_to(out.path(), &ExtractOptions::default())
+            .expect_err("in the way");
+        assert!(e.to_string().contains("is a file, where"), "{e}");
+        assert!(!out.path().join("a.txt").exists(), "checked before writing");
+        #[cfg(unix)]
+        {
+            let link = tempfile::tempdir().expect("link");
+            let elsewhere = tempfile::tempdir().expect("elsewhere");
+            std::os::unix::fs::symlink(elsewhere.path(), link.path().join("in")).expect("ln");
+            let e = reader(bytes.clone())
+                .extract_to(link.path(), &ExtractOptions::default())
+                .expect_err("link");
+            assert!(e.to_string().contains("symbolic link"), "{e}");
+            assert!(!elsewhere.path().join("e").exists());
+        }
+        let d = tempfile::tempdir().expect("d");
+        let e = folder_destination(d.path(), "in/aux", true).expect_err("refused");
+        assert!(e.to_string().contains("Windows"), "{e}");
+        folder_destination(d.path(), "in/aux", false).expect("fine elsewhere");
+        let opts = ExtractOptions {
+            paths: vec!["nope".into()],
+            ..ExtractOptions::default()
+        };
+        let e = reader(bytes)
+            .extract_to(d.path(), &opts)
+            .expect_err("not there");
+        assert!(e.to_string().contains("isn't in the archive"), "{e}");
     }
 }
