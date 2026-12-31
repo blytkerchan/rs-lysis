@@ -333,6 +333,17 @@ impl<F: std::fmt::Debug> std::error::Error for FinishError<F> {
 /// What a new archive is read back with: every password and key has a
 /// slot in it, so one is enough, and a key goes first since it costs no
 /// Argon2id.
+/// An append given how to open the archive takes no encryption options;
+/// out of the generic writer, so it is one function for every file type.
+fn check_decrypting_options(opts: &Options) -> Result<()> {
+    if opts.encryption.is_some() {
+        return Err(Error::Usage(
+            "an append that is given how to open the archive takes no encryption options".into(),
+        ));
+    }
+    opts.check()
+}
+
 fn new_archive_read_back(encryption: Option<&Encryption>) -> Decryption {
     encryption.map_or_else(Decryption::default, |e| {
         let mut d = e.decryption();
@@ -584,19 +595,39 @@ impl<F: Read + Write + Seek> ArchiveWriter<F> {
     ///
     /// # Errors
     /// If the options are out of range or the archive can't be read.
-    pub fn append(mut file: F, mut opts: Options) -> Result<Self> {
+    pub fn append(file: F, opts: Options) -> Result<Self> {
+        // Checked as given, passwords and keys included, before they become
+        // what opens the archive.
         opts.check()?;
-        let start = file.seek(SeekFrom::End(0))?;
         // An append goes on in the archive's own epoch, whose slots any of
         // the passwords or keys may open, so it reads back with all of them.
-        let read_back = opts
+        // Checked above, they are never empty, so a plain archive is refused.
+        let dec = opts
             .encryption
             .as_ref()
             .map_or_else(Decryption::default, Encryption::decryption);
-        let inner = match &opts.encryption {
-            Some(_) => ContainerWriter::append_decrypting(file, &read_back)?,
-            None => ContainerWriter::append(file)?,
-        };
+        Self::append_decrypting(
+            file,
+            Options {
+                encryption: None,
+                ..opts
+            },
+            dec,
+        )
+    }
+
+    /// As [`Self::append`], opening the archive with `dec`'s passwords or
+    /// keys, as a reader does: for an append that only has what opens the
+    /// archive. A plain archive with a password or key given is refused.
+    ///
+    /// # Errors
+    /// As [`Self::append`]; [`Error::Usage`] when `opts.encryption` is set,
+    /// since `dec` says how the archive opens.
+    pub fn append_decrypting(mut file: F, mut opts: Options, dec: Decryption) -> Result<Self> {
+        check_decrypting_options(&opts)?;
+        let start = file.seek(SeekFrom::End(0))?;
+        let read_back = dec;
+        let inner = ContainerWriter::append_decrypting(file, &read_back)?;
         let gear = Sink::gear(&inner)?;
         let used = choose_chunking(&mut opts, inner.chunking(), gear.algorithm());
         let keyed = Sink::keyed(&inner);
@@ -645,6 +676,29 @@ impl<F: Read + Write + Seek> ArchiveWriter<F> {
     /// [`Error::Usage`] when the archive holds no file at `path`.
     pub fn remove(&mut self, path: &str) -> Result<()> {
         self.inner.remove(path)
+    }
+
+    /// Take away the file at `path`, or every file under the folder `path`,
+    /// and give their paths. Their blobs stay in the file.
+    ///
+    /// # Errors
+    /// [`Error::Usage`] when `path` is no valid path or holds no file.
+    pub fn remove_tree(&mut self, path: &str) -> Result<Vec<String>> {
+        self.inner.remove_tree(path)
+    }
+
+    /// Rename a file, or a folder with everything under it, as
+    /// [`ContainerWriter::rename`] does: nothing is stored again.
+    ///
+    /// # Errors
+    /// As [`ContainerWriter::rename`].
+    pub fn rename(&mut self, old: &str, new: &str) -> Result<Vec<(String, String)>> {
+        self.inner.rename(old, new)
+    }
+
+    /// The paths of every file in the archive as this writer has it.
+    pub fn paths(&self) -> impl Iterator<Item = &str> {
+        self.inner.paths()
     }
 
     /// Offer each new file to `plugins`' prep steps from now on, and read
@@ -2237,6 +2291,43 @@ mod tests {
     use crate::format::{Codec, CodecInfo};
 
     type Mem = Cursor<Vec<u8>>;
+
+    #[test]
+    fn an_append_asked_to_encrypt_never_appends_in_the_clear() {
+        let plain = {
+            let mut w =
+                ArchiveWriter::create(Cursor::new(Vec::new()), Options::default()).expect("create");
+            w.add_reader("a.txt", &mut &b"alpha"[..], FileMeta::default())
+                .expect("add");
+            w.finish().expect("finish").0
+        };
+        let bad = |r: Result<ArchiveWriter<Cursor<Vec<u8>>>>| match r {
+            Ok(_) => panic!("refused"),
+            Err(e) => e.to_string(),
+        };
+        let none = Options {
+            encryption: Some(Encryption::new(vec![])),
+            ..Options::default()
+        };
+        let e = bad(ArchiveWriter::append(plain.clone(), none));
+        assert!(e.contains("password"), "{e}");
+        let e = bad(ArchiveWriter::append_decrypting(
+            plain.clone(),
+            Options {
+                encryption: Some(Encryption::new(vec![])),
+                ..Options::default()
+            },
+            Decryption::default(),
+        ));
+        assert!(e.contains("takes no encryption options"), "{e}");
+        let mut w =
+            ArchiveWriter::append_decrypting(plain, Options::default(), Decryption::default())
+                .expect("append");
+        let moved = w.rename("a.txt", "b.txt").expect("rename");
+        assert_eq!(moved.len(), 1);
+        assert_eq!(w.paths().collect::<Vec<_>>(), ["b.txt"]);
+        assert_eq!(w.remove_tree("b.txt").expect("remove"), ["b.txt"]);
+    }
 
     #[test]
     fn a_buffer_that_cant_be_had_is_refused_not_an_abort() {

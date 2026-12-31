@@ -3913,6 +3913,82 @@ fn history_entry(world: &mut LibWorld, n: usize, how: String, path: String) {
     assert!(list.contains(&path), "{d:?}");
 }
 
+/// The paths of "a", "b" and "c": quoted and joined by commas or "and".
+fn path_list(list: &str) -> Vec<String> {
+    list.replace(" and ", ", ")
+        .split(", ")
+        .map(|p| p.trim().trim_matches('"').to_owned())
+        .filter(|p| !p.is_empty())
+        .collect()
+}
+
+#[given(regex = r"^an archive holding the files (.+)$")]
+fn archive_holding_files(world: &mut LibWorld, list: String) {
+    let mut w = ContainerWriter::create(Cursor::new(Vec::new()), &header(HashAlgorithm::default()))
+        .expect("create");
+    // Each file holds its own path.
+    for p in path_list(&list) {
+        add_stored(&mut w, &p, p.as_bytes());
+    }
+    world.archive = w.finish().expect("finish").into_inner();
+}
+
+/// An append that `change` edits, finished when it succeeds; its error is
+/// kept, and with `finish` the failed append is finished too.
+fn append_change(
+    world: &mut LibWorld,
+    finish: bool,
+    change: impl FnOnce(&mut ContainerWriter<Cursor<Vec<u8>>>) -> lysis::Result<()>,
+) {
+    let mut cur = Cursor::new(world.archive.clone());
+    cur.seek(SeekFrom::End(0)).expect("seek");
+    let mut w = ContainerWriter::append(cur).expect("append");
+    match change(&mut w) {
+        Ok(()) => world.archive = w.finish().expect("finish").into_inner(),
+        Err(e) => {
+            world.error = Some(e.to_string());
+            if finish {
+                world.archive = w.finish().expect("finish").into_inner();
+            }
+        }
+    }
+}
+
+#[when(expr = "I remove {string} in an append")]
+fn remove_tree(world: &mut LibWorld, path: String) {
+    append_change(world, false, |w| w.remove_tree(&path).map(|_| ()));
+    assert!(world.error.is_none(), "{:?}", world.error);
+}
+
+#[when(expr = "I try to remove {string} in an append")]
+fn try_remove_tree(world: &mut LibWorld, path: String) {
+    append_change(world, false, |w| w.remove_tree(&path).map(|_| ()));
+}
+
+#[when(expr = "I rename {string} to {string} in an append")]
+fn rename(world: &mut LibWorld, old: String, new: String) {
+    append_change(world, false, |w| w.rename(&old, &new).map(|_| ()));
+    assert!(world.error.is_none(), "{:?}", world.error);
+}
+
+#[when(expr = "I try to rename {string} to {string} in an append")]
+fn try_rename(world: &mut LibWorld, old: String, new: String) {
+    append_change(world, false, |w| w.rename(&old, &new).map(|_| ()));
+}
+
+#[when(expr = "I try to rename {string} to {string} in an append and finish it")]
+fn try_rename_and_finish(world: &mut LibWorld, old: String, new: String) {
+    append_change(world, true, |w| w.rename(&old, &new).map(|_| ()));
+    assert!(world.error.is_some(), "the rename should fail");
+}
+
+#[then(regex = r"^the archive lists only (.+)$")]
+fn lists_only(world: &mut LibWorld, list: String) {
+    let r = container(world);
+    let got: Vec<&str> = r.manifest().files.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(got, path_list(&list));
+}
+
 #[when("the newest manifest repeats every entry of the manifest before it")]
 fn repeat_previous(world: &mut LibWorld) {
     let first = first_manifest(world);

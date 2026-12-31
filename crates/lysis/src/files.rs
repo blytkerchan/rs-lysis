@@ -173,6 +173,10 @@ pub struct ExtractOptions {
     pub paths: Vec<String>,
     /// Replace files that already exist.
     pub overwrite: bool,
+    /// Extract each `(OLD, NEW)`'s file, or folder and everything under it,
+    /// under `NEW` instead, without changing the archive. `NEW` goes
+    /// through every destination check.
+    pub renames: Vec<(String, String)>,
 }
 
 /// What [`ArchiveReader::extract_to`] did.
@@ -241,6 +245,39 @@ fn selected<'a>(entries: &'a [FileEntry], paths: &[String]) -> Result<Vec<&'a Fi
         .collect())
 }
 
+/// Each entry with where it goes: its own path, or the new one a rename
+/// gives it.
+fn destinations(
+    all: &[FileEntry],
+    entries: Vec<FileEntry>,
+    renames: &[(String, String)],
+) -> Result<Vec<(FileEntry, String)>> {
+    for (old, new) in renames {
+        crate::container::check_path(new)
+            .map_err(|e| Error::Usage(format!("--as {old}={new}: {e}")))?;
+        if !all.iter().any(|e| under(&e.path, old)) {
+            return Err(Error::Usage(format!("{old:?} isn't in the archive")));
+        }
+    }
+    entries
+        .into_iter()
+        .map(|e| {
+            let mut found = renames.iter().filter(|(old, _)| under(&e.path, old));
+            let to = match (found.next(), found.next()) {
+                (None, _) => e.path.clone(),
+                (Some((old, new)), None) => format!("{new}{}", &e.path[old.len()..]),
+                (Some((a, _)), Some((b, _))) => {
+                    return Err(Error::Usage(format!(
+                        "{:?} is renamed both by --as {a} and by --as {b}",
+                        e.path
+                    )));
+                }
+            };
+            Ok((e, to))
+        })
+        .collect()
+}
+
 fn under(path: &str, wanted: &str) -> bool {
     path == wanted
         || path
@@ -251,7 +288,7 @@ fn under(path: &str, wanted: &str) -> bool {
 /// Refuse paths that would land on the same file: one that is a folder of
 /// another (`a` and `a/b`), and with `fold_case`, names that differ only in
 /// case, which macOS and Windows file systems treat as one.
-fn collisions(paths: &[&str], fold_case: bool) -> Result<()> {
+pub(crate) fn collisions(paths: &[&str], fold_case: bool) -> Result<()> {
     let mut keys: Vec<(String, &str)> = paths
         .iter()
         .map(|p| {
@@ -289,7 +326,7 @@ fn collisions(paths: &[&str], fold_case: bool) -> Result<()> {
 }
 
 /// Names Windows can't create, or would read as a device.
-fn windows_refuses(component: &str) -> bool {
+pub(crate) fn windows_refuses(component: &str) -> bool {
     const DEVICES: [&str; 32] = [
         "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "COM0", "COM1", "COM2", "COM3", "COM4",
         "COM5", "COM6", "COM7", "COM8", "COM9", "COM¹", "COM²", "COM³", "LPT0", "LPT1", "LPT2",
@@ -358,7 +395,8 @@ fn extract_to(
         .into_iter()
         .cloned()
         .collect();
-    let paths: Vec<&str> = entries.iter().map(|e| e.path.as_str()).collect();
+    let entries = destinations(reader.entries(), entries, &opts.renames)?;
+    let paths: Vec<&str> = entries.iter().map(|(_, to)| to.as_str()).collect();
     collisions(&paths, cfg!(any(windows, target_os = "macos")))?;
     for p in &paths {
         destination(dir, p, opts.overwrite, cfg!(windows))?;
@@ -373,13 +411,13 @@ fn extract_to(
 fn stage_and_commit(
     reader: &mut dyn Extract,
     place: &mut dyn Staging,
-    entries: &[FileEntry],
+    entries: &[(FileEntry, String)],
     overwrite: bool,
 ) -> Result<ExtractReport> {
     let mut report = ExtractReport::default();
     let mut staged = Vec::with_capacity(entries.len());
-    for entry in entries {
-        let mut parts: Vec<&str> = entry.path.split('/').collect();
+    for (entry, to) in entries {
+        let mut parts: Vec<&str> = to.split('/').collect();
         let name = parts.pop().unwrap_or_default();
         let (mut file, slot) = place.stage(&parts)?;
         report.bytes += reader.extract(&entry.path, &mut file)?;
@@ -869,6 +907,7 @@ mod tests {
         let opts = ExtractOptions {
             paths: vec!["in/sub/".into()],
             overwrite: false,
+            ..ExtractOptions::default()
         };
         let r = reader(bytes.clone())
             .extract_to(out.path(), &opts)
@@ -880,6 +919,7 @@ mod tests {
         let opts = ExtractOptions {
             paths: vec!["in/su".into()],
             overwrite: false,
+            ..ExtractOptions::default()
         };
         let e = reader(bytes)
             .extract_to(out.path(), &opts)
@@ -900,6 +940,7 @@ mod tests {
         let opts = ExtractOptions {
             paths: Vec::new(),
             overwrite: true,
+            ..ExtractOptions::default()
         };
         reader(bytes)
             .extract_to(out.path(), &opts)
@@ -918,6 +959,7 @@ mod tests {
         let opts = ExtractOptions {
             paths: Vec::new(),
             overwrite: true,
+            ..ExtractOptions::default()
         };
         let e = reader(bytes.clone())
             .extract_to(out.path(), &opts)
@@ -942,6 +984,7 @@ mod tests {
         let opts = ExtractOptions {
             paths: Vec::new(),
             overwrite: true,
+            ..ExtractOptions::default()
         };
         let e = reader(bytes)
             .extract_to(out.path(), &opts)
@@ -978,6 +1021,43 @@ mod tests {
         assert!(e.to_string().contains("same file"), "{e}");
         assert!(collisions(&["Dir/x", "dir"], true).is_err());
         collisions(&["Dir/x", "dir"], false).expect("case kept apart");
+    }
+
+    #[test]
+    fn extracting_under_another_name_checks_each_name() {
+        let bytes = archive(&[
+            ("in/a.txt", b"alpha", FileMeta::default()),
+            ("in/sub/b.txt", b"bravo", FileMeta::default()),
+        ]);
+        let out = tempfile::tempdir().expect("out");
+        let with = |renames: &[(&str, &str)]| ExtractOptions {
+            renames: renames
+                .iter()
+                .map(|(a, b)| ((*a).to_owned(), (*b).to_owned()))
+                .collect(),
+            ..ExtractOptions::default()
+        };
+        let err = |renames: &[(&str, &str)]| {
+            reader(bytes.clone())
+                .extract_to(out.path(), &with(renames))
+                .expect_err("refused")
+                .to_string()
+        };
+        assert!(err(&[("in/a.txt", "../x")]).contains("--as in/a.txt=../x"));
+        assert!(err(&[("in/nope", "x")]).contains("isn't in the archive"));
+        let e = err(&[("in", "x"), ("in/sub", "y")]);
+        assert!(e.contains("renamed both"), "{e}");
+        assert!(err(&[("in/a.txt", "in/sub/b.txt")]).contains("same file"));
+        assert_eq!(fs::read_dir(out.path()).expect("ls").count(), 0);
+        let r = reader(bytes)
+            .extract_to(out.path(), &with(&[("in/sub", "moved")]))
+            .expect("extract");
+        assert_eq!(r.files, 2);
+        assert_eq!(
+            fs::read(out.path().join("moved/b.txt")).expect("b"),
+            b"bravo"
+        );
+        assert_eq!(fs::read(out.path().join("in/a.txt")).expect("a"), b"alpha");
     }
 
     #[test]
