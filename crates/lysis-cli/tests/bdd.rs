@@ -246,6 +246,11 @@ fn append_changes(
     w.finish().map_err(|e| e.error).expect("finish");
 }
 
+#[when(expr = "{string} is deleted")]
+fn deleted(world: &mut CliWorld, path: String) {
+    fs::remove_file(world.dir().join(path)).expect("delete");
+}
+
 #[then(expr = "the output has {int} line(s)")]
 fn output_lines(world: &mut CliWorld, n: usize) {
     let stdout = world.stdout();
@@ -588,6 +593,7 @@ fn a_folder_to_prep_big(world: &mut CliWorld, folder: String, name: String, n: u
 }
 
 #[given(expr = "a folder {string} holding {string} that starts with {string}")]
+#[when(expr = "a folder {string} holding {string} that starts with {string}")]
 fn a_folder_starting(world: &mut CliWorld, folder: String, name: String, start: String) {
     let mut data = start.into_bytes();
     data.extend(noise(2000));
