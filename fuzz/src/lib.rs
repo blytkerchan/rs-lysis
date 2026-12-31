@@ -1215,6 +1215,81 @@ mod tests {
         }
     }
 
+    /// An archive of three manifests with empty folders: a create with two,
+    /// an append that fills one, renames the other and swaps a file and a
+    /// folder, and one that removes a folder and keeps its parent.
+    fn folder_archive(opts: &lysis::archive::Options) -> Vec<u8> {
+        use lysis::archive::{ArchiveWriter, FileMeta};
+        let meta = FileMeta::default;
+        let mut w = ArchiveWriter::create(Cursor::new(Vec::new()), opts.clone()).expect("create");
+        w.add_reader("a.txt", &mut &b"alpha alpha alpha"[..], meta())
+            .expect("add");
+        w.add_folder("e", meta()).expect("e");
+        w.add_folder("f/g", meta()).expect("f/g");
+        let (out, _) = w.finish().expect("finish");
+        let mut w = ArchiveWriter::append(out, opts.clone()).expect("append");
+        w.add_reader("e/x.txt", &mut &b"x"[..], meta())
+            .expect("fill e");
+        w.rename("f", "h").expect("rename");
+        w.add_folder("a.txt", meta()).expect("file to folder");
+        let (out, _) = w.finish().expect("finish");
+        let mut w = ArchiveWriter::append(out, opts.clone()).expect("append");
+        w.remove_tree("h/g").expect("remove");
+        assert!(w.keep_folder("h", meta()).expect("keep"));
+        let (out, _) = w.finish().expect("finish");
+        out.into_inner()
+    }
+
+    fn folder_seeds() -> [(&'static str, Vec<u8>); 2] {
+        let plain = lysis::archive::Options::default();
+        let sealed = lysis::archive::Options {
+            encryption: Some(lysis::crypt::Encryption::new(vec![tiny_spec(b"fuzz")])),
+            ..lysis::archive::Options::default()
+        };
+        [
+            ("archives/folders.lys", folder_archive(&plain)),
+            ("encrypted/folders.lys", folder_archive(&sealed)),
+        ]
+    }
+
+    /// Write the seeds with empty folders: `cargo test -p lysis-fuzz --
+    /// --ignored write_folder_seeds`.
+    #[test]
+    #[ignore = "rewrites the checked-in seeds"]
+    fn write_folder_seeds() {
+        for (name, bytes) in folder_seeds() {
+            let path = format!("{}/seeds/{name}", env!("CARGO_MANIFEST_DIR"));
+            std::fs::write(path, bytes).expect("write seed");
+        }
+    }
+
+    #[test]
+    fn the_folder_seeds_hold_empty_folders() {
+        for (name, _) in folder_seeds() {
+            let path = format!("{}/seeds/{name}", env!("CARGO_MANIFEST_DIR"));
+            let bytes = std::fs::read(path).expect("seed");
+            let dec = if name.starts_with("encrypted") {
+                fuzz_decryption()
+            } else {
+                lysis::crypt::Decryption::default()
+            };
+            let r = ContainerReader::open_decrypting(Cursor::new(&bytes[..]), &fuzz_limits(), &dec)
+                .expect("open");
+            assert_eq!(r.history().len(), 3, "{name}");
+            let folders: Vec<_> = r
+                .manifest()
+                .empty_folders
+                .iter()
+                .flatten()
+                .map(|f| f.path.as_str())
+                .collect();
+            assert_eq!(folders, ["a.txt", "h"], "{name}");
+            open_archive(&bytes);
+            encrypted_archive(&bytes);
+            extract(&bytes);
+        }
+    }
+
     /// Write the encrypted seed with master key slots: `cargo test -p
     /// lysis-fuzz -- --ignored write_master_key_seed`.
     #[test]
