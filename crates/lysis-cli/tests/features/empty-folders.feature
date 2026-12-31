@@ -68,3 +68,15 @@ Feature: Empty folders on the command line
     Then it succeeds
     When I run lysis with "extract --no-config out.lys -C restored"
     Then "restored/in/a.txt/inside" is an empty folder
+
+  Scenario: An empty folder can be removed
+    Given a folder "in" holding the empty folder "e"
+    When I run lysis with "create --no-config -o out.lys in"
+    And I run lysis with "remove --no-config out.lys in/e"
+    Then it succeeds
+    And the output mentions "removed 1 path"
+    When I run lysis with "list --no-config out.lys"
+    Then the output doesn't mention "in/e/"
+    When I run lysis with "extract --no-config out.lys -C restored"
+    Then "restored/in/e" doesn't exist
+    And "restored/in/a.txt" holds the same bytes as "in/a.txt"
