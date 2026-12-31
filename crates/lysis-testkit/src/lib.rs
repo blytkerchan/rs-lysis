@@ -776,6 +776,8 @@ pub struct TokenSpec {
     pub digest_alg: DigestAlgorithm,
     /// Whether `digestAlgorithms` lists it.
     pub list_digest: bool,
+    /// One more `digestAlgorithms` entry, as it stands.
+    pub listed_extra: Option<Vec<u8>>,
     /// The content-type attribute.
     pub content_type: ObjectIdentifier,
     /// Use this message digest instead of the right one.
@@ -829,6 +831,7 @@ impl Default for TokenSpec {
             imprint: None,
             digest_alg: DigestAlgorithm::Sha512,
             list_digest: true,
+            listed_extra: None,
             content_type: oids::ID_CT_TST_INFO,
             message_digest: None,
             ess: Ess::Sha256,
@@ -997,11 +1000,12 @@ impl TokenSpec {
             .certs
             .clone()
             .unwrap_or_else(|| vec![tsa_der.clone(), tsa_ca(self.root).der.clone()]);
-        let digests = if self.list_digest {
+        let digests: Vec<Vec<u8>> = if self.list_digest {
             vec![alg_with(self.digest_alg, &self.listed_params)]
         } else {
             vec![DigestAlgorithm::Sha384.identifier().to_der().unwrap()]
         };
+        let digests = [digests, self.listed_extra.clone().into_iter().collect()].concat();
         let mut sd = vec![
             tlv(0x02, &[self.sd_version]),
             set_of(digests, true),

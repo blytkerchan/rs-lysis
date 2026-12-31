@@ -116,9 +116,22 @@ fn alg(t: &Tlv<'_>) -> Result<AlgorithmIdentifier> {
         .or_else(|_| damaged("a timestamp has a bad AlgorithmIdentifier"))
 }
 
+/// A digest `a` names, as a verifier reads it (RFC 5754); a known digest
+/// whose parameters neither RFC 5754 nor RFC 8702 allows is refused with
+/// its own message.
+fn cms_digest(a: &AlgorithmIdentifier, what: &str) -> Result<Option<DigestAlgorithm>> {
+    let d = DigestAlgorithm::from_cms_identifier(a);
+    if d.is_none() && DigestAlgorithm::ALL.iter().any(|k| k.oid() == a.algorithm) {
+        return refused(format!(
+            "a timestamp's {what} names a digest with parameters RFC 5754 and RFC 8702 don't allow"
+        ));
+    }
+    Ok(d)
+}
+
 /// A digest algorithm the policy allows, at least 384 bits long.
 fn strong_digest(t: &Tlv<'_>, policy: &TrustPolicy, what: &str) -> Result<DigestAlgorithm> {
-    match DigestAlgorithm::from_cms_identifier(&alg(t)?) {
+    match cms_digest(&alg(t)?, what)? {
         Some(d) if policy.digest_allows(d) && d.output_len() >= MIN_DIGEST => Ok(d),
         _ => refused(format!(
             "a timestamp's {what} isn't a digest of 384 bits or more that the trust policy allows"
@@ -216,11 +229,17 @@ fn signer_info<'c>(parts: &Parts<'_>, certs: &'c [Cert], policy: &TrustPolicy) -
     };
     let digest_alg = it.next().filter(|t| t.tag == SEQUENCE).ok_or_else(bad)?;
     let digest = strong_digest(digest_alg, policy, "attribute digest")?;
-    // The same digest, its parameters absent or NULL (RFC 5754).
-    let listed = |d: &Tlv<'_>| {
-        alg(d).is_ok_and(|a| DigestAlgorithm::from_cms_identifier(&a) == Some(digest))
-    };
-    if !parts.digest_algorithms.iter().any(listed) {
+    // The same digest, its parameters absent or NULL (RFC 5754). Every
+    // entry must be an AlgorithmIdentifier, listed or not.
+    let listed = parts
+        .digest_algorithms
+        .iter()
+        .map(alg)
+        .collect::<Result<Vec<_>>>()?;
+    if !listed
+        .iter()
+        .any(|a| DigestAlgorithm::from_cms_identifier(a) == Some(digest))
+    {
         return refused("a timestamp's SignerInfo uses a digest its SignedData doesn't list");
     }
     let Some(attrs) = it.next_if(|t| t.tag == 0xa0) else {
@@ -318,7 +337,7 @@ fn ess_cert_id(v: &Tlv<'_>, tsa: &Cert, policy: &TrustPolicy) -> Result<()> {
         }
         [a, h, ..] if a.tag == SEQUENCE && h.tag == OCTET_STRING => {
             let a = alg(a)?;
-            match DigestAlgorithm::from_cms_identifier(&a) {
+            match cms_digest(&a, "signing-certificate-v2")? {
                 // DER leaves out a DEFAULT value: SHA-256 with its
                 // parameters absent. With NULL it is another value.
                 Some(DigestAlgorithm::Sha256) if a.parameters.is_none() => return Err(bad()),
@@ -777,6 +796,17 @@ mod tests {
         let n = Node::parse(&t.token(b"sig"));
         let mut narrow = TrustPolicy::default();
         narrow.narrow_digests(&[DigestAlgorithm::Sha512]);
+        damaged_or(check_signer(&n, &narrow), "doesn't allow");
+        assert!(check_signer(&n, &policy).is_ok());
+        // SHA-256 with NULL parameters is held to the policy as its DEFAULT is.
+        let t = TokenSpec {
+            ess: lysis_testkit::Ess::AlgWith(
+                lysis_testkit::lysis_trust::algs::DigestAlgorithm::Sha256,
+                vec![0x05, 0x00],
+            ),
+            ..TokenSpec::default()
+        };
+        let n = Node::parse(&t.token(b"sig"));
         damaged_or(check_signer(&n, &narrow), "doesn't allow");
         assert!(check_signer(&n, &policy).is_ok());
     }

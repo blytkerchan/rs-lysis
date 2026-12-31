@@ -41,6 +41,11 @@ Feature: Timestamps on plugin signatures
     When the plugin is checked
     Then it is accepted as "lysis-test-plugin" version 3
 
+  Scenario: The SignerInfo may name with NULL parameters the digest its SignedData lists without
+    Given the timestamp's SignerInfo names its digest with NULL parameters
+    When the plugin is checked
+    Then it is accepted as "lysis-test-plugin" version 3
+
   Scenario: signing-certificate-v2 may name its SHA-2 digest with NULL parameters
     Given the timestamp names its authority's certificate with SHA-512 and NULL parameters
     When the plugin is checked
@@ -116,12 +121,38 @@ Feature: Timestamps on plugin signatures
   Scenario: A SHA-3 identifier with NULL parameters is refused
     Given the timestamp's message imprint is made with SHA3-512 and NULL parameters
     When the plugin is checked
-    Then it is refused because "message imprint isn't a digest of 384 bits or more"
+    Then it is refused because "message imprint names a digest with parameters RFC 5754 and RFC 8702 don't allow"
 
   Scenario: A SHA-2 identifier with parameters other than NULL is refused
     Given the timestamp's message imprint identifier has an OCTET STRING as parameters
     When the plugin is checked
-    Then it is refused because "message imprint isn't a digest of 384 bits or more"
+    Then it is refused because "message imprint names a digest with parameters RFC 5754 and RFC 8702 don't allow"
+
+  Scenario: A NULL that holds something is refused
+    Given the timestamp's message imprint identifier has a NULL that holds an octet
+    When the plugin is checked
+    Then it is refused because "message imprint names a digest with parameters RFC 5754 and RFC 8702 don't allow"
+
+  Scenario: An attribute digest made with SHA-3 and NULL parameters is refused
+    Given the timestamp's attribute digest is made with SHA3-512 and NULL parameters
+    When the plugin is checked
+    Then it is refused because "attribute digest names a digest with parameters RFC 5754 and RFC 8702 don't allow"
+
+  Scenario: signing-certificate-v2 with SHA-3 and NULL parameters is refused
+    Given the timestamp names its authority's certificate with SHA3-512 and NULL parameters
+    When the plugin is checked
+    Then it is refused because "signing-certificate-v2 names a digest with parameters RFC 5754 and RFC 8702 don't allow"
+
+  Scenario: NULL parameters don't get SHA-256 past the 384-bit floor
+    Given the timestamp's attributes are digested with SHA-256
+    And the timestamp's attribute digest identifier has NULL parameters
+    When the plugin is checked
+    Then it is refused because "attribute digest isn't a digest of 384 bits or more"
+
+  Scenario: A SignedData that lists something other than an AlgorithmIdentifier is damaged
+    Given the timestamp's SignedData also lists something that isn't an AlgorithmIdentifier
+    When the plugin is checked
+    Then it is refused as damaged
 
   Scenario: An attribute digest shorter than 384 bits is refused
     Given the timestamp's attributes are digested with SHA-256

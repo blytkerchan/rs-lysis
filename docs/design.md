@@ -763,7 +763,9 @@ Version ::= INTEGER { v1(0) }           -- as in X.509: v1 is encoded as 0
 -- A digest that names its own algorithm, in the style of PKCS #1 DigestInfo.
 -- Plain digests name any supported hash (the CLI uses one per run); keyed digests in an encrypted
 -- epoch name the HMAC form of the epoch's hash. SHA-2, SHA-3 and HMAC: parameters MUST be
--- absent (RFC 5754, RFC 8702); writers never emit NULL, readers reject it.
+-- absent. RFC 5754 and RFC 8702 tell writers to leave them out; refusing NULL on reading is
+-- Lysis's own rule for its own formats (RFC 5754 asks verifiers to accept it, which Lysis
+-- does in RFC 3161 timestamps).
 Digest ::= SEQUENCE {
     algorithm  AlgorithmIdentifier,
     digest     OCTET STRING (SIZE (32 | 48 | 64))

@@ -164,8 +164,9 @@ impl DigestAlgorithm {
     /// and a SHA-2 digest with NULL parameters too, as RFC 5754 asks
     /// (`openssl ts -query` writes them). SHA-3 takes no parameters
     /// (RFC 8702), and no other parameters are accepted.
+    /// Lysis's own formats never use it: they take parameters absent only.
     #[must_use]
-    pub fn from_cms_identifier(id: &AlgorithmIdentifier) -> Option<Self> {
+    pub(crate) fn from_cms_identifier(id: &AlgorithmIdentifier) -> Option<Self> {
         let null = id
             .parameters
             .as_ref()
@@ -336,6 +337,12 @@ mod tests {
             parameters: Some(Any::new(Tag::OctetString, Vec::new()).unwrap()),
         };
         assert_eq!(DigestAlgorithm::from_cms_identifier(&octets), None);
+        // A NULL holds nothing; der doesn't check that, so this does.
+        let full = AlgorithmIdentifier {
+            algorithm: oids::ID_SHA512,
+            parameters: Some(Any::new(Tag::Null, vec![0]).unwrap()),
+        };
+        assert_eq!(DigestAlgorithm::from_cms_identifier(&full), None);
         let unknown = AlgorithmIdentifier {
             algorithm: oids::ID_ML_DSA_87,
             parameters: Some(Any::new(Tag::Null, Vec::new()).unwrap()),
