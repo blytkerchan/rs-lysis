@@ -66,6 +66,53 @@ enum Command {
         #[command(flatten)]
         settings: SettingArgs,
     },
+    /// Add files and folders to an archive that exists: what is new or
+    /// changed is stored, and nothing written before changes.
+    Append {
+        /// The archive.
+        archive: PathBuf,
+        /// Read the paths relative to this folder.
+        #[arg(short = 'C', long, value_name = "DIR", default_value = ".")]
+        directory: PathBuf,
+        /// Files and folders to add, relative to the current folder (or -C).
+        #[arg(required = true, value_name = "PATH")]
+        paths: Vec<PathBuf>,
+        /// Also remove, under the paths given, every file the archive holds
+        /// that is no longer on disk.
+        #[arg(long)]
+        mirror: bool,
+        #[command(flatten)]
+        password: ReadPasswordArgs,
+        #[command(flatten)]
+        settings: SettingArgs,
+    },
+    /// Rename a file, or a folder with everything under it, in an archive.
+    /// Nothing is compressed again.
+    Rename {
+        /// The archive.
+        archive: PathBuf,
+        /// The path in the archive.
+        old: String,
+        /// Its new path.
+        new: String,
+        #[command(flatten)]
+        password: ReadPasswordArgs,
+        #[command(flatten)]
+        settings: SettingArgs,
+    },
+    /// Remove files, or folders with everything under them, from an
+    /// archive. Their data stays in the archive file.
+    Remove {
+        /// The archive.
+        archive: PathBuf,
+        /// Paths in the archive.
+        #[arg(required = true, value_name = "PATH")]
+        paths: Vec<String>,
+        #[command(flatten)]
+        password: ReadPasswordArgs,
+        #[command(flatten)]
+        settings: SettingArgs,
+    },
     /// List the files in an archive, with their sizes and codecs.
     List {
         /// The archive.
@@ -93,6 +140,10 @@ enum Command {
         /// Files or folders in the archive to extract; all when none.
         #[arg(value_name = "PATH")]
         paths: Vec<String>,
+        /// Extract the file or folder OLD under NEW, leaving the archive as
+        /// it is; repeat for more.
+        #[arg(long = "as", value_name = "OLD=NEW", value_parser = parse_as)]
+        renames: Vec<(String, String)>,
         #[command(flatten)]
         password: ReadPasswordArgs,
         #[command(flatten)]
@@ -229,15 +280,55 @@ fn dispatch(command: Command, env: &dyn Env, out: &mut dyn Write, err: &mut dyn 
                 list(&s, &dec, &archive, out, err)
             }
         }
+        Command::Append {
+            archive,
+            directory,
+            paths,
+            mirror,
+            password,
+            settings,
+        } => {
+            let (s, dec) = opening(&settings, &password)?;
+            let change = Change::Add {
+                base: &directory,
+                paths: &paths,
+                mirror,
+            };
+            append(&s, dec, &archive, &change, out, err)
+        }
+        Command::Rename {
+            archive,
+            old,
+            new,
+            password,
+            settings,
+        } => {
+            let (s, dec) = opening(&settings, &password)?;
+            append(&s, dec, &archive, &Change::Rename(&old, &new), out, err)
+        }
+        Command::Remove {
+            archive,
+            paths,
+            password,
+            settings,
+        } => {
+            let (s, dec) = opening(&settings, &password)?;
+            append(&s, dec, &archive, &Change::Remove(&paths), out, err)
+        }
         Command::Extract {
             archive,
             directory,
             overwrite,
             paths,
+            renames,
             password,
             settings,
         } => {
-            let opts = ExtractOptions { paths, overwrite };
+            let opts = ExtractOptions {
+                paths,
+                overwrite,
+                renames,
+            };
             let (s, dec) = opening(&settings, &password)?;
             extract(&s, &dec, &archive, &directory, &opts, out, err)
         }
@@ -611,6 +702,169 @@ fn list(
         .map_err(failed)?;
     }
     Ok(())
+}
+
+fn parse_as(s: &str) -> Result<(String, String), String> {
+    match s.split_once('=') {
+        Some((old, new)) if !old.is_empty() && !new.is_empty() => {
+            Ok((old.trim_end_matches('/').to_owned(), new.to_owned()))
+        }
+        _ => Err("give OLD=NEW: a path in the archive, then where to put it".into()),
+    }
+}
+
+/// What one append does.
+enum Change<'a> {
+    /// Add the files under `paths`, read relative to `base`; with `mirror`,
+    /// remove what is gone from disk under them.
+    Add {
+        base: &'a Path,
+        paths: &'a [PathBuf],
+        mirror: bool,
+    },
+    Rename(&'a str, &'a str),
+    Remove(&'a [String]),
+}
+
+/// Append `change` to `archive`, opened with `dec`. On any failure the
+/// file is cut back to where the append started, so it reads as before.
+fn append(
+    s: &Settings,
+    dec: Decryption,
+    archive: &Path,
+    change: &Change<'_>,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Done {
+    let shown = archive.display();
+    // Collected before the archive is touched, so a bad path writes nothing.
+    let found = match change {
+        Change::Add { base, paths, .. } => {
+            let found = files::collect_in(base, paths).map_err(|e| match e {
+                lysis::Error::Usage(_) => usage(e),
+                _ => failed(e),
+            })?;
+            for (path, why) in &found.skipped {
+                writeln!(err, "lysis: skipped {}: {why}", path.display()).map_err(failed)?;
+            }
+            Some(found)
+        }
+        _ => None,
+    };
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(archive)
+        .map_err(|e| failed(format!("{shown}: {e}")))?;
+    let start = file.metadata().map_err(failed)?.len();
+    let keep = file.try_clone().map_err(failed)?;
+    let done = append_to(s, dec, file, change, found.as_ref());
+    let (size, summary, removed) = match done {
+        Ok(d) => d,
+        Err(e) => {
+            // Cut back to the old trailer: the archive reads as it did.
+            keep.set_len(start)
+                .and_then(|()| keep.sync_all())
+                .map_err(|c| failed(format!("{shown}: {e}; and cutting it back failed: {c}")))?;
+            return Err(failed(format!("{shown}: {e}")));
+        }
+    };
+    writeln!(out, "{shown}: {summary}; {} bytes added", size - start).map_err(failed)?;
+    if removed > 0 {
+        writeln!(
+            err,
+            "lysis: note: the removed files' data is still in the archive file, readable by anyone who can read it"
+        )
+        .map_err(failed)?;
+    }
+    Ok(())
+}
+
+/// Do `change` in an append to `file`; give the new size, a summary and
+/// how many files it removed.
+fn append_to(
+    s: &Settings,
+    dec: Decryption,
+    file: File,
+    change: &Change<'_>,
+    found: Option<&files::Collected>,
+) -> Result<(u64, String, usize), lysis::Error> {
+    let mut w = ArchiveWriter::append_decrypting(file, s.options(), dec)?;
+    let (summary, removed) = match change {
+        Change::Add { paths, mirror, .. } => {
+            let found = found.expect("collected");
+            let mut removed = 0usize;
+            if *mirror {
+                let roots: Vec<String> = paths
+                    .iter()
+                    .map(|p| files::archive_path_of(p))
+                    .collect::<lysis::Result<_>>()?;
+                let on_disk: std::collections::BTreeSet<&str> = found
+                    .files
+                    .iter()
+                    .map(|f| f.archive_path.as_str())
+                    .collect();
+                let gone: Vec<String> = w
+                    .paths()
+                    .filter(|p| {
+                        roots.iter().any(|r| {
+                            r.is_empty()
+                                || p == r
+                                || p.strip_prefix(r.as_str())
+                                    .is_some_and(|t| t.starts_with('/'))
+                        }) && !on_disk.contains(p)
+                    })
+                    .map(str::to_owned)
+                    .collect();
+                for p in &gone {
+                    w.remove(p)?;
+                }
+                removed = gone.len();
+            }
+            for f in &found.files {
+                w.add_file(&f.archive_path, &f.path, f.meta)
+                    .map_err(|e| lysis::Error::Usage(format!("{}: {e}", f.path.display())))?;
+            }
+            let (file, report) = w.finish().map_err(|e| e.error)?;
+            let written = report
+                .files
+                .iter()
+                .filter(|f| matches!(f.outcome, Outcome::Written { .. }))
+                .count();
+            let n = report.files.len();
+            file.sync_all()?;
+            let size = file.metadata()?.len();
+            return Ok((
+                size,
+                format!(
+                    "{n} files, {written} compressed, {} already in the archive, {removed} removed",
+                    n - written
+                ),
+                removed,
+            ));
+        }
+        Change::Rename(old, new) => {
+            let moved = w.rename(old, new)?;
+            (
+                format!("renamed {} file{}", moved.len(), plural(moved.len())),
+                0,
+            )
+        }
+        Change::Remove(paths) => {
+            let mut n = 0;
+            for p in *paths {
+                n += w.remove_tree(p.trim_end_matches('/'))?.len();
+            }
+            (format!("removed {n} file{}", plural(n)), n)
+        }
+    };
+    let (file, _) = w.finish().map_err(|e| e.error)?;
+    file.sync_all()?;
+    Ok((file.metadata()?.len(), summary, removed))
+}
+
+fn plural(n: usize) -> &'static str {
+    if n == 1 { "" } else { "s" }
 }
 
 /// List what each append changed, oldest first.

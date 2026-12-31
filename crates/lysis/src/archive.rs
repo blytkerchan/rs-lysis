@@ -584,19 +584,35 @@ impl<F: Read + Write + Seek> ArchiveWriter<F> {
     ///
     /// # Errors
     /// If the options are out of range or the archive can't be read.
-    pub fn append(mut file: F, mut opts: Options) -> Result<Self> {
-        opts.check()?;
-        let start = file.seek(SeekFrom::End(0))?;
+    pub fn append(file: F, opts: Options) -> Result<Self> {
         // An append goes on in the archive's own epoch, whose slots any of
         // the passwords or keys may open, so it reads back with all of them.
-        let read_back = opts
+        let dec = opts
             .encryption
             .as_ref()
             .map_or_else(Decryption::default, Encryption::decryption);
-        let inner = match &opts.encryption {
-            Some(_) => ContainerWriter::append_decrypting(file, &read_back)?,
-            None => ContainerWriter::append(file)?,
-        };
+        Self::append_decrypting(
+            file,
+            Options {
+                encryption: None,
+                ..opts
+            },
+            dec,
+        )
+    }
+
+    /// As [`Self::append`], opening the archive with `dec`'s passwords or
+    /// keys, as a reader does, in place of `opts.encryption`'s: for an
+    /// append that only has what opens the archive. A plain archive with a
+    /// password or key given is refused.
+    ///
+    /// # Errors
+    /// As [`Self::append`].
+    pub fn append_decrypting(mut file: F, mut opts: Options, dec: Decryption) -> Result<Self> {
+        opts.check()?;
+        let start = file.seek(SeekFrom::End(0))?;
+        let read_back = dec;
+        let inner = ContainerWriter::append_decrypting(file, &read_back)?;
         let gear = Sink::gear(&inner)?;
         let used = choose_chunking(&mut opts, inner.chunking(), gear.algorithm());
         let keyed = Sink::keyed(&inner);
@@ -645,6 +661,29 @@ impl<F: Read + Write + Seek> ArchiveWriter<F> {
     /// [`Error::Usage`] when the archive holds no file at `path`.
     pub fn remove(&mut self, path: &str) -> Result<()> {
         self.inner.remove(path)
+    }
+
+    /// Take away the file at `path`, or every file under the folder `path`,
+    /// and give their paths. Their blobs stay in the file.
+    ///
+    /// # Errors
+    /// [`Error::Usage`] when `path` is no valid path or holds no file.
+    pub fn remove_tree(&mut self, path: &str) -> Result<Vec<String>> {
+        self.inner.remove_tree(path)
+    }
+
+    /// Rename a file, or a folder with everything under it, as
+    /// [`ContainerWriter::rename`] does: nothing is stored again.
+    ///
+    /// # Errors
+    /// As [`ContainerWriter::rename`].
+    pub fn rename(&mut self, old: &str, new: &str) -> Result<Vec<(String, String)>> {
+        self.inner.rename(old, new)
+    }
+
+    /// The paths of every file in the archive as this writer has it.
+    pub fn paths(&self) -> impl Iterator<Item = &str> {
+        self.inner.paths()
     }
 
     /// Offer each new file to `plugins`' prep steps from now on, and read

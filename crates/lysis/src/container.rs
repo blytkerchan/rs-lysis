@@ -468,6 +468,47 @@ struct Tree {
     chunking: Option<crate::format::ChunkingParams>,
 }
 
+/// On a system that folds case, or that refuses some names, refuse the
+/// rename to `new` that extract here would refuse: a rename is mostly for
+/// fixing a name this system can't take.
+#[cfg(any(windows, target_os = "macos"))]
+fn check_rename_here(files: &BTreeMap<String, FileEntry>, new: &str) -> Result<()> {
+    let paths: Vec<&str> = files.keys().map(String::as_str).collect();
+    crate::files::collisions(&paths, true)?;
+    if cfg!(windows)
+        && let Some(bad) = new.split('/').find(|c| crate::files::windows_refuses(c))
+    {
+        return Err(Error::Usage(format!(
+            "Windows can't create a file named {bad:?}"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+#[allow(clippy::unnecessary_wraps)]
+const fn check_rename_here(_files: &BTreeMap<String, FileEntry>, _new: &str) -> Result<()> {
+    Ok(())
+}
+
+/// The paths of the file at `path` and of every file under the folder
+/// `path`, in order: none when `files` holds neither. The paths under it
+/// share the prefix `path/`, so they lie together from there.
+fn tree_at<T>(files: &BTreeMap<String, T>, path: &str) -> Vec<String> {
+    let under = format!("{path}/");
+    files
+        .get_key_value(path)
+        .map(|(k, _)| k.clone())
+        .into_iter()
+        .chain(
+            files
+                .range(under.clone()..)
+                .take_while(|(k, _)| k.starts_with(&under))
+                .map(|(k, _)| k.clone()),
+        )
+        .collect()
+}
+
 /// Refuse `path` in `files` when a file holds a folder of its own path: a
 /// file at one of its folders, or a file under it, since extract could make
 /// only one of the two.
@@ -2451,6 +2492,70 @@ impl WriterState {
         Ok(())
     }
 
+    fn remove_tree(&mut self, path: &str) -> Result<Vec<String>> {
+        self.usable()?;
+        check_path(path).map_err(|e| Error::Usage(e.to_string()))?;
+        let gone = tree_at(&self.files, path);
+        if gone.is_empty() {
+            return Err(Error::Usage(format!("{path:?} isn't in the archive")));
+        }
+        for p in &gone {
+            self.files.remove(p);
+        }
+        Ok(gone)
+    }
+
+    fn rename(&mut self, old: &str, new: &str) -> Result<Vec<(String, String)>> {
+        self.usable()?;
+        for p in [old, new] {
+            check_path(p).map_err(|e| Error::Usage(e.to_string()))?;
+        }
+        if new == old || new.starts_with(&format!("{old}/")) {
+            return Err(Error::Usage(format!(
+                "{old:?} can't be renamed into itself, as {new:?}"
+            )));
+        }
+        let moves: Vec<(String, String)> = tree_at(&self.files, old)
+            .into_iter()
+            .map(|p| {
+                let to = format!("{new}{}", &p[old.len()..]);
+                (p, to)
+            })
+            .collect();
+        if moves.is_empty() {
+            return Err(Error::Usage(format!("{old:?} isn't in the archive")));
+        }
+        // Build the result aside, so a refused rename changes nothing.
+        let mut files = self.files.clone();
+        let mut entries = Vec::with_capacity(moves.len());
+        for (from, _) in &moves {
+            entries.push(files.remove(from).expect("listed"));
+        }
+        if !tree_at(&files, new).is_empty() {
+            return Err(Error::Usage(format!(
+                "{new:?} already exists in the archive"
+            )));
+        }
+        for ((_, to), mut entry) in moves.iter().zip(entries) {
+            check_path(to).map_err(|e| Error::Usage(e.to_string()))?;
+            entry.path.clone_from(to);
+            files.insert(to.clone(), entry);
+        }
+        for (_, to) in &moves {
+            if let Some(e) = file_and_folder(&files, to) {
+                return Err(Error::Usage(format!("the archive would have {e}")));
+            }
+        }
+        check_rename_here(&files, new)?;
+        self.files = files;
+        Ok(moves)
+    }
+
+    /// The paths of every file in the archive, in order.
+    fn paths(&self) -> impl Iterator<Item = &str> {
+        self.files.keys().map(String::as_str)
+    }
+
     fn finish(self, out: &mut dyn Write) -> Result<()> {
         self.usable()?;
         if self.chunking.as_ref().is_some_and(|c| !c.sizes_ok()) {
@@ -2898,6 +3003,36 @@ impl<W: Write + Seek> ContainerWriter<W> {
     /// [`Error::Usage`] when no file has that path, or the writer failed.
     pub fn remove(&mut self, path: &str) -> Result<()> {
         self.state.remove(path)
+    }
+
+    /// Take away the file at `path`, or every file under the folder `path`,
+    /// and give their paths.
+    ///
+    /// # Errors
+    /// [`Error::Usage`] when `path` is no valid path or holds no file.
+    pub fn remove_tree(&mut self, path: &str) -> Result<Vec<String>> {
+        self.state.remove_tree(path)
+    }
+
+    /// Rename the file at `old`, or the folder `old` with every file under
+    /// it, to `new`: each keeps its content, so nothing is stored again.
+    /// Gives each old path with its new one. A refused rename changes
+    /// nothing.
+    ///
+    /// # Errors
+    /// [`Error::Usage`] when either path is invalid, `old` holds no file,
+    /// `new` is `old` or under it, `new` already holds a file or a folder,
+    /// or the result would have a file that is also a folder; on Windows
+    /// and macOS also two names that differ only by case, and on Windows a
+    /// name it can't create.
+    pub fn rename(&mut self, old: &str, new: &str) -> Result<Vec<(String, String)>> {
+        self.state.rename(old, new)
+    }
+
+    /// The paths of every file in the archive as this writer has it, in
+    /// order.
+    pub fn paths(&self) -> impl Iterator<Item = &str> {
+        self.state.paths()
     }
 
     /// Write the manifest (for an append, the delta: what it adds, replaces
