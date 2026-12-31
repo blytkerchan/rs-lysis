@@ -80,3 +80,66 @@ Feature: Symbolic links on the command line
     Then it succeeds
     When I run lysis with "extract --no-config out.lys -C restored"
     Then "restored/in/a.txt" is a link to "sub/b.bin"
+
+  Scenario: A link with ".." after a name is left out and named
+    Given a link "in/odd" to "sub/../a.txt"
+    When I run lysis with "create --no-config -o out.lys in"
+    Then it succeeds
+    And the error output mentions "skipped in/odd"
+    And the error output mentions "'..' after a name"
+
+  Scenario: A single link that leads out is nothing to archive
+    Given a link "in/out" to "../../elsewhere"
+    When I run lysis with "create --no-config -o out.lys in/out"
+    Then it fails with exit code 1
+    And the error output mentions "nothing to archive"
+    And "out.lys" doesn't exist
+
+  Scenario: The writer uses the hop limit that is set
+    Given a link "in/l0" to "l1"
+    And a link "in/l1" to "l2"
+    And a link "in/l2" to "a.txt"
+    When I run lysis with "create --no-config --max-link-hops 1 -o out.lys in"
+    Then it succeeds
+    And the error output mentions "skipped in/l0: it goes through more than 1 links"
+    When I run lysis with "list --no-config --max-link-hops 1 out.lys"
+    Then it succeeds
+    And the output mentions "in/l1 -> l2"
+
+  Scenario: --inside-links skip keeps a folder whose only entry was a link
+    Given a link "in/odd/l" to "../a.txt"
+    When I run lysis with "create --no-config --inside-links skip -o out.lys in"
+    And I run lysis with "extract --no-config out.lys -C restored"
+    Then "restored/in/odd" is an empty folder
+
+  Scenario: --mirror removes a link that is now left out
+    Given a link "in/l" to "a.txt"
+    When I run lysis with "create --no-config -o out.lys in"
+    And "in/l" is deleted
+    And a link "in/l" to "/etc"
+    And I run lysis with "append --no-config --mirror out.lys in"
+    Then it succeeds
+    When I run lysis with "extract --no-config out.lys -C restored"
+    Then "restored/in/l" doesn't exist
+
+  Scenario: --mirror removes a link that another one goes through
+    Given a link "in/d" to "sub"
+    And a link "in/l" to "d/b.bin"
+    When I run lysis with "create --no-config -o out.lys in"
+    And "in/d" is deleted
+    And I run lysis with "append --no-config --mirror out.lys in"
+    Then it succeeds
+    And the error output mentions "in/l: the link leads to nothing in the archive"
+    When I run lysis with "extract --no-config out.lys -C restored"
+    Then "restored/in/l" is a link to "d/b.bin"
+    And "restored/in/d" doesn't exist
+
+  Scenario: A link is not made through a link already in the destination
+    Given a link "in/l" to "d/x"
+    When I run lysis with "create --no-config -o out.lys in"
+    And a link "restored/in/d" to "../.."
+    And I run lysis with "extract --no-config out.lys -C restored"
+    Then it fails with exit code 1
+    And the error output mentions "a link the archive doesn't hold"
+    And "restored/in/l" doesn't exist
+    And "restored/in/a.txt" doesn't exist

@@ -3,11 +3,14 @@ Feature: Symbolic links
   I want links inside the tree kept as links
   So that extract gives back the same tree, and never a link out of it
 
-  A link is stored with its target text, never followed. Its target must
-  resolve inside the archive, the way the operating system would resolve
-  it, through the archive's own entries and links: an absolute target, a
-  ".." that rises above the archive's root, or more than max-link-hops
-  links on the way is refused. No entry may lie under a link.
+  A link is stored with its target text, never followed. Its target may
+  climb with ".." only at its start, before any name, and never above the
+  archive's root; after that it only goes down, through the archive's own
+  entries and links. So it stays inside on any system, whether or not it
+  folds case, and whether it reads ".." before or after it follows a link.
+  An absolute target, a ".." after a name, a ".." that rises above the
+  root, or more than max-link-hops links on the way is refused. No entry
+  may lie under a link.
 
   Scenario: A link inside the archive is kept
     Given an archive holding the file "a.txt" and the link "l" to "a.txt"
@@ -16,8 +19,8 @@ Feature: Symbolic links
 
   Scenario: A link's target is resolved through the links on its way
     Given an archive holding the file "d/e/f.txt" and the link "a" to "d/e"
-    When I append the link "b" to "a/../../d/e/f.txt"
-    Then the archive lists the link "b" to "a/../../d/e/f.txt"
+    When I append the link "b" to "a/f.txt"
+    Then the archive lists the link "b" to "a/f.txt"
 
   Scenario: A link whose target names nothing is kept
     Given an archive holding the file "a.txt" and the link "l" to "nothing/here"
@@ -38,6 +41,8 @@ Feature: Symbolic links
       | /etc/passwd  | it is absolute         |
       | a\\b         | a backslash            |
       | a//b         | an empty component     |
+      | a/../b       | '..' after a name      |
+      | ./d/../b     | '..' after a name      |
 
   Scenario: A link that leads out of the archive is refused when opened
     Given an archive holding the file "a.txt" and the link "l" to "a.txt"
@@ -52,11 +57,17 @@ Feature: Symbolic links
     And the newest manifest also lists the link "q" to "p"
     Then opening the archive fails, saying "more than 40 links"
 
-  Scenario: Removing a link that another one goes through is refused
+  Scenario: A ".." after a name is refused when opened
+    Given an archive holding the file "a.txt" and the link "l" to "a.txt"
+    When I append the file "b.txt" containing "b"
+    And the newest manifest also lists the link "m" to "l/../a.txt"
+    Then opening the archive fails, saying "'..' after a name"
+
+  Scenario: Removing a link that another one goes through leaves the other dangling
     Given an archive holding the file "d/e/f.txt" and the link "a" to "d/e"
-    When I append the link "b" to "a/../../d/e/f.txt"
-    And I try to remove "a" in an append
-    Then it fails, saying "outside the archive"
+    When I append the link "b" to "a/f.txt"
+    And I remove "a" in an append
+    Then the archive lists the link "b" to "a/f.txt"
 
   Scenario: Nothing may lie under a link
     Given an archive holding the file "a.txt" and the link "l" to "a.txt"
