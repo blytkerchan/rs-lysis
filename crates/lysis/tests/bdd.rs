@@ -3975,6 +3975,52 @@ fn file_without_content(world: &mut LibWorld, path: String) {
     });
 }
 
+#[when(expr = "the newest manifest also lists {string} with the content of {string}")]
+fn also_lists_with_content_of(world: &mut LibWorld, path: String, of: String) {
+    rewrite_newest(world, |m| {
+        let mut f = m
+            .files
+            .iter()
+            .find(|f| f.path == of)
+            .expect("that file")
+            .clone();
+        f.path = path;
+        m.files.push(f);
+        m.files.sort_by(|a, b| a.path.cmp(&b.path));
+    });
+}
+
+#[when(expr = "I try to append the file {string} containing {string}")]
+fn try_append_file(world: &mut LibWorld, path: String, data: String) {
+    let mut cur = Cursor::new(world.archive.clone());
+    cur.seek(SeekFrom::End(0)).expect("seek");
+    let mut w = ContainerWriter::append(cur).expect("append");
+    world.error = try_add_stored(&mut w, &path, data.as_bytes())
+        .err()
+        .map(|e| e.to_string());
+}
+
+#[then(expr = "opening the archive with a limit of {int} manifests fails, saying {string}")]
+fn open_with_manifests_limit_fails(world: &mut LibWorld, n: u64, want: String) {
+    let limits = ReaderLimits {
+        max_manifests: n,
+        ..ReaderLimits::default()
+    };
+    let err = ContainerReader::open_with_limits(Cursor::new(world.archive.clone()), &limits)
+        .expect_err("over the limit");
+    contains(&err.to_string(), &want);
+}
+
+#[then(expr = "opening the archive with a limit of {int} manifests succeeds")]
+fn open_with_manifests_limit(world: &mut LibWorld, n: u64) {
+    let limits = ReaderLimits {
+        max_manifests: n,
+        ..ReaderLimits::default()
+    };
+    ContainerReader::open_with_limits(Cursor::new(world.archive.clone()), &limits)
+        .expect("within the limit");
+}
+
 #[then(
     expr = "opening the archive with a manifest limit just above the newest manifest fails, saying {string}"
 )]

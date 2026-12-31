@@ -113,3 +113,31 @@ Feature: Delta manifests
     Given an archive holding 40 small files
     When I append 40 more small files
     Then opening the archive with a manifest limit just above the newest manifest fails, saying "the manifests are too large"
+
+  Scenario: A delta that puts a file under another file is refused
+    Given an archive holding "a" containing "one"
+    When I append the file "b.txt" containing "two"
+    And the newest manifest also lists "a/b.txt" with the content of "b.txt"
+    Then opening the archive fails, saying "leaves both a file"
+
+  Scenario: An append can't put a file under another file
+    Given an archive holding "a" containing "one"
+    When I try to append the file "a/b.txt" containing "two"
+    Then it fails, saying "would have both a file"
+
+  Scenario: An append can't put a file where a folder is
+    Given an archive holding "a/b.txt" containing "one"
+    When I try to append the file "a" containing "two"
+    Then it fails, saying "would have both a file"
+
+  Scenario: A chain of more manifests than the limit is refused
+    Given an archive holding "a.txt" containing "one"
+    When I append the file "b.txt" containing "two"
+    And I append the file "c.txt" containing "three"
+    Then opening the archive with a limit of 2 manifests fails, saying "max-manifests"
+    And opening the archive with a limit of 3 manifests succeeds
+
+  Scenario: A single older manifest over the limit is named
+    Given an archive holding 40 small files
+    When I append the file "b.txt" containing "two"
+    Then opening the archive with a manifest limit just above the newest manifest fails, saying "is too large"
