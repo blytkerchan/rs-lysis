@@ -100,4 +100,4 @@ Feature: Password-encrypted archives
 
   Scenario: An encryption with no password is refused
     When I try to start an archive encrypted with no password
-    Then starting the archive fails, saying "1 to 16 passwords"
+    Then starting the archive fails, saying "at least one password or master key"

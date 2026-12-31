@@ -363,6 +363,7 @@ impl CryptSettings {
     ) -> Decryption {
         Decryption {
             passwords,
+            keys: Vec::new(),
             limits: self.password_limits(),
             required: false,
             slot,

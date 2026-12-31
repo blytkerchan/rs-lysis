@@ -641,8 +641,15 @@ impl<F: Read + Write + Seek> ArchiveWriter<F> {
                 .encryption
                 .as_ref()
                 .map_or_else(Decryption::default, |e| {
-                    let mut d = Decryption::new(&[e.passwords[0].password()]);
-                    d.limits = e.limits;
+                    // One password or key is enough to read back: a key
+                    // costs no Argon2id, so it goes first.
+                    let mut d = e.decryption();
+                    if d.keys.is_empty() {
+                        d.passwords.truncate(1);
+                    } else {
+                        d.keys.truncate(1);
+                        d.passwords.clear();
+                    }
                     d
                 });
             let mut src = ContainerReader::open_decrypting(&mut file, &limits, &dec)?;

@@ -3816,8 +3816,6 @@ fn too_many_keys(_world: &mut LibWorld, n: usize, want: String) {
         }),
         ..Options::default()
     };
-    let e = ArchiveWriter::create(Cursor::new(Vec::new()), opts)
-        .err()
-        .expect("refused");
+    let e = ArchiveWriter::create(Cursor::new(Vec::new()), opts).expect_err("refused");
     contains(&e.to_string(), &want);
 }

@@ -153,6 +153,32 @@ fn sealed_streams_match() {
 }
 
 #[test]
+fn master_key_keks_match() {
+    let v = vectors();
+    for t in list(&v, "key") {
+        let h = hash(&t["hash"]);
+        let header = hex(&t["header"]);
+        let label = t["label"].as_str().map(|_| hex(&t["label"]));
+        let kek_salt = array32(&t["kek_salt"]);
+        let ctx = EpochContext {
+            header: &header,
+            epoch: t["epoch"].as_u64().expect("epoch"),
+            aead: Aead::Aes256GcmSiv,
+            hash: h,
+        };
+        let der = ctx
+            .key_kek_context(label.as_deref(), &kek_salt)
+            .expect("context");
+        assert_eq!(der, hex(&t["kek_context"]), "{h:?} context");
+        let kek = crypt::key_kek(h, &hex(&t["master_key"]), &kek_salt, &der).expect("kek");
+        assert_eq!(kek.bytes(), hex(&t["kek"]), "{h:?} KEK");
+        let ck = ContentKey::from_bytes(array32(&t["ck"]));
+        let wrapped = crypt::wrap_key(&kek, &ck).expect("wrap");
+        assert_eq!(wrapped.to_vec(), hex(&t["wrapped_key"]), "{h:?} wrap");
+    }
+}
+
+#[test]
 fn contexts_match_an_independent_der_encoder() {
     let v = vectors();
     for c in list(&v, "contexts") {

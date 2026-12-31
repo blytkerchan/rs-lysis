@@ -538,7 +538,7 @@ fn check_between(
 /// the append would do.
 fn append_open_error(e: Error) -> Error {
     match e {
-        Error::Usage(m) if m == PLAIN_WITH_PASSWORD => Error::Usage(
+        Error::Usage(m) if m == PLAIN_WITH_PASSWORD || m == PLAIN_WITH_KEY => Error::Usage(
             "an encrypted append to a plain archive would leave its earlier files in the clear"
                 .into(),
         ),
@@ -707,9 +707,20 @@ fn open_sealed_manifest(
     let (epoch, kvalue, (at, end)) = read_key_epoch(inner, &sealed, (header_end, offset), limits)?;
     let mut budget = PasswordBudget::new(dec.limits);
     let passwords: Vec<&[u8]> = dec.passwords.iter().map(|p| p.as_slice()).collect();
-    let opened = crate::crypt::open_epoch_with(header, &epoch, &passwords, dec.slot, &mut budget)?;
-    let (_, keys) =
-        opened.ok_or_else(|| Error::Usage("no password given opens this archive".into()))?;
+    let opened = crate::crypt::open_epoch_keyed(
+        header,
+        &epoch,
+        (&passwords, &dec.keys),
+        dec.slot,
+        &mut budget,
+    )?;
+    let (_, keys) = opened.ok_or_else(|| {
+        Error::Usage(if dec.keys.is_empty() {
+            "no password given opens this archive".into()
+        } else {
+            "no key or password given opens this archive".into()
+        })
+    })?;
     let hash = header_hash_or(&epoch, header)?;
     let header_hash = header_digest.check_plain("the header digest")?;
     let state = OpenState {
@@ -871,6 +882,9 @@ const ENCRYPTED_NEEDS_PASSWORD: &str = "this archive is encrypted: give its pass
 /// What opening a plain archive with a password says.
 const PLAIN_WITH_PASSWORD: &str = "this archive isn't encrypted, but a password was given for it";
 
+/// What opening a plain archive with a master key says.
+const PLAIN_WITH_KEY: &str = "this archive isn't encrypted, but a key was given for it";
+
 /// What a reader holds of an encrypted archive's one epoch.
 #[derive(Debug)]
 struct OpenState {
@@ -957,7 +971,7 @@ impl ReaderState {
         if mlen > most {
             return format_err("the manifest is too large");
         }
-        if kind == RecordKind::SealedManifest && dec.passwords.is_empty() {
+        if kind == RecordKind::SealedManifest && dec.passwords.is_empty() && dec.keys.is_empty() {
             return Err(Error::Usage(ENCRYPTED_NEEDS_PASSWORD.into()));
         }
         // A reader given a password never reads a plain archive in its
@@ -969,6 +983,9 @@ impl ReaderState {
         }
         if kind == RecordKind::Manifest && !dec.passwords.is_empty() {
             return Err(Error::Usage(PLAIN_WITH_PASSWORD.into()));
+        }
+        if kind == RecordKind::Manifest && !dec.keys.is_empty() {
+            return Err(Error::Usage(PLAIN_WITH_KEY.into()));
         }
         let mvalue = read_value(inner, mlen)?;
         if record_digest(hash, kind, &mvalue) != trailer.manifest_digest.bytes() {
@@ -1815,7 +1832,7 @@ impl WriterState {
             .iter()
             .map(crate::crypt::PasswordSpec::fresh)
             .collect::<Result<Vec<_>>>()?;
-        let epoch = crate::crypt::make_epoch(&ctx, &ck, &specs, &enc.limits)?;
+        let epoch = crate::crypt::make_epoch_with(&ctx, &ck, &specs, &enc.keys, &enc.limits)?;
         let keys = crate::crypt::epoch_keys_for(&ctx, &epoch, &ck)?;
         let rec = encode_record(RecordKind::KeyEpoch, &epoch)?;
         let offset = self.pos;
