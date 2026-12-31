@@ -5013,6 +5013,32 @@ mod tests {
     }
 
     #[test]
+    fn rename_and_remove_refuse_what_they_must() {
+        let mut w =
+            ContainerWriter::append(Cursor::new(sample(HashAlgorithm::Sha2_256))).expect("append");
+        let bad = |r: Result<()>| r.expect_err("refused").to_string();
+        assert!(bad(w.remove_tree("../x").map(|_| ())).contains("path"));
+        assert!(bad(w.remove_tree("c").map(|_| ())).contains("isn't in the archive"));
+        assert!(bad(w.rename("../a", "b").map(|_| ())).contains("path"));
+        assert!(bad(w.rename("a.txt", "").map(|_| ())).contains("path"));
+        assert!(bad(w.rename("a.txt", "a.txt").map(|_| ())).contains("into itself"));
+        assert!(bad(w.rename("a.txt", "a.txt/b").map(|_| ())).contains("into itself"));
+        assert!(bad(w.rename("nope", "b").map(|_| ())).contains("isn't in the archive"));
+        assert!(bad(w.rename("a.txt", "b.txt").map(|_| ())).contains("already exists"));
+        assert!(bad(w.rename("a.txt", "b.txt/x").map(|_| ())).contains("both a file"));
+        // A refused rename changed nothing.
+        let paths: Vec<&str> = w.paths().collect();
+        assert_eq!(paths, ["a.txt", "b.txt", "copy-of-b.txt"]);
+        assert_eq!(
+            w.rename("b.txt", "d/b.txt").expect("rename"),
+            [("b.txt".to_owned(), "d/b.txt".to_owned())]
+        );
+        assert_eq!(w.remove_tree("d").expect("remove"), ["d/b.txt"]);
+        let paths: Vec<&str> = w.paths().collect();
+        assert_eq!(paths, ["a.txt", "copy-of-b.txt"]);
+    }
+
+    #[test]
     fn an_older_delta_lists_only_blobs_before_it() {
         let mut bytes = sample(HashAlgorithm::Sha2_256);
         let mut w = ContainerWriter::append(Cursor::new(bytes)).expect("append");

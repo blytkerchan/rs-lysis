@@ -1024,6 +1024,43 @@ mod tests {
     }
 
     #[test]
+    fn extracting_under_another_name_checks_each_name() {
+        let bytes = archive(&[
+            ("in/a.txt", b"alpha", FileMeta::default()),
+            ("in/sub/b.txt", b"bravo", FileMeta::default()),
+        ]);
+        let out = tempfile::tempdir().expect("out");
+        let with = |renames: &[(&str, &str)]| ExtractOptions {
+            renames: renames
+                .iter()
+                .map(|(a, b)| ((*a).to_owned(), (*b).to_owned()))
+                .collect(),
+            ..ExtractOptions::default()
+        };
+        let err = |renames: &[(&str, &str)]| {
+            reader(bytes.clone())
+                .extract_to(out.path(), &with(renames))
+                .expect_err("refused")
+                .to_string()
+        };
+        assert!(err(&[("in/a.txt", "../x")]).contains("--as in/a.txt=../x"));
+        assert!(err(&[("in/nope", "x")]).contains("isn't in the archive"));
+        let e = err(&[("in", "x"), ("in/sub", "y")]);
+        assert!(e.contains("renamed both"), "{e}");
+        assert!(err(&[("in/a.txt", "in/sub/b.txt")]).contains("same file"));
+        assert_eq!(fs::read_dir(out.path()).expect("ls").count(), 0);
+        let r = reader(bytes)
+            .extract_to(out.path(), &with(&[("in/sub", "moved")]))
+            .expect("extract");
+        assert_eq!(r.files, 2);
+        assert_eq!(
+            fs::read(out.path().join("moved/b.txt")).expect("b"),
+            b"bravo"
+        );
+        assert_eq!(fs::read(out.path().join("in/a.txt")).expect("a"), b"alpha");
+    }
+
+    #[test]
     fn a_file_and_a_folder_of_one_name_are_refused() {
         // The writer refuses them, and so does opening an archive; extract
         // checks again, also for names that fold to one another.

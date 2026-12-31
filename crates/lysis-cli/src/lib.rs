@@ -740,10 +740,21 @@ fn append(
     // Collected before the archive is touched, so a bad path writes nothing.
     let found = match change {
         Change::Add { base, paths, .. } => {
-            let found = files::collect_in(base, paths).map_err(|e| match e {
+            let mut found = files::collect_in(base, paths).map_err(|e| match e {
                 lysis::Error::Usage(_) => usage(e),
                 _ => failed(e),
             })?;
+            // The archive never goes into itself.
+            if let Ok(me) = std::fs::canonicalize(archive) {
+                let (mine, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut found.files)
+                    .into_iter()
+                    .partition(|f| std::fs::canonicalize(&f.path).is_ok_and(|p| p == me));
+                found.files = rest;
+                found.skipped.extend(
+                    mine.into_iter()
+                        .map(|f| (f.path, "it is the archive itself".to_owned())),
+                );
+            }
             for (path, why) in &found.skipped {
                 writeln!(err, "lysis: skipped {}: {why}", path.display()).map_err(failed)?;
             }
@@ -1062,6 +1073,78 @@ mod tests {
             "xz",
         ]);
         v
+    }
+
+    #[test]
+    fn append_rename_and_remove_in_process() {
+        let (d, out) = tree();
+        let dir = p(d.path());
+        let arch = p(&out);
+        let ok = |args: &[&str]| {
+            let (code, o, e) = lysis(args);
+            assert_eq!(code, 0, "{args:?}: {o}{e}");
+            (o, e)
+        };
+        ok(&fast(&[
+            "create",
+            "--no-config",
+            "-C",
+            &dir,
+            "-o",
+            &arch,
+            "in",
+        ]));
+        fs::write(d.path().join("in/b.txt"), b"bee").expect("b");
+        fs::remove_file(d.path().join("in/empty")).expect("rm");
+        let (o, e) = ok(&fast(&[
+            "append",
+            "--no-config",
+            "--mirror",
+            "-C",
+            &dir,
+            &arch,
+            "in",
+        ]));
+        assert!(o.contains("1 removed"), "{o}");
+        assert!(e.contains("still in the archive file"), "{e}");
+        // A mirror of the whole folder, given as ".", also removes.
+        fs::remove_file(d.path().join("in/b.txt")).expect("rm");
+        let (o, e) = ok(&fast(&[
+            "append",
+            "--no-config",
+            "--mirror",
+            "-C",
+            &dir,
+            &arch,
+            ".",
+        ]));
+        assert!(o.contains("1 removed"), "{o}");
+        assert!(e.contains("it is the archive itself"), "{e}");
+        let (o, _) = ok(&["rename", "--no-config", &arch, "in", "out"]);
+        assert!(o.contains("renamed 1 file;"), "{o}");
+        let (o, _) = ok(&["list", "--no-config", &arch]);
+        assert!(o.starts_with("out/a.txt\t"), "{o}");
+        // A failed append leaves the archive as it was.
+        let before = fs::read(&out).expect("read");
+        let (code, _, e) = lysis(&["remove", "--no-config", &arch, "out/a.txt", "nothing"]);
+        assert_eq!(code, FAILED, "{e}");
+        assert!(e.contains("isn't in the archive"), "{e}");
+        assert_eq!(fs::read(&out).expect("read"), before);
+        let (o, _) = ok(&["remove", "--no-config", &arch, "out/"]);
+        assert!(o.contains("removed 1 file;"), "{o}");
+        // --as wants OLD=NEW.
+        for bad in ["x", "=y", "x="] {
+            let (code, _, e) = lysis(&["extract", "--no-config", &arch, "--as", bad]);
+            assert_eq!(code, USAGE, "{bad}: {e}");
+            assert!(e.contains("OLD=NEW"), "{e}");
+        }
+        // Appending to a file that isn't there, or with a path outside the
+        // folder, writes nothing.
+        let (code, _, e) = lysis(&["append", "--no-config", "nowhere.lys", "-C", &dir, "in"]);
+        assert_eq!(code, FAILED, "{e}");
+        let (code, _, e) = lysis(&["append", "--no-config", &arch, "-C", &dir, "../x"]);
+        assert_eq!(code, USAGE, "{e}");
+        assert_eq!(plural(2), "s");
     }
 
     #[test]
