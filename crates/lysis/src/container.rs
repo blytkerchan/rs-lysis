@@ -2538,14 +2538,14 @@ impl<F: Read + Write + Seek> ContainerWriter<F> {
     }
 
     /// Open an archive to add to it as [`Self::append`] does, opening an
-    /// encrypted one with one of `dec`'s passwords. The append goes on in
+    /// encrypted one with one of `dec`'s passwords or keys. The append goes on in
     /// the archive's epoch: its blobs and its manifest are sealed under the
     /// same keys, and its digests keyed the same way.
     ///
     /// # Errors
     /// As [`Self::append`] and [`ContainerReader::open_decrypting`];
-    /// [`Error::Usage`] when `dec` holds a password and the archive is
-    /// plain, since the append would leave the earlier files in the clear.
+    /// [`Error::Usage`] when `dec` holds a password or a key and the
+    /// archive is plain, since the append would leave the earlier files in the clear.
     pub fn append_decrypting(mut file: F, dec: &Decryption) -> Result<Self> {
         let mut reader = ReaderState::open(&mut file, &ReaderLimits::default(), dec)
             .map_err(append_open_error)?;

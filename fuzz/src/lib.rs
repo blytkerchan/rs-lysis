@@ -175,9 +175,21 @@ pub fn password_slots(data: &[u8]) {
     use lysis::crypt::{Aead, OpenReader, RecordKey, SealWriter};
     if let Ok(e) = KeyEpoch::from_der(data) {
         assert_eq!(e.to_der().expect("re-encode epoch"), data, "key epoch");
-        let mut budget = lysis::crypt::PasswordBudget::new(password_limits());
-        // The seeds' master key goes first, as a reader's keys do.
+        // The seeds' master key alone: key slots cost no Argon2id, so
+        // nothing is charged, whatever the password slots claim.
         let key = lysis::crypt::KeySpec::new(FUZZ_MASTER_KEY, None).expect("a 32-octet key");
+        let mut budget = lysis::crypt::PasswordBudget::new(password_limits());
+        let by_key = lysis::crypt::open_epoch_keyed(
+            fuzz_header(),
+            &e,
+            (&[], std::slice::from_ref(&key)),
+            None,
+            &mut budget,
+        );
+        assert_eq!(budget.spent(), 0, "a key alone charges nothing");
+        let by_key = matches!(by_key, Ok(Some(_)));
+        // The key with a password: the key goes first, as a reader's keys do.
+        let mut budget = lysis::crypt::PasswordBudget::new(password_limits());
         let opened = lysis::crypt::open_epoch_keyed(
             fuzz_header(),
             &e,
@@ -185,7 +197,13 @@ pub fn password_slots(data: &[u8]) {
             None,
             &mut budget,
         );
-        if opened.is_ok() {
+        if by_key {
+            assert!(
+                matches!(opened, Ok(Some(_))),
+                "the key opens it with a password too"
+            );
+            assert_eq!(budget.spent(), 0, "the key opened it before any charge");
+        } else if opened.is_ok() {
             // Every Argon2id slot was charged, whichever opened, counted here
             // from the slots themselves.
             let cost: u64 = e
@@ -1147,7 +1165,10 @@ mod tests {
         )
         .expect("add");
         let (out, _) = w.finish().expect("finish");
-        let path = format!("{}/seeds/encrypted/master-key.lys", env!("CARGO_MANIFEST_DIR"));
+        let path = format!(
+            "{}/seeds/encrypted/master-key.lys",
+            env!("CARGO_MANIFEST_DIR")
+        );
         std::fs::write(path, out.into_inner()).expect("write seed");
     }
 

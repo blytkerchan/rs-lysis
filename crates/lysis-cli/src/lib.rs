@@ -468,7 +468,8 @@ fn open(
         // any other problem.
         match lysis::container::slot_costs(&mut file, &s.limits(), dec.slot) {
             // Slots the limits refuse aren't tried, so the open says why.
-            Ok(Some(costs)) if crypt::within(&costs, &dec.limits) => {
+            // A master key slot costs nothing and lists no cost.
+            Ok(Some(costs)) if !costs.is_empty() && crypt::within(&costs, &dec.limits) => {
                 writeln!(err, "lysis: note: {}", crypt::memory_note(&costs, dec.slot))
                     .map_err(failed)?;
             }

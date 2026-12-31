@@ -336,6 +336,8 @@ pub struct ArchiveWriter<F: Read + Write + Seek> {
     inner: ContainerWriter<F>,
     core: WriterCore,
     start: u64,
+    /// What `finish` reads the archive back with.
+    read_back: Decryption,
 }
 
 /// What the writer's logic needs from the container writer. The logic takes
@@ -544,10 +546,23 @@ impl<F: Read + Write + Seek> ArchiveWriter<F> {
             None => ContainerWriter::create(file, &header)?,
         };
         let core = WriterCore::new(opts, Sink::keyed(&inner), Sink::gear(&inner)?);
+        // Every password and key has a slot in a new archive, so one is
+        // enough to read it back: a key costs no Argon2id, so it goes first.
+        let read_back = encryption.map_or_else(Decryption::default, |e| {
+            let mut d = e.decryption();
+            if d.keys.is_empty() {
+                d.passwords.truncate(1);
+            } else {
+                d.keys.truncate(1);
+                d.passwords.clear();
+            }
+            d
+        });
         Ok(Self {
             inner,
             core,
             start: 0,
+            read_back,
         })
     }
 
@@ -567,8 +582,14 @@ impl<F: Read + Write + Seek> ArchiveWriter<F> {
     pub fn append(mut file: F, mut opts: Options) -> Result<Self> {
         opts.check()?;
         let start = file.seek(SeekFrom::End(0))?;
+        // An append goes on in the archive's own epoch, whose slots any of
+        // the passwords or keys may open, so it reads back with all of them.
+        let read_back = opts
+            .encryption
+            .as_ref()
+            .map_or_else(Decryption::default, Encryption::decryption);
         let inner = match &opts.encryption {
-            Some(e) => ContainerWriter::append_decrypting(file, &e.decryption())?,
+            Some(_) => ContainerWriter::append_decrypting(file, &read_back)?,
             None => ContainerWriter::append(file)?,
         };
         let gear = Sink::gear(&inner)?;
@@ -576,7 +597,12 @@ impl<F: Read + Write + Seek> ArchiveWriter<F> {
         let keyed = Sink::keyed(&inner);
         let mut core = WriterCore::new(opts, keyed, gear);
         core.report.chunk_sizes = used;
-        Ok(Self { inner, core, start })
+        Ok(Self {
+            inner,
+            core,
+            start,
+            read_back,
+        })
     }
 
     /// Add the file at `source` under `path`. The file is read once to hash
@@ -621,7 +647,12 @@ impl<F: Read + Write + Seek> ArchiveWriter<F> {
     /// were written, the error holds the file and the offset to cut it back
     /// to.
     pub fn finish(self) -> std::result::Result<(F, Report), FinishError<F>> {
-        let Self { inner, core, start } = self;
+        let Self {
+            inner,
+            core,
+            start,
+            read_back: dec,
+        } = self;
         let WriterCore {
             mut report,
             written,
@@ -637,21 +668,6 @@ impl<F: Read + Write + Seek> ArchiveWriter<F> {
         let check = (|| {
             file.seek(SeekFrom::Start(0))?;
             let limits = ReaderLimits::default();
-            let dec = opts
-                .encryption
-                .as_ref()
-                .map_or_else(Decryption::default, |e| {
-                    // One password or key is enough to read back: a key
-                    // costs no Argon2id, so it goes first.
-                    let mut d = e.decryption();
-                    if d.keys.is_empty() {
-                        d.passwords.truncate(1);
-                    } else {
-                        d.keys.truncate(1);
-                        d.passwords.clear();
-                    }
-                    d
-                });
             let mut src = ContainerReader::open_decrypting(&mut file, &limits, &dec)?;
             for d in &written {
                 let plugins = plugins
@@ -3178,6 +3194,66 @@ mod tests {
             ArchiveReader::open_with(file, ReaderLimits::default(), &Decryption::new(&[b"pw"]))
                 .expect("open");
         assert_eq!(r.verify().expect("verify").manifests, 2);
+    }
+
+    #[test]
+    fn an_append_reads_back_with_whichever_key_or_password_opened_it() {
+        use crate::crypt::{Argon2Profile, KeySpec, PasswordSpec};
+        let k1 = KeySpec::new(&[1; 32], None).expect("key");
+        let kx = KeySpec::new(&[2; 32], None).expect("key");
+        let pw = || PasswordSpec::with_profile(b"pw", Argon2Profile::Owasp12Mib).expect("spec");
+        let made = |enc: Encryption| {
+            let opts = Options {
+                encryption: Some(enc),
+                ..Options::default()
+            };
+            let w = ArchiveWriter::create(Cursor::new(Vec::new()), opts).expect("create");
+            w.finish().expect("finish").0
+        };
+        let appended = |file, enc: Encryption| {
+            let opts = Options {
+                encryption: Some(enc),
+                ..Options::default()
+            };
+            let mut w = ArchiveWriter::append(file, opts).expect("append");
+            w.add_reader("a", &mut &b"alpha"[..], FileMeta::default())
+                .expect("add");
+            w.finish().map(|(f, _)| f).map_err(|e| e.error)
+        };
+        let keyed = made(Encryption::with_keys(vec![k1.clone()]));
+        let labelled = KeySpec::new(&[1; 32], Some(b"other")).expect("key");
+        appended(
+            keyed.clone(),
+            Encryption::with_keys(vec![kx.clone(), k1.clone()]),
+        )
+        .expect("the second key opened it");
+        appended(keyed, Encryption::with_keys(vec![labelled, k1.clone()]))
+            .expect("the unlabelled key opened it");
+        let protected = made(Encryption::new(vec![pw()]));
+        let file = appended(
+            protected,
+            Encryption {
+                keys: vec![kx],
+                ..Encryption::new(vec![pw()])
+            },
+        )
+        .expect("the password opened it");
+        let mut r =
+            ArchiveReader::open_with(file, ReaderLimits::default(), &Decryption::new(&[b"pw"]))
+                .expect("open");
+        assert_eq!(r.verify().expect("verify").manifests, 2);
+        // A key never appends to a plain archive.
+        let plain = ArchiveWriter::create(Cursor::new(Vec::new()), Options::default())
+            .expect("create")
+            .finish()
+            .expect("finish")
+            .0;
+        let opts = Options {
+            encryption: Some(Encryption::with_keys(vec![k1])),
+            ..Options::default()
+        };
+        let e = ArchiveWriter::append(plain, opts).expect_err("plain");
+        assert!(e.to_string().contains("plain archive"), "{e}");
     }
 
     #[test]
