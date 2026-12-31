@@ -751,6 +751,10 @@ impl Settings {
                 .limits()
                 .max_plugin_stream
                 .min(limits::MAX_PLUGIN_STREAM.default),
+            max_link_hops: self
+                .limits()
+                .max_link_hops
+                .min(limits::MAX_LINK_HOPS.default),
             chunking: self.chunking.options(),
             encryption: None,
         }

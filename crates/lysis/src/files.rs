@@ -510,39 +510,81 @@ fn folder_destination(dir: &Path, path: &str, windows: bool) -> Result<()> {
 }
 
 /// For each link of `links`, at its destination, whether it leads to a
-/// folder; `paths` are every destination of the extract. A link that
-/// leads outside the extract's root, or through too many links, refuses
-/// the whole extract.
-fn link_kinds(links: &[(LinkEntry, String)], paths: &[&str], max_hops: u64) -> Result<Vec<bool>> {
-    let placed: std::collections::BTreeMap<String, LinkEntry> = links
+/// folder; `files` and `folders` are the extract's other destinations, and
+/// `dir` the folder it extracts to. A link that leads outside the extract's
+/// root, through too many links, or past the paths the extract makes
+/// through a link already on disk, refuses the whole extract; so does, when
+/// `windows`, a target with a name Windows reads as a device.
+fn link_kinds(
+    dir: &Path,
+    links: &[(LinkEntry, String)],
+    files: &[&str],
+    folders: &[&str],
+    max_hops: u64,
+    windows: bool,
+) -> Result<Vec<bool>> {
+    let placed: Vec<LinkEntry> = links
         .iter()
-        .map(|(l, to)| {
-            (
-                to.clone(),
-                LinkEntry {
-                    path: to.clone(),
-                    ..l.clone()
-                },
-            )
+        .map(|(l, to)| LinkEntry {
+            path: to.clone(),
+            ..l.clone()
         })
         .collect();
-    let mut sorted: Vec<&str> = paths.to_vec();
-    sorted.sort_unstable();
-    let is_folder = |to: &str| {
-        let under = format!("{to}/");
-        to.is_empty()
-            || sorted
-                .get(sorted.partition_point(|p| *p < under.as_str()))
-                .is_some_and(|p| p.starts_with(&under))
-    };
-    let mut r = crate::links::Resolver::new(&placed, max_hops);
-    links
+    if windows
+        && let Some(l) = placed.iter().find(|l| {
+            l.target
+                .split('/')
+                .filter(|c| !matches!(*c, "." | ".."))
+                .any(windows_refuses)
+        })
+    {
+        return Err(Error::Usage(format!(
+            "the link {:?} can't be made here: Windows doesn't allow a name in its target {:?}",
+            l.path, l.target
+        )));
+    }
+    let tree = crate::links::PathTree::new(&placed, files.iter().copied(), folders.iter().copied());
+    let mut r = crate::links::Resolver::new(&tree, max_hops);
+    placed
         .iter()
-        .map(|(_, to)| match r.resolve(to) {
-            Ok(at) => Ok(is_folder(&at)),
-            Err(e) => Err(Error::Usage(e.describe(to, max_hops))),
+        .map(|l| {
+            let at = r
+                .resolve(&l.path)
+                .map_err(|e| Error::Usage(e.describe(&l.path, max_hops)))?;
+            if tree.dangles(&at) {
+                through_disk(dir, &l.path, &tree.held_path(&at), tree.beyond_names(&at))?;
+            }
+            Ok(tree.is_folder(&at))
         })
         .collect()
+}
+
+/// Refuse the link at `path` when the names past what the extract makes,
+/// from `held` below `dir`, go through a link already on disk: it isn't
+/// the archive's, so it may lead anywhere. A name that isn't there, or a
+/// file, ends the walk.
+fn through_disk<'a>(
+    dir: &Path,
+    path: &str,
+    held: &str,
+    names: impl Iterator<Item = &'a str>,
+) -> Result<()> {
+    let mut at = dir.to_owned();
+    at.extend(held.split('/').filter(|c| !c.is_empty()));
+    for name in names {
+        at.push(name);
+        match fs::symlink_metadata(&at) {
+            Ok(m) if m.file_type().is_symlink() => {
+                return Err(Error::Usage(format!(
+                    "the link {path:?} leads through {}, a link the archive doesn't hold",
+                    at.display()
+                )));
+            }
+            Ok(m) if m.is_dir() => {}
+            _ => break,
+        }
+    }
+    Ok(())
 }
 
 /// What [`Staging::link`] makes.
@@ -571,6 +613,8 @@ trait Staging {
     fn folder(&mut self, dirs: &[&str]) -> Result<Option<fs::File>>;
     /// Move the temp file in `slot` to `name` in its folder.
     fn commit(&mut self, slot: usize, name: &str, overwrite: bool) -> Result<()>;
+    /// Refuse, before anything is written, when links can't be made here.
+    fn can_link(&mut self) -> Result<()>;
     /// Make the symbolic link `name` in the folder `dirs` (made as needed,
     /// never through a link).
     fn link(&mut self, dirs: &[&str], name: &str, link: &LinkToMake<'_>) -> Result<()>;
@@ -625,7 +669,16 @@ fn extract_to(
     collisions(&paths, cfg!(any(windows, target_os = "macos")))?;
     // The archive may be hostile, and a rename moves a link but not its
     // target text: each link must still lead inside, as it lands.
-    let placed = link_kinds(&links, &paths, reader.max_link_hops())?;
+    let file_paths: Vec<&str> = entries.iter().map(|(_, to)| to.as_str()).collect();
+    let folder_paths: Vec<&str> = folders.iter().map(|(_, to)| to.as_str()).collect();
+    let placed = link_kinds(
+        dir,
+        &links,
+        &file_paths,
+        &folder_paths,
+        reader.max_link_hops(),
+        cfg!(windows),
+    )?;
     for (_, p) in &entries {
         destination(dir, p, opts.overwrite, cfg!(windows))?;
     }
@@ -634,6 +687,9 @@ fn extract_to(
     }
     for (_, p) in &links {
         destination(dir, p, opts.overwrite, cfg!(windows))?;
+    }
+    if !links.is_empty() {
+        place.can_link()?;
     }
     let result = stage_and_commit(reader, place, &entries, &folders, opts.overwrite).and_then(
         |mut report| {
@@ -870,37 +926,29 @@ mod imp {
             })
         }
 
+        fn can_link(&mut self) -> Result<()> {
+            Ok(())
+        }
+
         fn link(&mut self, dirs: &[&str], name: &str, link: &LinkToMake<'_>) -> Result<()> {
             let at = self.descend(dirs, true)?;
             let mut shown = dirs.to_vec();
             shown.push(name);
-            if link.overwrite {
-                // Made beside it, then moved over it: a rename replaces
-                // the name itself, link or file, and refuses a folder.
-                let temp = loop {
-                    let temp = temp_name();
-                    match symlinkat(link.target, &at, temp.as_str()) {
-                        Ok(()) => break temp,
-                        Err(Errno::EXIST) => {}
-                        Err(e) => return Err(io(e)),
-                    }
-                };
-                renameat(&at, temp.as_str(), &at, name).map_err(|e| {
-                    let _ = unlinkat(&at, temp.as_str(), AtFlags::empty());
-                    Error::Usage(format!("{}: {}", self.shown(&shown), io(e)))
-                })?;
-            } else {
-                symlinkat(link.target, &at, name).map_err(|e| {
-                    if e == Errno::EXIST {
-                        Error::Usage(format!(
-                            "{} already exists (--overwrite replaces it)",
-                            self.shown(&shown)
-                        ))
-                    } else {
-                        io(e)
-                    }
-                })?;
-            }
+            // Made under a name of its own, its time set there, then moved
+            // into place: a rename replaces the name itself, link or file,
+            // and refuses a folder; without --overwrite it replaces nothing.
+            let temp = loop {
+                let temp = temp_name();
+                match symlinkat(link.target, &at, temp.as_str()) {
+                    Ok(()) => break temp,
+                    Err(Errno::EXIST) => {}
+                    Err(e) => return Err(io(e)),
+                }
+            };
+            let undo = |e: Error| {
+                let _ = unlinkat(&at, temp.as_str(), AtFlags::empty());
+                e
+            };
             if let Some(t) = link.modified {
                 let since = t.duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
                 let when = Timespec {
@@ -911,9 +959,24 @@ mod imp {
                     last_access: when,
                     last_modification: when,
                 };
-                utimensat(&at, name, &times, AtFlags::SYMLINK_NOFOLLOW).map_err(io)?;
+                utimensat(&at, temp.as_str(), &times, AtFlags::SYMLINK_NOFOLLOW)
+                    .map_err(|e| undo(io(e)))?;
             }
-            Ok(())
+            let moved = if link.overwrite {
+                renameat(&at, temp.as_str(), &at, name)
+            } else {
+                rename_noreplace(&at, &temp, name)
+            };
+            moved.map_err(|e| {
+                undo(if e == Errno::EXIST {
+                    Error::Usage(format!(
+                        "{} already exists (--overwrite replaces it)",
+                        self.shown(&shown)
+                    ))
+                } else {
+                    Error::Usage(format!("{}: {}", self.shown(&shown), io(e)))
+                })
+            })
         }
 
         fn abandon(&mut self) {
@@ -1054,6 +1117,20 @@ mod imp {
                     Error::Io(e.error)
                 }
             })
+        }
+
+        fn can_link(&mut self) -> Result<()> {
+            // Windows may refuse every link, and links are made after the
+            // files: try one first, so a refusal leaves nothing behind.
+            let probe = self.root.join(temp_name());
+            std::os::windows::fs::symlink_file("lysis-probe", &probe).map_err(|e| {
+                Error::Usage(format!(
+                    "{}: links can't be made here: {e} (Windows may need Developer Mode for them; --links skip extracts the rest)",
+                    self.root.display()
+                ))
+            })?;
+            fs::remove_file(&probe)?;
+            Ok(())
         }
 
         fn link(&mut self, dirs: &[&str], name: &str, link: &LinkToMake<'_>) -> Result<()> {
@@ -1896,10 +1973,48 @@ mod tests {
                 p.to_owned(),
             )
         };
-        let links = [l("a", "d"), l("b", "d/f"), l("c", "."), l("e", "nothing")];
-        let kinds = link_kinds(&links, &["d/f", "a", "b", "c", "e"], 40).expect("kinds");
-        assert_eq!(kinds, [true, false, true, false]);
-        let e = link_kinds(&[l("x", "x")], &["x"], 40).expect_err("loop");
+        let dir = tempfile::tempdir().expect("dir");
+        let links = [
+            l("a", "d"),
+            l("b", "d/f"),
+            l("c", "."),
+            l("e", "nothing"),
+            l("g", "k"),
+        ];
+        let kinds = link_kinds(dir.path(), &links, &["d/f"], &["k"], 40, false).expect("kinds");
+        assert_eq!(kinds, [true, false, true, false, true]);
+        let e = link_kinds(dir.path(), &[l("w", "aux/x")], &[], &[], 40, true).expect_err("device");
+        assert!(e.to_string().contains("Windows doesn't allow"), "{e}");
+        link_kinds(dir.path(), &[l("w", "../w2")], &[], &[], 40, true).expect_err("out");
+        let e = link_kinds(dir.path(), &[l("x", "x")], &[], &[], 40, false).expect_err("loop");
         assert!(e.to_string().contains("more than 40 links"), "{e}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_already_on_disk_past_the_extract_refuses_it() {
+        let dir = tempfile::tempdir().expect("dir");
+        std::fs::create_dir_all(dir.path().join("p/q")).expect("mkdir");
+        std::fs::write(dir.path().join("p/f"), "f").expect("file");
+        std::os::unix::fs::symlink("../..", dir.path().join("p/q/up")).expect("link");
+        let l = |p: &str, t: &str| {
+            (
+                LinkEntry {
+                    path: p.into(),
+                    target: t.into(),
+                    modified: None,
+                },
+                p.to_owned(),
+            )
+        };
+        let e = link_kinds(dir.path(), &[l("x", "p/q/up/y")], &[], &[], 40, false)
+            .expect_err("through a link on disk");
+        assert!(
+            e.to_string().contains("a link the archive doesn't hold"),
+            "{e}"
+        );
+        // A folder, a file and a name that isn't there are fine.
+        link_kinds(dir.path(), &[l("x", "p/q/z/y")], &[], &[], 40, false).expect("not there");
+        link_kinds(dir.path(), &[l("x", "p/f/y")], &[], &[], 40, false).expect("a file");
     }
 }

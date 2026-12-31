@@ -19,7 +19,7 @@ use crate::format::{
 };
 use crate::hash::Digester;
 use crate::hash::HashAlgorithm;
-use crate::links::{LinkProblem, Resolver};
+use crate::links::{LinkProblem, PathTree, Resolver};
 
 use crate::limits::{self, ReaderLimits};
 
@@ -567,9 +567,9 @@ fn ancestors(path: &str) -> impl Iterator<Item = &str> {
 
 /// Refuse `links` when any of them doesn't resolve inside the archive, as a
 /// writer must before it writes them.
-fn check_links(links: &BTreeMap<String, LinkEntry>) -> Result<()> {
-    let max = crate::limits::MAX_LINK_HOPS.default;
-    match Resolver::new(links, max).first_problem() {
+fn check_links(links: &BTreeMap<String, LinkEntry>, max: u64) -> Result<()> {
+    let tree = PathTree::new(links.values(), [], []);
+    match Resolver::new(&tree, max).first_problem() {
         Some((p, e)) => Err(Error::Usage(e.describe(&p, max))),
         None => Ok(()),
     }
@@ -1505,11 +1505,10 @@ impl ReaderState {
             ));
         }
         self.chain_table = crate::steps::join_tables(tables, self.max_plugin_steps)?;
-        // Links are checked on the whole tree: removing one can change
-        // where another leads.
-        if let Some((p, e)) =
-            crate::links::Resolver::new(&tree.links, self.max_link_hops).first_problem()
-        {
+        // Links are checked once the whole chain is applied: a later delta
+        // can rename one, or give another its way.
+        let paths = PathTree::new(tree.links.values(), [], []);
+        if let Some((p, e)) = Resolver::new(&paths, self.max_link_hops).first_problem() {
             return format_err(e.describe(&p, self.max_link_hops));
         }
         self.manifest = tree.manifest(&self.newest);
@@ -2239,6 +2238,9 @@ struct WriterState {
     files: BTreeMap<String, FileEntry>,
     folders: BTreeMap<String, FolderEntry>,
     links: BTreeMap<String, LinkEntry>,
+    /// The most links a link may go through; see
+    /// [`ContainerWriter::set_max_link_hops`].
+    max_link_hops: u64,
     /// Set while a record is half written; a failure leaves it set.
     failed: bool,
     /// Largest manifest record this writer produces.
@@ -2338,6 +2340,7 @@ impl WriterState {
             files: BTreeMap::new(),
             folders: BTreeMap::new(),
             links: BTreeMap::new(),
+            max_link_hops: crate::limits::MAX_LINK_HOPS.default,
             failed: false,
             max_manifest: MAX_MANIFEST_RECORD,
             prior: None,
@@ -2768,14 +2771,12 @@ impl WriterState {
 
     fn remove(&mut self, path: &str) -> Result<()> {
         self.usable()?;
-        if self.links.contains_key(path) {
-            let mut links = self.links.clone();
-            links.remove(path);
-            check_links(&links)?;
-            self.links = links;
-            return Ok(());
-        }
-        if self.files.remove(path).is_none() && self.folders.remove(path).is_none() {
+        // Taking a link away never makes another lead out: a target only
+        // climbs before its first name, so it dangles at worst.
+        if self.links.remove(path).is_none()
+            && self.files.remove(path).is_none()
+            && self.folders.remove(path).is_none()
+        {
             return Err(Error::Usage(format!("{path:?} isn't in the archive")));
         }
         Ok(())
@@ -2790,14 +2791,8 @@ impl WriterState {
         if files.is_empty() && folders.is_empty() && links.is_empty() {
             return Err(Error::Usage(format!("{path:?} isn't in the archive")));
         }
-        // Where the other links lead may hang on the ones going.
-        if !links.is_empty() {
-            let mut left = self.links.clone();
-            for p in &links {
-                left.remove(p);
-            }
-            check_links(&left)?;
-            self.links = left;
+        for p in &links {
+            self.links.remove(p);
         }
         for p in &files {
             self.files.remove(p);
@@ -2900,7 +2895,7 @@ impl WriterState {
                 return Err(Error::Usage(format!("the archive would have {e}")));
             }
         }
-        check_links(&links)?;
+        check_links(&links, self.max_link_hops)?;
         let all: Vec<&str> = files
             .keys()
             .chain(folders.keys())
@@ -2918,45 +2913,35 @@ impl WriterState {
         self.folders.contains_key(path)
     }
 
-    /// Take away every link that doesn't resolve inside the archive, and
-    /// then those that no longer do once they are gone; gives each with
-    /// its problem, in the order taken.
+    /// Take away every link that doesn't resolve inside the archive; gives
+    /// each with its problem, in path order. A link that went through one
+    /// of them has the same problem, so none is left that leads out.
     fn drop_bad_links(&mut self) -> Vec<(String, LinkProblem)> {
-        let mut dropped = Vec::new();
-        loop {
-            let bad = self.link_problems();
-            if bad.is_empty() {
-                return dropped;
-            }
-            for (p, _) in &bad {
-                self.links.remove(p);
-            }
-            dropped.extend(bad);
+        let bad = self.link_problems();
+        for (p, _) in &bad {
+            self.links.remove(p);
         }
+        bad
     }
 
     /// Each link that doesn't resolve inside the archive as it stands,
     /// with its problem, in path order.
     fn link_problems(&self) -> Vec<(String, LinkProblem)> {
-        let mut r = Resolver::new(&self.links, crate::limits::MAX_LINK_HOPS.default);
-        self.links
-            .keys()
-            .filter_map(|p| r.resolve(p).err().map(|e| (p.clone(), e)))
-            .collect()
+        let tree = PathTree::new(self.links.values(), [], []);
+        Resolver::new(&tree, self.max_link_hops).problems()
     }
 
     /// The links that resolve inside the archive but to nothing it holds.
     fn dangling_links(&self) -> Vec<String> {
-        let mut r = Resolver::new(&self.links, crate::limits::MAX_LINK_HOPS.default);
-        let held = |to: &str| {
-            to.is_empty()
-                || !tree_at(&self.files, to).is_empty()
-                || !tree_at(&self.folders, to).is_empty()
-                || !tree_at(&self.links, to).is_empty()
-        };
+        let tree = PathTree::new(
+            self.links.values(),
+            self.files.keys().map(String::as_str),
+            self.folders.keys().map(String::as_str),
+        );
+        let mut r = Resolver::new(&tree, self.max_link_hops);
         self.links
             .keys()
-            .filter(|p| r.resolve(p).is_ok_and(|to| !held(&to)))
+            .filter(|p| r.resolve(p).is_ok_and(|to| tree.dangles(&to)))
             .cloned()
             .collect()
     }
@@ -2983,7 +2968,7 @@ impl WriterState {
             ));
         }
         // No link the archive holds may lead out of it.
-        check_links(&self.links)?;
+        check_links(&self.links, self.max_link_hops)?;
         // A delta: only what changed since the tree before this append.
         let (blobs, contents, files, folders, links, removed, total) = match &self.base {
             None => (
@@ -3187,6 +3172,7 @@ impl WriterState {
             files: m.files.into_iter().map(|f| (f.path.clone(), f)).collect(),
             folders,
             links,
+            max_link_hops: reader.max_link_hops,
             failed: false,
             max_manifest: MAX_MANIFEST_RECORD,
             prior: Some(Box::new(reader)),
@@ -3458,8 +3444,9 @@ impl<W: Write + Seek> ContainerWriter<W> {
         self.state.add_file(entry)
     }
 
-    /// Take the file or empty folder at `path` away: an append's delta lists
-    /// it in `removed`, unless the same append adds it back.
+    /// Take the file, empty folder or link at `path` away: an append's delta
+    /// lists it in `removed`, unless the same append adds it back. A link
+    /// that went through a link taken away is left dangling.
     ///
     /// # Errors
     /// [`Error::Usage`] when nothing has that path, or the writer failed.
@@ -3530,11 +3517,18 @@ impl<W: Write + Seek> ContainerWriter<W> {
         self.state.dangling_links()
     }
 
-    /// Take away every link that doesn't resolve inside the archive, and
-    /// then those that no longer do once they are gone, so that
-    /// [`Self::finish`] can write the rest; gives each with its problem.
+    /// Take away every link that doesn't resolve inside the archive, so
+    /// that [`Self::finish`] can write the rest; gives each with its
+    /// problem.
     pub fn drop_bad_links(&mut self) -> Vec<(String, LinkProblem)> {
         self.state.drop_bad_links()
+    }
+
+    /// Set the most links a link may go through on the way to its target:
+    /// the reader's `max-link-hops` for an append, its default for a new
+    /// archive, until set.
+    pub const fn set_max_link_hops(&mut self, max: u64) {
+        self.state.max_link_hops = max;
     }
 
     /// Rename the file at `old`, or the folder `old` with every file under
@@ -5679,33 +5673,34 @@ mod tests {
         // Dangling, and leading out.
         w.add_link(link("none", "nothing/here")).expect("dangling");
         assert_eq!(w.dangling_links(), ["none"]);
-        w.add_link(link("out", "d/l/../../..")).expect("out");
-        w.add_link(link("via", "out/x")).expect("via");
+        assert!(bad(w.add_link(link("late", "d/l/.."))).contains("'..' after a name"));
+        w.add_link(link("d/out", "../..")).expect("out");
+        w.add_link(link("via", "d/out/x")).expect("via");
         assert_eq!(
             w.link_problems(),
             [
-                ("out".to_owned(), LinkProblem::Outside),
+                ("d/out".to_owned(), LinkProblem::Outside),
                 ("via".to_owned(), LinkProblem::Outside)
             ]
         );
         let paths: Vec<&str> = w.paths().collect();
         assert!(
-            paths.contains(&"out") && paths.contains(&"d/l"),
+            paths.contains(&"d/out") && paths.contains(&"d/l"),
             "{paths:?}"
         );
         let dropped = w.drop_bad_links();
         assert_eq!(dropped.len(), 2, "{dropped:?}");
         assert!(w.link_problems().is_empty());
-        // A removal or a rename that makes a link lead out is refused,
-        // and changes nothing.
+        // A rename that makes a link lead out is refused, and changes
+        // nothing; a removal leaves the links through it dangling.
         w.add_link(link("s", "e/f")).expect("s");
-        w.add_link(link("up", "s/../../x")).expect("up");
+        w.add_link(link("up", "s/l")).expect("up");
         assert!(w.link_problems().is_empty());
-        assert!(bad(w.remove("s")).contains("outside the archive"));
-        assert!(bad(w.remove_tree("s").map(drop)).contains("outside the archive"));
         assert!(bad(w.rename("d/l", "l").map(drop)).contains("outside the archive"));
-        w.remove("up").expect("up");
-        w.remove_tree("s").expect("s");
+        w.remove("s").expect("s");
+        assert!(w.link_problems().is_empty());
+        assert!(w.dangling_links().contains(&"up".to_owned()));
+        w.remove_tree("up").expect("up");
         assert!(bad(w.rename("e", "d/l/e").map(drop)).contains("under the link"));
         assert!(bad(w.rename("none", "d").map(drop)).contains("already exists"));
         assert_eq!(
