@@ -333,6 +333,17 @@ impl<F: std::fmt::Debug> std::error::Error for FinishError<F> {
 /// What a new archive is read back with: every password and key has a
 /// slot in it, so one is enough, and a key goes first since it costs no
 /// Argon2id.
+/// An append given how to open the archive takes no encryption options;
+/// out of the generic writer, so it is one function for every file type.
+fn check_decrypting_options(opts: &Options) -> Result<()> {
+    if opts.encryption.is_some() {
+        return Err(Error::Usage(
+            "an append that is given how to open the archive takes no encryption options".into(),
+        ));
+    }
+    opts.check()
+}
+
 fn new_archive_read_back(encryption: Option<&Encryption>) -> Decryption {
     encryption.map_or_else(Decryption::default, |e| {
         let mut d = e.decryption();
@@ -613,13 +624,7 @@ impl<F: Read + Write + Seek> ArchiveWriter<F> {
     /// As [`Self::append`]; [`Error::Usage`] when `opts.encryption` is set,
     /// since `dec` says how the archive opens.
     pub fn append_decrypting(mut file: F, mut opts: Options, dec: Decryption) -> Result<Self> {
-        if opts.encryption.is_some() {
-            return Err(Error::Usage(
-                "an append that is given how to open the archive takes no encryption options"
-                    .into(),
-            ));
-        }
-        opts.check()?;
+        check_decrypting_options(&opts)?;
         let start = file.seek(SeekFrom::End(0))?;
         let read_back = dec;
         let inner = ContainerWriter::append_decrypting(file, &read_back)?;
