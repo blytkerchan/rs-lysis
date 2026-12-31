@@ -150,10 +150,15 @@ pub struct SettingArgs {
     /// leave them out (`skip`).
     #[arg(long, value_name = "store|skip", value_parser = parse_inside_links)]
     pub inside_links: Option<bool>,
-    /// Leave out a symbolic link that leads out of the archive, and name it
-    /// (`skip`), or stop with an error (`error`).
-    #[arg(long, value_name = "skip|error", value_parser = parse_outside_links)]
-    pub outside_links: Option<bool>,
+    /// Store a copy of the file that a symbolic link out of the archive
+    /// points to in its place (`copy`, the default), leave the link out and
+    /// name it (`skip`), or stop with an error (`error`).
+    #[arg(long, value_name = "copy|skip|error", value_parser = parse_outside_links)]
+    pub outside_links: Option<OutsideLinks>,
+    /// Don't follow a symbolic link out of the archive: the same as
+    /// `--outside-links skip`.
+    #[arg(long, conflicts_with = "outside_links")]
+    pub no_follow_links: bool,
     /// How many candidates run at once.
     #[arg(long, value_name = "N")]
     pub jobs: Option<usize>,
@@ -325,7 +330,31 @@ file_value!(PercentValue, u32, parse_percent);
 file_value!(PresetValue, XzPreset, parse_preset);
 file_value!(HashValue, HashAlgorithm, parse_hash);
 file_value!(InsideLinksValue, bool, parse_inside_links);
-file_value!(OutsideLinksValue, bool, parse_outside_links);
+file_value!(OutsideLinksValue, OutsideLinks, parse_outside_links);
+
+/// What `create` and `append` do with a symbolic link that leads out of the
+/// archive: `outside-links`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OutsideLinks {
+    /// Leave it out, and name it.
+    Skip,
+    /// Stop the run.
+    Error,
+    /// Store a copy of the file it points to at its path.
+    Copy,
+}
+
+impl OutsideLinks {
+    /// The setting's name in the config file.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Skip => "skip",
+            Self::Error => "error",
+            Self::Copy => "copy",
+        }
+    }
+}
 
 /// `store` keeps links inside the archive, `skip` leaves them out.
 fn parse_inside_links(s: &str) -> Result<bool, String> {
@@ -336,12 +365,14 @@ fn parse_inside_links(s: &str) -> Result<bool, String> {
     }
 }
 
-/// `error` refuses a link out of the archive, `skip` leaves it out.
-fn parse_outside_links(s: &str) -> Result<bool, String> {
+/// `error` refuses a link out of the archive, `skip` leaves it out, `copy`
+/// stores the file it points to.
+fn parse_outside_links(s: &str) -> Result<OutsideLinks, String> {
     match s.trim() {
-        "error" => Ok(true),
-        "skip" => Ok(false),
-        _ => Err(format!("{s:?} isn't skip or error")),
+        "error" => Ok(OutsideLinks::Error),
+        "skip" => Ok(OutsideLinks::Skip),
+        "copy" => Ok(OutsideLinks::Copy),
+        _ => Err(format!("{s:?} isn't skip, error or copy")),
     }
 }
 file_value!(CodecValue, Codec, parse_codec);
@@ -583,8 +614,8 @@ pub struct Settings {
     pub xz_dict_max: Setting<u64>,
     /// `inside-links`: whether links inside the archive are kept.
     pub inside_links: Setting<bool>,
-    /// `outside-links`: whether a link out of the archive is an error.
-    pub outside_links: Setting<bool>,
+    /// `outside-links`: what becomes of a link out of the archive.
+    pub outside_links: Setting<OutsideLinks>,
     /// `jobs`.
     pub jobs: Setting<usize>,
     /// `temp-dir`.
@@ -614,7 +645,7 @@ impl Default for Settings {
             xz_preset: Setting::default(c.xz_preset),
             xz_dict_max: Setting::default(u64::from(c.xz_dict_max)),
             inside_links: Setting::default(true),
-            outside_links: Setting::default(false),
+            outside_links: Setting::default(OutsideLinks::Copy),
             jobs: Setting::default(o.jobs),
             temp_dir: Setting::default(None),
             chunking: ChunkSettings::default(),
@@ -708,7 +739,8 @@ impl Settings {
         self.xz_preset.set(a.xz_preset, &src);
         self.xz_dict_max.set(a.xz_dict_max, &src);
         self.inside_links.set(a.inside_links, &src);
-        self.outside_links.set(a.outside_links, &src);
+        let no_follow = a.no_follow_links.then_some(OutsideLinks::Skip);
+        self.outside_links.set(a.outside_links.or(no_follow), &src);
         self.jobs.set(a.jobs, &src);
         self.temp_dir.set(a.temp_dir.clone().map(Some), &src);
         let sized = [a.chunk_threshold, a.chunk_min, a.chunk_avg, a.chunk_max]
@@ -819,12 +851,7 @@ impl Settings {
             ),
             line(
                 "outside-links",
-                (if self.outside_links.value {
-                    "error"
-                } else {
-                    "skip"
-                })
-                .into(),
+                self.outside_links.value.name().into(),
                 &self.outside_links.source,
             ),
             line("jobs", self.jobs.value.to_string(), &self.jobs.source),
