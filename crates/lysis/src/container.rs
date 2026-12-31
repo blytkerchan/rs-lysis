@@ -599,23 +599,15 @@ fn record_digest(hash: HashAlgorithm, kind: RecordKind, value: &[u8]) -> Vec<u8>
     h.finalize()
 }
 
-/// Open the sealed manifest whose record value is `value`: read its epoch's
-/// `KeyEpoch` record, open a slot with one of the passwords, and open the
-/// sealed manifest under the epoch's keys. `header` is the header's DER,
-/// its digest, where it ends, and where the sealed manifest starts.
-fn open_sealed_manifest(
+/// The `KeyEpoch` record `sealed` names, between the header's end and the
+/// sealed manifest at `offset`: the record, its value and where it starts
+/// and ends.
+fn read_key_epoch(
     inner: &mut dyn ReadSeek,
-    value: &[u8],
-    (header, header_digest, header_end, offset): (&[u8], &Digest, u64, u64),
+    sealed: &Sealed,
+    (header_end, offset): (u64, u64),
     limits: &ReaderLimits,
-    dec: &Decryption,
-) -> Result<OpenedManifest> {
-    let sealed = Sealed::from_der(value)?;
-    check_sealing(&Sealing {
-        epoch: sealed.epoch,
-        salt: sealed.salt.clone(),
-        segment_size: sealed.segment_size,
-    })?;
+) -> Result<(KeyEpoch, Vec<u8>, (u64, u64))> {
     let at = sealed.key_epoch_offset;
     if at < header_end || at >= offset {
         return format_err("a sealed manifest's key epoch offset is out of bounds");
@@ -637,9 +629,85 @@ fn open_sealed_manifest(
     if epoch.epoch != sealed.epoch {
         return format_err("a sealed manifest names another epoch than its key epoch record");
     }
+    Ok((epoch, kvalue, (at, end)))
+}
+
+/// What trying the password slots of the archive in `inner` would cost,
+/// read before anything is derived, so a caller can say how much memory
+/// opening it needs: every password slot, or only `chosen` (counting from
+/// 1). `None` for a plain archive. Nothing here is checked against its
+/// digests or opened; [`ContainerReader::open_decrypting`] does that.
+///
+/// # Errors
+/// When the header, the trailer, the newest manifest's record or the key
+/// epoch can't be read, are past `limits`, or are malformed; as
+/// [`crate::crypt::slot_costs`].
+pub fn slot_costs<R: Read + Seek>(
+    mut inner: R,
+    limits: &ReaderLimits,
+    chosen: Option<usize>,
+) -> Result<Option<Vec<crate::crypt::SlotCost>>> {
+    peek_slot_costs(&mut inner, limits, chosen)
+}
+
+fn peek_slot_costs(
+    inner: &mut dyn ReadSeek,
+    limits: &ReaderLimits,
+    chosen: Option<usize>,
+) -> Result<Option<Vec<crate::crypt::SlotCost>>> {
+    limits.check()?;
+    let end = inner.seek(SeekFrom::End(0))?;
+    let (hhdr, hlen) = read_record_head_at(inner, 0, RecordKind::ArchiveHeader)?;
+    if hlen > limits.max_header || hhdr + hlen > end {
+        return format_err("the header record is too large or runs past the end");
+    }
+    let header_end = hhdr + hlen;
+    let trailer = read_trailer_dyn(inner)?;
+    let offset = trailer.manifest_offset;
+    if offset < header_end {
+        return format_err("the trailer points outside the file's records");
+    }
+    inner.seek(SeekFrom::Start(offset))?;
+    let mut tag = [0u8; 1];
+    inner.read_exact(&mut tag)?;
+    if tag[0] != RecordKind::SealedManifest.tag_byte() {
+        return Ok(None);
+    }
+    // Framed as the open frames it, before its length is trusted: the
+    // record ends where the trailer starts, inside the file.
+    let (mhdr, mlen) = read_record_head_at(inner, offset, RecordKind::SealedManifest)?;
+    if mhdr.checked_add(mlen) != Some(trailer.trailer_offset - offset) {
+        return format_err("the manifest doesn't end where the trailer starts");
+    }
+    if mlen > max_sealed_manifest(limits.max_manifest) {
+        return format_err("the manifest is too large");
+    }
+    let sealed = Sealed::from_der(&read_value(inner, mlen)?)?;
+    let (epoch, _, _) = read_key_epoch(inner, &sealed, (header_end, offset), limits)?;
+    crate::crypt::slot_costs(&epoch, chosen).map(Some)
+}
+
+/// Open the sealed manifest whose record value is `value`: read its epoch's
+/// `KeyEpoch` record, open a slot with one of the passwords, and open the
+/// sealed manifest under the epoch's keys. `header` is the header's DER,
+/// its digest, where it ends, and where the sealed manifest starts.
+fn open_sealed_manifest(
+    inner: &mut dyn ReadSeek,
+    value: &[u8],
+    (header, header_digest, header_end, offset): (&[u8], &Digest, u64, u64),
+    limits: &ReaderLimits,
+    dec: &Decryption,
+) -> Result<OpenedManifest> {
+    let sealed = Sealed::from_der(value)?;
+    check_sealing(&Sealing {
+        epoch: sealed.epoch,
+        salt: sealed.salt.clone(),
+        segment_size: sealed.segment_size,
+    })?;
+    let (epoch, kvalue, (at, end)) = read_key_epoch(inner, &sealed, (header_end, offset), limits)?;
     let mut budget = PasswordBudget::new(dec.limits);
     let passwords: Vec<&[u8]> = dec.passwords.iter().map(|p| p.as_slice()).collect();
-    let opened = crate::crypt::open_epoch_with(header, &epoch, &passwords, &mut budget)?;
+    let opened = crate::crypt::open_epoch_with(header, &epoch, &passwords, dec.slot, &mut budget)?;
     let (_, keys) =
         opened.ok_or_else(|| Error::Usage("no password given opens this archive".into()))?;
     let hash = header_hash_or(&epoch, header)?;
@@ -4843,6 +4911,81 @@ mod tests {
             .expect_err("append")
             .to_string();
         assert!(err.contains("give its password"), "{err}");
+    }
+
+    #[test]
+    fn the_slots_costs_are_read_before_anything_is_derived() {
+        let limits = ReaderLimits::default();
+        let plain = sample(HashAlgorithm::Sha2_256);
+        assert!(
+            slot_costs(Cursor::new(&plain[..]), &limits, None)
+                .expect("plain")
+                .is_none()
+        );
+        let bytes = sealed_sample();
+        let costs = slot_costs(Cursor::new(&bytes[..]), &limits, None)
+            .expect("sealed")
+            .expect("costs");
+        assert_eq!(costs.len(), 1);
+        assert_eq!(costs[0].slot, 1);
+        assert_eq!(
+            slot_costs(Cursor::new(&bytes[..]), &limits, Some(1))
+                .expect("chosen")
+                .expect("costs"),
+            costs
+        );
+        let e = slot_costs(Cursor::new(&bytes[..]), &limits, Some(2)).expect_err("no slot 2");
+        assert!(matches!(e, Error::Usage(_)), "{e}");
+        let bad = ReaderLimits {
+            max_header: 1,
+            ..limits
+        };
+        assert!(slot_costs(Cursor::new(&bytes[..]), &bad, None).is_err());
+        // A trailer that points before the header's end.
+        let mut early = bytes.clone();
+        let t = read_trailer(&mut Cursor::new(&bytes[..])).expect("trailer");
+        let at = usize::try_from(t.trailer_offset).expect("small");
+        early.truncate(at);
+        early.extend(Trailer::record(1, t.manifest_digest.clone()).expect("trailer"));
+        let e = slot_costs(Cursor::new(&early[..]), &limits, None).expect_err("early");
+        assert!(e.to_string().contains("outside"), "{e}");
+        // A sealed manifest past the sealed limit.
+        let mut w =
+            ContainerWriter::append_decrypting(Cursor::new(bytes.clone()), &pw()).expect("append");
+        for i in 0..80 {
+            add_stored(
+                &mut w,
+                &format!("file-{i:02}"),
+                format!("body {i}").as_bytes(),
+            );
+        }
+        let many = w.finish().expect("finish").into_inner();
+        let small = ReaderLimits {
+            max_manifest: 1024,
+            ..limits
+        };
+        let e = slot_costs(Cursor::new(&many[..]), &small, None).expect_err("large");
+        assert!(e.to_string().contains("too large"), "{e}");
+        // A sealed manifest whose length runs past its trailer is refused
+        // before anything that long is held.
+        let t = read_trailer(&mut Cursor::new(&bytes[..])).expect("trailer");
+        let at = usize::try_from(t.manifest_offset).expect("small");
+        let mut forged = bytes[..at].to_vec();
+        forged.extend([
+            RecordKind::SealedManifest.tag_byte(),
+            0x84,
+            0x40,
+            0x40,
+            0,
+            0,
+        ]);
+        forged.extend(Trailer::record(t.manifest_offset, t.manifest_digest.clone()).expect("t"));
+        let e = slot_costs(Cursor::new(&forged[..]), &limits, None).expect_err("forged");
+        assert!(
+            e.to_string()
+                .contains("doesn't end where the trailer starts"),
+            "{e}"
+        );
     }
 
     #[test]
