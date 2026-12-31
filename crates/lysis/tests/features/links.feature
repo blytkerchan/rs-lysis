@@ -23,17 +23,21 @@ Feature: Symbolic links
     Given an archive holding the file "a.txt" and the link "l" to "nothing/here"
     Then the archive lists the link "l" to "nothing/here"
 
-  Scenario Outline: A link that leads out of the archive is refused by the writer
+  Scenario: A link that rises above the archive's root is refused by the writer
     Given a new archive using "SHA-2-256"
-    When I add the link "d/l" to "<target>"
-    Then finishing the archive fails, saying "<why>"
+    When I add the link "d/l" to "../../x"
+    Then finishing the archive fails, saying "outside the archive"
+
+  Scenario Outline: A malformed link target is refused by the writer
+    Given a new archive using "SHA-2-256"
+    When I try to add the link "d/l" to "<target>"
+    Then it fails, saying "<why>"
 
     Examples:
-      | target       | why                  |
-      | ../../x      | outside the archive  |
-      | /etc/passwd  | link target          |
-      | a\b          | link target          |
-      | a//b         | link target          |
+      | target       | why                    |
+      | /etc/passwd  | it is absolute         |
+      | a\\b         | a backslash            |
+      | a//b         | an empty component     |
 
   Scenario: A link that leads out of the archive is refused when opened
     Given an archive holding the file "a.txt" and the link "l" to "a.txt"

@@ -4007,6 +4007,12 @@ fn add_link(world: &mut LibWorld, path: String, target: String) {
     w.add_link(link(&path, &target)).expect("link");
 }
 
+#[when(expr = "I try to add the link {string} to {string}")]
+fn try_add_link(world: &mut LibWorld, path: String, target: String) {
+    let w = world.writer.as_mut().expect("no archive open");
+    world.error = w.add_link(link(&path, &target)).err().map(|e| e.to_string());
+}
+
 #[when(expr = "I append the link {string} to {string}")]
 fn append_link(world: &mut LibWorld, path: String, target: String) {
     append_change(world, false, |w| w.add_link(link(&path, &target)));
