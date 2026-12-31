@@ -497,7 +497,7 @@ fn create(
         output.display(),
         report.files.len(),
         folders_note(found.folders.len()),
-        links_note(links),
+        put_links_note(links),
         report.files.len() - written,
     )
     .map_err(failed)?;
@@ -555,7 +555,7 @@ fn write_archive(
     (found, rules): (&files::Collected, LinkRules),
     prep: Option<Plugins>,
     err: &mut dyn Write,
-) -> Result<(u64, lysis::archive::Report, usize), Stop> {
+) -> Result<(u64, lysis::archive::Report, LinkCounts), Stop> {
     let folder = match output.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
@@ -576,7 +576,13 @@ fn write_archive(
             .add_folder(&f.archive_path, f.meta)
             .map_err(|e| failed(format!("{}: {e}", f.archive_path)))?;
     }
-    let links = put_links(&mut writer, found, links_to_add(found, rules), rules, err)?;
+    let links = put_links(
+        &mut writer,
+        found,
+        links_to_add(found, rules, None),
+        rules,
+        err,
+    )?;
     if writer.paths().next().is_none() {
         return Err(failed(
             "nothing to archive: every link under those paths was left out",
@@ -615,71 +621,146 @@ impl LinkRules {
 /// A link left out: where it is, and why.
 struct LeftOut {
     at: String,
-    /// The link on disk, when this run found it and hasn't copied the file
-    /// it points to in its place.
-    source: Option<PathBuf>,
-    /// Whether the file it points to is stored in its place.
-    copied: bool,
-    /// Whether it leads out of the archive's tree, so that
-    /// `outside-links: copy` stores the file it points to.
-    out_of_tree: bool,
     /// What to say on standard error; nothing when links are left out by
     /// `inside-links`.
     said: Option<String>,
+    /// Whether it leads out of the archive, which `outside-links: error`
+    /// refuses.
     outside: bool,
     /// The folder it was in, with what is recorded about it, to keep as an
     /// empty folder if nothing else is left in it.
     folder: Option<(String, lysis::archive::FileMeta)>,
 }
 
-/// The links of `found` to add as `rules` says, and those left out before
-/// the writer sees them: every link when `rules` leave them out, one whose
-/// target is absolute, which leads out of the archive, and one the format
-/// can't hold, which is named.
-fn links_to_add(found: &files::Collected, rules: LinkRules) -> Planned<'_> {
-    let mut add = Vec::new();
-    let mut left = Vec::new();
-    let mut copies = Vec::new();
+/// A file to store in the place of a link out of the archive.
+struct CopyOut {
+    at: String,
+    /// The link on disk, followed.
+    source: PathBuf,
+    /// The link's target text, to name it.
+    target: String,
+    /// The folder it was in, kept if the copy can't be made after all.
+    folder: Option<(String, lysis::archive::FileMeta)>,
+}
+
+/// The links of a run: those to add, those left out before the writer sees
+/// them, and files to store in the place of links out of the archive.
+struct Planned<'a> {
+    add: Vec<&'a files::SourceLink>,
+    left: Vec<LeftOut>,
+    copies: Vec<CopyOut>,
+}
+
+/// Whether `target`, the target of the link at `path`, climbs above the
+/// archive's root on its own: more `..` before its first name than folders
+/// above the link. Any other link that leads out goes through one of these.
+fn climbs_out(path: &str, target: &str) -> bool {
+    let depth = path.matches('/').count();
+    let ups = target
+        .split('/')
+        .filter(|c| *c != ".")
+        .take_while(|c| *c == "..")
+        .count();
+    ups > depth
+}
+
+/// The links of `found` to add as `rules` says, those left out before the
+/// writer sees them, and those to copy. A link out of the archive (absolute,
+/// or climbing above the root on its own) goes by `outside-links`, whatever
+/// `inside-links` says; one inside is left out when `rules` leave links out,
+/// and one the format can't hold is named. `archive` is the archive being
+/// appended to, never copied into itself.
+fn links_to_add<'a>(
+    found: &'a files::Collected,
+    rules: LinkRules,
+    archive: Option<&Path>,
+) -> Planned<'a> {
+    let mut planned = Planned {
+        add: Vec::new(),
+        left: Vec::new(),
+        copies: Vec::new(),
+    };
     for l in &found.links {
-        if !rules.store {
-            left.push(LeftOut {
-                at: l.archive_path.clone(),
-                source: None,
-                copied: false,
-                out_of_tree: false,
-                said: None,
-                outside: false,
-                folder: folder_of(l),
-            });
-            continue;
-        }
+        let at = escape(l.archive_path.as_bytes());
         let absolute = l.target.starts_with('/') || Path::new(&l.target).is_absolute();
         let problem = lysis::links::target_problem(&l.target);
-        if absolute || problem.is_some() {
-            let why = problem
-                .filter(|_| !absolute)
-                .unwrap_or_else(|| "it leads out of the archive".into());
-            let mut out = LeftOut {
-                said: Some(format!(
-                    "skipped {}: {why}",
-                    escape(l.archive_path.as_bytes())
-                )),
-                at: l.archive_path.clone(),
-                source: Some(l.path.clone()),
-                copied: false,
-                out_of_tree: absolute,
-                outside: absolute,
-                folder: folder_of(l),
-            };
-            if absolute && rules.outside == OutsideLinks::Copy {
-                copies.extend(copy_or_say(&mut out));
+        let outside = absolute || (problem.is_none() && climbs_out(&l.archive_path, &l.target));
+        let skipped = |said: Option<String>, outside: bool| LeftOut {
+            at: l.archive_path.clone(),
+            said,
+            outside,
+            folder: folder_of(l),
+        };
+        if outside && rules.outside == OutsideLinks::Copy {
+            match copy_problem(l, archive) {
+                None => planned.copies.push(CopyOut {
+                    at: l.archive_path.clone(),
+                    source: l.path.clone(),
+                    target: l.target.clone(),
+                    folder: folder_of(l),
+                }),
+                Some(why) => planned
+                    .left
+                    .push(skipped(Some(format!("skipped {at}: {why}")), false)),
             }
-            left.push(out);
+        } else if outside {
+            let said = format!("skipped {at}: it leads out of the archive");
+            planned.left.push(skipped(Some(said), true));
+        } else if !rules.store {
+            planned.left.push(skipped(None, false));
+        } else if let Some(why) = problem {
+            planned
+                .left
+                .push(skipped(Some(format!("skipped {at}: {why}")), false));
         } else {
-            add.push(l);
+            planned.add.push(l);
         }
     }
-    Planned { add, left, copies }
+    planned
+}
+
+/// Why the file that `l` points to, out of the archive, isn't copied, if it
+/// isn't: only a regular file is, never one on another computer, under
+/// `/proc`, `/sys` or `/dev`, or the archive itself.
+fn copy_problem(l: &files::SourceLink, archive: Option<&Path>) -> Option<String> {
+    if l.target.starts_with("//") {
+        return Some("it leads to another computer, which is never followed".into());
+    }
+    let meta = match std::fs::metadata(&l.path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Some("it points to nothing on disk".into());
+        }
+        Err(e) => return Some(format!("the file it points to can't be read: {e}")),
+        Ok(m) => m,
+    };
+    let canonical = std::fs::canonicalize(&l.path).ok();
+    if meta.is_dir() {
+        Some("it points to a folder, and only a file is copied".into())
+    } else if !meta.is_file() {
+        Some("it points to something that isn't a file".into())
+    } else if canonical.as_deref().is_some_and(pseudo_file) {
+        Some("it points into /proc, /sys or /dev".into())
+    } else if archive.is_some_and(|a| {
+        std::fs::canonicalize(a).is_ok_and(|a| canonical.as_deref() == Some(a.as_path()))
+    }) {
+        Some("it points to the archive itself".into())
+    } else {
+        None
+    }
+}
+
+/// Whether `path`, canonical, is under a file system the kernel makes up.
+#[cfg(target_os = "linux")]
+fn pseudo_file(path: &Path) -> bool {
+    ["/proc", "/sys", "/dev"]
+        .iter()
+        .any(|root| path.starts_with(root))
+}
+
+/// No such file systems are known here.
+#[cfg(not(target_os = "linux"))]
+const fn pseudo_file(_path: &Path) -> bool {
+    false
 }
 
 /// The folder `link` was found in, if it was walked.
@@ -692,17 +773,14 @@ fn folder_of(link: &files::SourceLink) -> Option<(String, lysis::archive::FileMe
 /// Add to `left` the links the writer dropped, then say what was left out
 /// on `err`, or stop on the first that leads outside when `rules` say so.
 /// A dropped link that the archive held before this run is removed from it.
-/// With `outside-links: copy`, a link this run found that leads out of it
-/// is stored as a copy of the file it points to. Gives what is left to do.
+/// Gives the folders to keep empty.
 fn left_out(
     found: &files::Collected,
     mut left: Vec<LeftOut>,
-    copies: &mut Vec<CopyOut>,
     dropped: Vec<(String, lysis::links::LinkProblem)>,
     rules: LinkRules,
     err: &mut dyn Write,
 ) -> Result<Vec<(String, lysis::archive::FileMeta)>, Stop> {
-    let first_dropped = left.len();
     for (path, problem) in dropped {
         let why = match problem {
             lysis::links::LinkProblem::Outside => "it leads out of the archive".to_owned(),
@@ -722,9 +800,6 @@ fn left_out(
         };
         left.push(LeftOut {
             said: Some(format!("{verb} {}: {why}", escape(path.as_bytes()))),
-            source: source.map(|l| l.path.clone()),
-            copied: false,
-            out_of_tree: problem == lysis::links::LinkProblem::Outside,
             at: path,
             outside: true,
             folder,
@@ -738,71 +813,104 @@ fn left_out(
             l.said.as_deref().unwrap_or(&l.at)
         )));
     }
-    if rules.outside == OutsideLinks::Copy {
-        // Those left out before the writer saw them were tried already.
-        copies.extend(
-            left[first_dropped..]
-                .iter_mut()
-                .filter(|l| l.out_of_tree && l.source.is_some())
-                .filter_map(copy_or_say),
-        );
-    }
     for said in left.iter().filter_map(|l| l.said.as_ref()) {
         writeln!(err, "lysis: {said}").map_err(failed)?;
     }
     Ok(left.into_iter().filter_map(|l| l.folder).collect())
 }
 
-/// A file to store in the place of a link out of the archive: its archive
-/// path, the link on disk, and what is recorded about the file it points to.
-type CopyOut = (String, PathBuf, lysis::archive::FileMeta);
-
-/// For `outside-links: copy`: the file that `l` points to, followed on disk,
-/// to store in its place, said so; or none, with `l` saying why it stays
-/// left out.
-fn copy_or_say(l: &mut LeftOut) -> Option<CopyOut> {
-    let at = escape(l.at.as_bytes());
-    match l.source.as_ref().map(std::fs::metadata) {
-        Some(Ok(meta)) if meta.is_file() => {
-            l.said = Some(format!(
-                "copied {at}: the link leads out of the archive, so the file it points to is stored in its place"
-            ));
-            // Its folder then holds a file, so needs no entry of its own.
-            l.folder = None;
-            l.copied = true;
-            let source = l.source.take()?;
-            Some((l.at.clone(), source, files::meta_of(&meta)))
-        }
-        // A folder, or nothing there.
-        _ => {
-            if let Some(said) = &mut l.said {
-                said.push_str(", and only a file is copied");
+/// Store each of `copies` with `add`, from one open of the file, no more
+/// than its size when opened and only if it is a regular file then; say on
+/// `err` what was copied, or why not. Gives how many were, and the folders
+/// to keep empty for those that weren't.
+fn store_copies(
+    copies: Vec<CopyOut>,
+    add: &mut dyn FnMut(
+        &str,
+        &mut dyn std::io::Read,
+        lysis::archive::FileMeta,
+    ) -> lysis::Result<()>,
+    err: &mut dyn Write,
+) -> Result<(usize, Vec<(String, lysis::archive::FileMeta)>), Stop> {
+    use std::io::Read;
+    let mut stored = 0;
+    let mut folders = Vec::new();
+    for c in copies {
+        let at = escape(c.at.as_bytes());
+        let opened = open_copy(&c.source).and_then(|f| {
+            let meta = f.metadata()?;
+            Ok((f, meta))
+        });
+        match opened {
+            Ok((file, meta)) if meta.is_file() => {
+                add(&c.at, &mut file.take(meta.len()), files::meta_of(&meta))
+                    .map_err(|e| failed(format!("{}: {e}", c.source.display())))?;
+                writeln!(
+                    err,
+                    "lysis: copied {at}: the link leads out of the archive, to {}, so the file it points to is stored in its place",
+                    escape(c.target.as_bytes())
+                )
+                .map_err(failed)?;
+                stored += 1;
             }
-            None
+            Ok(_) => {
+                writeln!(
+                    err,
+                    "lysis: skipped {at}: it points to something that isn't a file"
+                )
+                .map_err(failed)?;
+                folders.extend(c.folder);
+            }
+            Err(e) => {
+                writeln!(
+                    err,
+                    "lysis: skipped {at}: the file it points to can't be read: {e}"
+                )
+                .map_err(failed)?;
+                folders.extend(c.folder);
+            }
         }
     }
+    Ok((stored, folders))
 }
 
-/// The links of a run: those to add, those left out before the writer sees
-/// them, and files to store in the place of links out of the archive.
-struct Planned<'a> {
-    add: Vec<&'a files::SourceLink>,
-    left: Vec<LeftOut>,
-    copies: Vec<CopyOut>,
+/// Open the file a link points to, without waiting on a pipe or a device
+/// that took its place.
+#[cfg(unix)]
+fn open_copy(path: &Path) -> std::io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let flags = rustix::fs::OFlags::NONBLOCK | rustix::fs::OFlags::NOCTTY;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(flags.bits().cast_signed())
+        .open(path)
 }
 
-/// and give how many went in.
+/// Open the file a link points to.
+#[cfg(not(unix))]
+fn open_copy(path: &Path) -> std::io::Result<File> {
+    File::open(path)
+}
+
+/// How many links a run kept as links, and how many it stored as copies.
+#[derive(Clone, Copy, Debug, Default)]
+struct LinkCounts {
+    links: usize,
+    copies: usize,
+}
+
+/// Add `planned`'s links to `w`, and its copies first, so that a link
+/// through a link out of the archive leads to the copy; say on `err` what
+/// was left out and what leads to nothing, and give what went in.
 fn put_links<F: std::io::Read + Write + std::io::Seek>(
     w: &mut ArchiveWriter<F>,
     found: &files::Collected,
-    Planned {
-        add,
-        left,
-        mut copies,
-    }: Planned<'_>,
+    Planned { add, left, copies }: Planned<'_>,
     rules: LinkRules,
     err: &mut dyn Write,
-) -> Result<usize, Stop> {
+) -> Result<LinkCounts, Stop> {
+    let (copied, mut folders) =
+        store_copies(copies, &mut |at, r, meta| w.add_reader(at, r, meta), err)?;
     for l in &add {
         w.add_link(&l.archive_path, &l.target, l.meta)
             .map_err(|e| failed(format!("{}: {e}", l.path.display())))?;
@@ -813,16 +921,15 @@ fn put_links<F: std::io::Read + Write + std::io::Seek>(
         .iter()
         .filter(|l| !gone.contains(l.archive_path.as_str()))
         .count();
-    let folders = left_out(found, left, &mut copies, dropped, rules, err)?;
-    for (at, source, meta) in &copies {
-        w.add_file(at, source, *meta)
-            .map_err(|e| failed(format!("{}: {e}", source.display())))?;
-    }
+    folders.extend(left_out(found, left, dropped, rules, err)?);
     for (folder, meta) in folders {
         w.keep_folder(&folder, meta).map_err(failed)?;
     }
     dangling_notes(&w.dangling_links(), err)?;
-    Ok(kept)
+    Ok(LinkCounts {
+        links: kept,
+        copies: copied,
+    })
 }
 
 /// For `append --mirror`: take away what `w` holds where a link of `left`
@@ -834,7 +941,7 @@ fn mirror_left_out(
     removed: &mut Vec<String>,
 ) -> lysis::Result<()> {
     let held: std::collections::HashSet<String> = w.paths().map(str::to_owned).collect();
-    for l in left.iter().filter(|l| !l.copied && held.contains(&l.at)) {
+    for l in left.iter().filter(|l| held.contains(&l.at)) {
         w.remove(&l.at)?;
         removed.push(l.at.clone());
     }
@@ -1109,7 +1216,7 @@ fn append_collected(
     let shown = archive.display();
     let start = file.metadata().map_err(failed)?.len();
     let keep = file.try_clone().map_err(failed)?;
-    let (size, summary, removed) = match append_to(s, dec, file, change, found, err) {
+    let (size, summary, removed) = match append_to(s, dec, (file, archive), change, found, err) {
         Ok(d) => d,
         Err(e) => {
             // Cut back to the old trailer: the archive reads as it did.
@@ -1194,7 +1301,7 @@ fn gone_on_disk(base: &Path, p: &str) -> bool {
 fn append_to(
     s: &Settings,
     dec: Decryption,
-    file: File,
+    (file, archive): (File, &Path),
     change: &Change<'_>,
     found: Option<&files::Collected>,
     err: &mut dyn Write,
@@ -1232,7 +1339,7 @@ fn append_to(
                     folders += 1;
                 }
             }
-            let planned = links_to_add(found, rules);
+            let planned = links_to_add(found, rules, Some(archive));
             if *mirror {
                 mirror_left_out(&mut w, &planned.left, &mut removed)?;
             }
@@ -1250,7 +1357,7 @@ fn append_to(
             let summary = format!(
                 "{n} files{}{}, {written} compressed, {} already in the archive, {} removed",
                 folders_note(folders),
-                links_note(links),
+                put_links_note(links),
                 n - written,
                 removed.len()
             );
@@ -1316,6 +1423,16 @@ fn links_note(n: usize) -> String {
     } else {
         format!(", {n} link{}", plural(n))
     }
+}
+
+/// ", N links, M copied from a link" for a create's or an append's summary.
+fn put_links_note(n: LinkCounts) -> String {
+    let copies = if n.copies == 0 {
+        String::new()
+    } else {
+        format!(", {} copied from a link", n.copies)
+    };
+    format!("{}{copies}", links_note(n.links))
 }
 
 /// ", N empty folders" for a summary, or nothing when there are none.
@@ -1851,6 +1968,58 @@ mod tests {
         assert!(err.contains("already exists"), "{err}");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn copies_are_read_once_and_only_from_a_regular_file() {
+        let d = tempfile::tempdir().expect("d");
+        fs::write(d.path().join("f"), b"file").expect("f");
+        let fifo = d.path().join("fifo");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .expect("mkfifo")
+                .success()
+        );
+        let copy = |name: &str| CopyOut {
+            at: format!("in/{name}"),
+            source: d.path().join(name),
+            target: format!("../../{name}"),
+            folder: Some(("in".into(), lysis::archive::FileMeta::default())),
+        };
+        let mut got = Vec::new();
+        let mut err = Vec::new();
+        let (stored, folders) = store_copies(
+            vec![copy("f"), copy("fifo"), copy("gone")],
+            &mut |at, r, _| {
+                let mut bytes = Vec::new();
+                r.read_to_end(&mut bytes)?;
+                got.push((at.to_owned(), bytes));
+                Ok(())
+            },
+            &mut err,
+        )
+        .unwrap_or_else(|stop| panic!("{}", stop.1));
+        let err = String::from_utf8(err).expect("utf-8");
+        assert_eq!(stored, 1);
+        assert_eq!(got, [("in/f".to_owned(), b"file".to_vec())]);
+        assert_eq!(folders.len(), 2, "{err}");
+        assert!(
+            err.contains("copied in/f: the link leads out of the archive, to ../../f"),
+            "{err}"
+        );
+        assert!(
+            err.contains("skipped in/fifo: it points to something that isn't a file"),
+            "{err}"
+        );
+        assert!(
+            err.contains("skipped in/gone: the file it points to can't be read"),
+            "{err}"
+        );
+        assert!(climbs_out("in/l", "../../x") && !climbs_out("in/l", "../x"));
+        assert!(!climbs_out("l", "./x") && climbs_out("l", "./../x"));
+    }
+
     #[test]
     fn create_refuses_paths_outside_and_names_what_it_skips() {
         let (d, out) = tree();
@@ -1873,12 +2042,27 @@ mod tests {
             fs::remove_file(&out).expect("rm");
             std::os::unix::fs::symlink("../../lysis-no-such-file", d.path().join("in/out"))
                 .expect("link");
-            let (code, _, err) = lysis(&["create", "-o", &p(&out), "-C", &p(d.path()), "in/out"]);
+            let (code, _, err) = lysis(&[
+                "create",
+                "--no-follow-links",
+                "-o",
+                &p(&out),
+                "-C",
+                &p(d.path()),
+                "in/out",
+            ]);
             assert_eq!(code, FAILED, "{err}");
             assert!(err.contains("nothing to archive"), "{err}");
             assert!(!out.exists());
-            let (code, _, err) =
-                lysis(&fast(&["create", "-o", &p(&out), "-C", &p(d.path()), "in"]));
+            let (code, _, err) = lysis(&fast(&[
+                "create",
+                "--no-follow-links",
+                "-o",
+                &p(&out),
+                "-C",
+                &p(d.path()),
+                "in",
+            ]));
             assert_eq!(code, 0, "{err}");
             assert!(err.contains("skipped in/out: it leads out"), "{err}");
         }
@@ -2354,7 +2538,7 @@ mod tests {
         assert_eq!(fs::read(d.path().join("out.lys")).expect("read"), before);
         let (o, e) = ok(&fast(&["append", "--no-config", "-C", &dir, &arch, "t"]));
         assert!(
-            e.contains("skipped t/odd/out: it leads out of the archive"),
+            e.contains("skipped t/odd/out: it points to a folder"),
             "{e}"
         );
         assert!(
