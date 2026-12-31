@@ -23,6 +23,29 @@ Feature: Timestamps on plugin signatures
     When the plugin is checked
     Then it is accepted as "lysis-test-plugin" version 3
 
+  # RFC 5754: a verifier accepts a SHA-2 AlgorithmIdentifier with its
+  # parameters absent or NULL. `openssl ts -query` writes NULL.
+
+  Scenario: A message imprint whose SHA-2 identifier has NULL parameters is accepted
+    Given the timestamp's message imprint identifier has NULL parameters
+    When the plugin is checked
+    Then it is accepted as "lysis-test-plugin" version 3
+
+  Scenario: An attribute digest whose SHA-2 identifier has NULL parameters is accepted
+    Given the timestamp's attribute digest identifier has NULL parameters
+    When the plugin is checked
+    Then it is accepted as "lysis-test-plugin" version 3
+
+  Scenario: The SignedData may list with NULL parameters the digest its SignerInfo leaves them out of
+    Given the timestamp's SignedData lists its digest with NULL parameters
+    When the plugin is checked
+    Then it is accepted as "lysis-test-plugin" version 3
+
+  Scenario: signing-certificate-v2 may name its SHA-2 digest with NULL parameters
+    Given the timestamp names its authority's certificate with SHA-512 and NULL parameters
+    When the plugin is checked
+    Then it is accepted as "lysis-test-plugin" version 3
+
   Scenario: A time with a fraction of a second is accepted
     Given the timestamp's time has a fraction of a second
     When the plugin is checked
@@ -82,6 +105,16 @@ Feature: Timestamps on plugin signatures
 
   Scenario: A message imprint shorter than 384 bits is refused
     Given the timestamp's message imprint is made with SHA-256
+    When the plugin is checked
+    Then it is refused because "message imprint isn't a digest of 384 bits or more"
+
+  Scenario: A SHA-3 identifier with NULL parameters is refused
+    Given the timestamp's message imprint is made with SHA3-512 and NULL parameters
+    When the plugin is checked
+    Then it is refused because "message imprint isn't a digest of 384 bits or more"
+
+  Scenario: A SHA-2 identifier with parameters other than NULL is refused
+    Given the timestamp's message imprint identifier has an OCTET STRING as parameters
     When the plugin is checked
     Then it is refused because "message imprint isn't a digest of 384 bits or more"
 

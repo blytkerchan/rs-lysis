@@ -729,7 +729,7 @@ pub fn tsa(i: usize) -> &'static Issuing {
 }
 
 /// How a token names its authority's certificate in signing-certificate-v2.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub enum Ess {
     /// With SHA-256, the default, left out.
     Sha256,
@@ -737,10 +737,19 @@ pub enum Ess {
     Alg(DigestAlgorithm),
     /// With SHA-256 written out, which DER doesn't allow.
     Sha256Explicit,
+    /// With this algorithm written out, and these parameter octets after
+    /// its OID.
+    AlgWith(DigestAlgorithm, Vec<u8>),
     /// With a hash of another certificate.
     Wrong,
     /// No such attribute.
     Absent,
+}
+
+/// `d`'s `AlgorithmIdentifier` with `params` after its OID: none when
+/// empty.
+fn alg_with(d: DigestAlgorithm, params: &[u8]) -> Vec<u8> {
+    seq(&[&oid_der(&d.oid()), params])
 }
 
 /// Everything about a timestamp token a test may change.
@@ -754,6 +763,13 @@ pub struct TokenSpec {
     pub policy: ObjectIdentifier,
     /// The message imprint's algorithm.
     pub imprint_alg: DigestAlgorithm,
+    /// Parameter octets after the imprint algorithm's OID, as
+    /// `openssl ts -query` writes NULL there.
+    pub imprint_params: Vec<u8>,
+    /// Parameter octets after the signer's digest OID in the SignerInfo.
+    pub digest_params: Vec<u8>,
+    /// Parameter octets after the signer's digest OID in `digestAlgorithms`.
+    pub listed_params: Vec<u8>,
     /// Use this imprint instead of the right one.
     pub imprint: Option<Vec<u8>>,
     /// The signer's digest algorithm.
@@ -807,6 +823,9 @@ impl Default for TokenSpec {
             accuracy: None,
             policy: oid(TSA_POLICY),
             imprint_alg: DigestAlgorithm::Sha512,
+            imprint_params: Vec::new(),
+            digest_params: Vec::new(),
+            listed_params: Vec::new(),
             imprint: None,
             digest_alg: DigestAlgorithm::Sha512,
             list_digest: true,
@@ -859,7 +878,7 @@ impl TokenSpec {
             tlv(0x02, &[self.tst_version]),
             oid_der(&self.policy),
             seq(&[
-                &self.imprint_alg.identifier().to_der().unwrap(),
+                &alg_with(self.imprint_alg, &self.imprint_params),
                 &tlv(0x04, &imprint),
             ]),
             tlv(0x02, &[0x2a]),
@@ -906,18 +925,22 @@ impl TokenSpec {
         if self.duplicate_attr {
             attrs.push(attr(&oids::ID_CONTENT_TYPE, vec![oid_der(&oid("1.2.3"))]));
         }
-        let ess_id = match self.ess {
+        let ess_id = match &self.ess {
             Ess::Sha256 => Some(seq(&[&tlv(
                 0x04,
                 &DigestAlgorithm::Sha256.digest(&tsa_der),
             )])),
-            Ess::Alg(d) => Some(seq(&[
+            &Ess::Alg(d) => Some(seq(&[
                 &d.identifier().to_der().unwrap(),
                 &tlv(0x04, &d.digest(&tsa_der)),
             ])),
             Ess::Sha256Explicit => Some(seq(&[
                 &DigestAlgorithm::Sha256.identifier().to_der().unwrap(),
                 &tlv(0x04, &DigestAlgorithm::Sha256.digest(&tsa_der)),
+            ])),
+            Ess::AlgWith(d, params) => Some(seq(&[
+                &alg_with(*d, params),
+                &tlv(0x04, &d.digest(&tsa_der)),
             ])),
             Ess::Wrong => Some(seq(&[&tlv(
                 0x04,
@@ -952,7 +975,7 @@ impl TokenSpec {
                 ]),
             )
         };
-        let digest_id = self.digest_alg.identifier().to_der().unwrap();
+        let digest_id = alg_with(self.digest_alg, &self.digest_params);
         let mut signed_attrs = attrs.clone();
         signed_attrs[0] = 0xa0;
         let mut si = vec![
@@ -975,7 +998,7 @@ impl TokenSpec {
             .clone()
             .unwrap_or_else(|| vec![tsa_der.clone(), tsa_ca(self.root).der.clone()]);
         let digests = if self.list_digest {
-            vec![digest_id]
+            vec![alg_with(self.digest_alg, &self.listed_params)]
         } else {
             vec![DigestAlgorithm::Sha384.identifier().to_der().unwrap()]
         };
