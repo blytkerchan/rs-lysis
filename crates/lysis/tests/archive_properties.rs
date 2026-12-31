@@ -20,6 +20,16 @@ fn any_files() -> impl Strategy<Value = Files> {
         prop::collection::vec(any::<u8>(), 0..600),
     ];
     prop::collection::btree_map("[a-z]{1,6}(/[a-z]{1,6})?", content, 1..5)
+        .prop_filter("a file over a folder", |files| {
+            no_file_over_folder(files.keys())
+        })
+}
+
+/// A file can't also be a folder: no path is another's folder.
+fn no_file_over_folder<'a>(paths: impl Iterator<Item = &'a String> + Clone) -> bool {
+    paths
+        .clone()
+        .all(|p| !paths.clone().any(|q| q.starts_with(&format!("{p}/"))))
 }
 
 fn any_exclusions() -> impl Strategy<Value = Vec<Codec>> {
@@ -94,6 +104,7 @@ proptest! {
 
     #[test]
     fn appends_keep_what_was_there(first in any_files(), second in any_files()) {
+        prop_assume!(no_file_over_folder(first.keys().chain(second.keys())));
         let base = write(&first, options(vec![], true));
         let mut w = ArchiveWriter::append(Cursor::new(base), options(vec![], true))
             .expect("append");

@@ -468,34 +468,59 @@ struct Tree {
     chunking: Option<crate::format::ChunkingParams>,
 }
 
+/// Refuse `path` in `files` when a file holds a folder of its own path: a
+/// file at one of its folders, or a file under it, since extract could make
+/// only one of the two.
+fn file_and_folder<T>(files: &BTreeMap<String, T>, path: &str) -> Option<String> {
+    let under = format!("{path}/");
+    if let Some((other, _)) = files.range(under.clone()..).next()
+        && other.starts_with(&under)
+    {
+        return Some(format!("both a file {path:?} and {other:?} under it"));
+    }
+    let mut at = path.len();
+    while let Some(i) = path[..at].rfind('/') {
+        let folder = &path[..i];
+        if files.contains_key(folder) {
+            return Some(format!("both a file {folder:?} and {path:?} under it"));
+        }
+        at = i;
+    }
+    None
+}
+
 impl Tree {
     /// Apply the delta `m`, whose record starts at `offset`, after
     /// [`check_manifest`] passed it: take its removed paths away, then add
     /// its blobs, contents and files. A blob or content the tree holds may
     /// be listed again only unchanged; every content's parts and every
-    /// file's content must be in the tree once the delta is applied.
-    fn apply(&mut self, m: &Manifest, offset: u64) -> Result<Delta> {
+    /// file's content must be in the tree once the delta is applied, and no
+    /// path it adds may be a file under another file or over a path under it.
+    fn apply(&mut self, m: Manifest, offset: u64) -> Result<Delta> {
         let mut delta = Delta {
             offset,
             ..Delta::default()
         };
-        for p in m.removed.as_deref().unwrap_or_default() {
-            if m.files.binary_search_by(|f| f.path.as_str().cmp(p)).is_ok() {
+        for p in m.removed.unwrap_or_default() {
+            if m.files
+                .binary_search_by(|f| f.path.as_str().cmp(&p))
+                .is_ok()
+            {
                 return format_err(format!(
                     "the manifest at {offset} both adds and removes {p:?}"
                 ));
             }
-            if self.files.remove(p).is_none() {
+            if self.files.remove(&p).is_none() {
                 return format_err(format!(
                     "the manifest at {offset} removes a path the archive doesn't hold: {p:?}"
                 ));
             }
-            delta.removed.push(p.clone());
+            delta.removed.push(p);
         }
-        for b in &m.blobs {
+        for b in m.blobs {
             match self.blobs.entry(b.key.der_key()) {
                 std::collections::btree_map::Entry::Vacant(e) => {
-                    e.insert(b.clone());
+                    e.insert(b);
                 }
                 std::collections::btree_map::Entry::Occupied(e) if e.get().offset == b.offset => {}
                 std::collections::btree_map::Entry::Occupied(_) => {
@@ -505,17 +530,20 @@ impl Tree {
                 }
             }
         }
-        for c in &m.contents {
+        for c in m.contents {
             match self.contents.entry(c.original_digest.der_key()) {
                 std::collections::btree_map::Entry::Vacant(e) => {
-                    if c.parts.iter().any(|p| !self.blobs.contains_key(&p.der_key())) {
+                    if c.parts
+                        .iter()
+                        .any(|p| !self.blobs.contains_key(&p.der_key()))
+                    {
                         return format_err(format!(
                             "a content in the manifest at {offset} refers to a blob the archive doesn't list"
                         ));
                     }
-                    e.insert(c.clone());
+                    e.insert(c);
                 }
-                std::collections::btree_map::Entry::Occupied(e) if e.get() == c => {}
+                std::collections::btree_map::Entry::Occupied(e) if *e.get() == c => {}
                 std::collections::btree_map::Entry::Occupied(_) => {
                     return format_err(format!(
                         "the manifest at {offset} lists a content again, changed"
@@ -523,21 +551,29 @@ impl Tree {
                 }
             }
         }
-        for f in &m.files {
+        for f in m.files {
             if !self.contents.contains_key(&f.content.der_key()) {
                 return format_err(format!(
                     "file {:?} refers to a content the archive doesn't list",
                     f.path
                 ));
             }
-            match self.files.insert(f.path.clone(), f.clone()) {
-                None => delta.added.push(f.path.clone()),
-                Some(old) if old == *f => {}
-                Some(_) => delta.replaced.push(f.path.clone()),
+            let path = f.path.clone();
+            match self.files.insert(f.path.clone(), f) {
+                None => delta.added.push(path),
+                Some(old) if self.files.get(&path) == Some(&old) => {}
+                Some(_) => delta.replaced.push(path),
             }
         }
+        if let Some(e) = delta
+            .added
+            .iter()
+            .find_map(|p| file_and_folder(&self.files, p))
+        {
+            return format_err(format!("the manifest at {offset} leaves {e}"));
+        }
         if m.chunking.is_some() {
-            self.chunking.clone_from(&m.chunking);
+            self.chunking = m.chunking;
         }
         Ok(delta)
     }
@@ -613,13 +649,14 @@ fn check_previous(
 /// `previous` is the first. Reads each record's tag and length in turn and
 /// skips its value without reading it, through the reader's own buffer, so
 /// it costs a few octets per blob. Adds the records it reads to `records`,
-/// which may not pass `max`.
+/// which may not pass `max`. In a sealed archive, a key epoch record other
+/// than `key_epoch` is a second epoch, which this version doesn't read.
 fn check_between(
     r: &mut dyn ReadSeek,
     (from, to): (u64, u64),
     records: &mut usize,
     max: usize,
-    key_epoch: Option<u64>,
+    (sealed, key_epoch): (bool, Option<u64>),
 ) -> Result<()> {
     let mut offset = from;
     r.seek(SeekFrom::Start(offset))?;
@@ -640,6 +677,11 @@ fn check_between(
         match kind {
             RecordKind::Blob => {}
             RecordKind::KeyEpoch if key_epoch == Some(offset) => {}
+            RecordKind::KeyEpoch if sealed => {
+                return Err(Error::Unsupported(
+                    "an encrypted archive with more than one key epoch".into(),
+                ));
+            }
             RecordKind::KeyEpoch => {
                 return format_err(format!("a key epoch record at {offset} is out of place"));
             }
@@ -652,6 +694,17 @@ fn check_between(
         // Within the file, so it fits; the reader keeps its buffer.
         r.seek_relative(i64::try_from(len).unwrap_or(i64::MAX))?;
         offset = end;
+    }
+    Ok(())
+}
+
+/// Readers count the chain's manifests: an append to a chain of `manifests`
+/// must leave it within `most`.
+fn check_appendable(manifests: u64, most: u64) -> Result<()> {
+    if manifests >= most {
+        return Err(Error::Usage(format!(
+            "the archive has {most} manifests, a reader's default max-manifests: it takes no more appends"
+        )));
     }
     Ok(())
 }
@@ -991,7 +1044,12 @@ struct ReaderState {
     manifest_digest: Digest,
     /// Blob offsets by the DER of their key.
     blob_index: BTreeMap<Vec<u8>, u64>,
+    /// For each blob's offset, how many plugin steps the chain's table held
+    /// after the delta that lists it: its codec's index must be below.
+    blob_steps: BTreeMap<u64, u64>,
     max_manifest: u64,
+    /// Most manifests the chain may have.
+    max_manifests: u64,
     /// Most records [`ReaderState::check_chain`] walks before it gives up.
     max_records: usize,
     max_blob_prefix: u64,
@@ -1153,14 +1211,22 @@ impl ReaderState {
             header,
             header_digest,
             header_end,
-            manifest: manifest.clone(),
+            // Filled in by load_chain.
+            manifest: Manifest {
+                blobs: Vec::new(),
+                contents: Vec::new(),
+                files: Vec::new(),
+                ..manifest.clone()
+            },
             newest: manifest,
             history: Vec::new(),
             manifests_total: 0,
             manifest_offset,
             manifest_digest: trailer.manifest_digest,
             blob_index: BTreeMap::new(),
+            blob_steps: BTreeMap::new(),
             max_manifest,
+            max_manifests: limits.max_manifests,
             max_records: usize::try_from(limits.max_records).unwrap_or(usize::MAX),
             max_blob_prefix: limits.max_blob_prefix,
             chain_table: Vec::new(),
@@ -1178,39 +1244,53 @@ impl ReaderState {
     /// included, and every blob a delta lists must lie between the header
     /// (or, sealed, the key epoch record) and that delta's own manifest.
     fn load_chain(&mut self, inner: &mut dyn ReadSeek, newest_len: u64) -> Result<()> {
-        let (older, total) = self.read_chain(inner)?;
-        let most = match &self.sealed {
-            Some(_) => max_sealed_manifest(self.max_manifest),
-            None => self.max_manifest,
-        };
-        self.manifests_total = total.saturating_add(newest_len);
-        if self.manifests_total > most {
-            return format_err("the manifests are too large: together they pass max-manifest");
-        }
+        let (older, total) = self.read_chain(inner, newest_len)?;
+        self.manifests_total = total;
         let lo = self
             .sealed
             .as_ref()
             .map_or(self.header_end, |s| s.key_epoch.1);
-        let newest = std::mem::replace(&mut self.newest, self.manifest.clone());
         let mut tree = Tree::default();
         let mut tables = Vec::with_capacity(older.len() + 1);
         let mut history = Vec::with_capacity(older.len() + 1);
-        for (offset, m) in older
-            .iter()
-            .map(|(o, m)| (*o, m))
-            .chain(std::iter::once((self.manifest_offset, &newest)))
+        let mut steps = 0u64;
+        let mut blob_steps = BTreeMap::new();
+        // Contents naming an index only a later delta's table holds; an
+        // index past the whole table is refused where it is used.
+        let mut early = Vec::new();
+        for (offset, mut m) in older
+            .into_iter()
+            .chain(std::iter::once((self.manifest_offset, self.newest.clone())))
         {
             if m.blobs.iter().any(|b| b.offset < lo || b.offset >= offset) {
                 return format_err(format!(
                     "the manifest at {offset} lists a blob outside the records before it"
                 ));
             }
+            // An index counts in the table as it stands after this delta, so
+            // a later append can't change what an earlier one meant.
+            let table = m.transforms_used.take().unwrap_or_default();
+            steps += table.len() as u64;
+            early.extend(
+                m.contents
+                    .iter()
+                    .flat_map(|c| &c.prep)
+                    .filter_map(|p| match p.kind {
+                        StepId::Plugin(i) if i >= steps => Some((offset, i)),
+                        _ => None,
+                    }),
+            );
+            blob_steps.extend(m.blobs.iter().map(|b| (b.offset, steps)));
+            tables.push(table);
             history.push(tree.apply(m, offset)?);
-            tables.push(m.transforms_used.clone().unwrap_or_default());
+        }
+        if let Some((offset, i)) = early.into_iter().find(|(_, i)| *i < steps) {
+            return format_err(format!(
+                "a content in the manifest at {offset} names plugin step {i}, which only a later append's table holds"
+            ));
         }
         self.chain_table = crate::steps::join_tables(tables, self.max_plugin_steps)?;
-        self.manifest = tree.manifest(&newest);
-        self.newest = newest;
+        self.manifest = tree.manifest(&self.newest);
         self.history = history;
         self.blob_index = self
             .manifest
@@ -1218,15 +1298,14 @@ impl ReaderState {
             .iter()
             .map(|b| (b.key.der_key(), b.offset))
             .collect();
+        self.blob_steps = blob_steps;
         Ok(())
     }
 
     /// The table of plugin steps that indexes count in: every manifest's
-    /// own table, oldest first. Reads each older manifest back along
-    /// `previous` the first time it is asked, checking each against its
-    /// trailer's digest and the header, and at most `max-records` of them.
-    fn chain_table(&mut self, _inner: &mut dyn ReadSeek) -> Result<&[TransformUse]> {
-        Ok(&self.chain_table)
+    /// own table, oldest first, joined when the archive was opened.
+    fn chain_table(&self) -> &[TransformUse] {
+        &self.chain_table
     }
 
     /// Read every manifest older than the newest back along `previous`,
@@ -1236,13 +1315,21 @@ impl ReaderState {
     /// epoch record) before it. Reads at most `max-records` records. Gives
     /// the manifests oldest first, with their offsets, and the sum of their
     /// stored sizes.
-    fn read_chain(&self, inner: &mut dyn ReadSeek) -> Result<(Vec<(u64, Manifest)>, u64)> {
+    fn read_chain(
+        &self,
+        inner: &mut dyn ReadSeek,
+        newest_len: u64,
+    ) -> Result<(Vec<(u64, Manifest)>, u64)> {
         let sealed = self.sealed.as_ref();
         let key_epoch = sealed.map(|s| s.key_epoch.0);
         let hash = self.header.digest_algorithm;
         let mut count = self.newest.transforms_used.as_ref().map_or(0, Vec::len) as u64;
         let mut manifests = Vec::new();
-        let mut total = 0u64;
+        let mut total = newest_len;
+        let most = match sealed {
+            Some(_) => max_sealed_manifest(self.max_manifest),
+            None => self.max_manifest,
+        };
         let mut previous = self.newest.previous;
         let mut want = self.newest.previous_digest.clone();
         let mut hi = self.manifest_offset;
@@ -1254,16 +1341,28 @@ impl ReaderState {
             if records > self.max_records {
                 return format_err(format!("more than {} records", self.max_records));
             }
+            // The newest and every older one read so far, and this one.
+            if manifests.len() as u64 + 2 > self.max_manifests {
+                return format_err(format!(
+                    "more than {} manifests: the chain passes max-manifests",
+                    self.max_manifests
+                ));
+            }
             let (hdr, len, digest, tend) =
                 check_previous(inner, offset, (self.header_end, hi), sealed.is_some())?;
-            check_between(inner, (tend, hi), &mut records, self.max_records, None)?;
+            check_between(
+                inner,
+                (tend, hi),
+                &mut records,
+                self.max_records,
+                (sealed.is_some(), None),
+            )?;
             digest.check(hash, "a trailer's manifest digest")?;
-            let most = match sealed {
-                Some(_) => max_sealed_manifest(self.max_manifest),
-                None => self.max_manifest,
-            };
+            if len > most {
+                return format_err(format!("the manifest at {offset} is too large"));
+            }
             total = total.saturating_add(len);
-            if len > most || total > most {
+            if total > most {
                 return format_err("the manifests are too large: together they pass max-manifest");
             }
             inner.seek(SeekFrom::Start(offset + hdr))?;
@@ -1324,7 +1423,7 @@ impl ReaderState {
             (self.header_end, hi),
             &mut records,
             self.max_records,
-            key_epoch,
+            (sealed.is_some(), key_epoch),
         )?;
         manifests.reverse();
         Ok((manifests, total))
@@ -1569,6 +1668,15 @@ impl ReaderState {
         if info.key != *key {
             return format_err("blob record's key doesn't match the manifest");
         }
+        // An index past the whole table is refused where it is resolved.
+        if let StepId::Plugin(i) = info.codec.codec
+            && i >= self.blob_steps.get(&offset).copied().unwrap_or(0)
+            && i < self.chain_table.len() as u64
+        {
+            return format_err(format!(
+                "the blob at {offset} names plugin step {i}, which only a later append's table holds"
+            ));
+        }
         match (&self.sealed, &info.sealing) {
             (None, None) => {}
             (Some(s), Some(b)) if b.epoch == s.epoch => {}
@@ -1783,7 +1891,8 @@ impl<R: Read + Seek> ContainerReader<R> {
     /// The archive's tree: every manifest of the chain applied in order, as
     /// one manifest. Its `previous`, `previous_digest` and table of plugin
     /// steps are the newest delta's own; [`Self::transforms`] gives the
-    /// chain's whole table.
+    /// chain's whole table. No record holds it: a digest or signature
+    /// covers the stored records, so check [`Self::newest_delta`] instead.
     #[must_use]
     pub fn manifest(&self) -> &Manifest {
         &self.state.manifest
@@ -1827,14 +1936,14 @@ impl<R: Read + Seek> ContainerReader<R> {
     }
 
     /// The table of plugin steps that blobs and prep steps index into: the
-    /// tables of every manifest in the chain, oldest first. The first call
-    /// reads the older manifests back along `previous`.
+    /// tables of every manifest in the chain, oldest first, joined when the
+    /// archive was opened. Each index is also below the table as it stood at
+    /// the delta that lists it.
     ///
     /// # Errors
-    /// If an older manifest is damaged, too large or breaks a table rule,
-    /// or an entry appears twice in the chain.
+    /// None since the table is joined at open; kept for callers.
     pub fn transforms(&mut self) -> Result<&[TransformUse]> {
-        self.state.chain_table(&mut self.inner)
+        Ok(self.state.chain_table())
     }
 
     /// Read a blob record's fields, up to its payload.
@@ -2316,6 +2425,11 @@ impl WriterState {
         if !self.has_content(&entry.content) {
             return Err(Error::Usage(format!("no content for {:?}", entry.path)));
         }
+        if !self.files.contains_key(&entry.path)
+            && let Some(e) = file_and_folder(&self.files, &entry.path)
+        {
+            return Err(Error::Usage(format!("the archive would have {e}")));
+        }
         self.files.insert(entry.path.clone(), entry);
         Ok(())
     }
@@ -2470,8 +2584,16 @@ impl WriterState {
         };
         let base = Base {
             blobs: m.blobs.iter().map(|b| b.key.der_key()).collect(),
-            contents: m.contents.iter().map(|c| c.original_digest.der_key()).collect(),
-            files: m.files.iter().map(|f| (f.path.clone(), f.clone())).collect(),
+            contents: m
+                .contents
+                .iter()
+                .map(|c| c.original_digest.der_key())
+                .collect(),
+            files: m
+                .files
+                .iter()
+                .map(|f| (f.path.clone(), f.clone()))
+                .collect(),
             manifests_total: reader.manifests_total,
         };
         Self {
@@ -2528,7 +2650,7 @@ impl WriterState {
             let StepId::Plugin(i) = prior.blob_info(inner, key)?.codec.codec else {
                 return Ok(None);
             };
-            crate::steps::resolve(prior.chain_table(inner)?, i, crate::steps::Role::Codec)
+            crate::steps::resolve(prior.chain_table(), i, crate::steps::Role::Codec)
                 .map(|t| Some(t.clone()))
         })();
         inner.seek(SeekFrom::Start(pos))?;
@@ -2537,18 +2659,12 @@ impl WriterState {
 
     /// The index of `step` in the chain's table: its entry if the chain or
     /// this manifest lists it already, otherwise a new entry in this
-    /// manifest. Leaves `inner` where it was.
-    fn step_index(&mut self, inner: &mut dyn ReadSeek, step: &TransformUse) -> Result<u64> {
+    /// manifest.
+    fn step_index(&mut self, step: &TransformUse) -> Result<u64> {
         self.usable()?;
         crate::steps::check_table(Some(std::slice::from_ref(step)))
             .map_err(|e| Error::Usage(format!("a plugin step a writer can't record: {e}")))?;
-        let pos = inner.stream_position()?;
-        let old = match self.prior.as_mut() {
-            Some(prior) => prior.chain_table(inner).map(<[TransformUse]>::to_vec),
-            None => Ok(Vec::new()),
-        };
-        inner.seek(SeekFrom::Start(pos))?;
-        let old = old?;
+        let old = self.prior.as_ref().map_or(&[][..], |p| p.chain_table());
         if let Some(i) = old.iter().position(|t| t == step) {
             return Ok(i as u64);
         }
@@ -2616,7 +2732,7 @@ impl WriterState {
             return Ok(());
         };
         if !prep.is_empty() {
-            let mut table = prior.chain_table(inner)?.to_vec();
+            let mut table = prior.chain_table().to_vec();
             table.extend(self.new_steps.iter().cloned());
             for i in prep {
                 resolve(&table, i, Role::Prep)?;
@@ -2626,7 +2742,7 @@ impl WriterState {
             if prior.blob_index.contains_key(&part.der_key())
                 && let StepId::Plugin(i) = prior.blob_info(inner, part)?.codec.codec
             {
-                resolve(prior.chain_table(inner)?, i, Role::Codec)?;
+                resolve(prior.chain_table(), i, Role::Codec)?;
             }
         }
         Ok(())
@@ -2793,9 +2909,9 @@ impl<F: Read + Write + Seek> ContainerWriter<F> {
     /// (a delta over the tree the chain builds, with `previous` set) and a
     /// new trailer go after the old trailer; nothing already written changes.
     ///
-    /// Before anything is written, the older manifests are read back along
-    /// `previous`, checking every hop's digest, as the table of plugin steps
-    /// needs; so this reads each manifest in the chain once.
+    /// Before anything is written, the archive is opened as a reader opens
+    /// it, reading every manifest of the chain once and checking every hop,
+    /// and an archive with a reader's default `max-manifests` is refused.
     ///
     /// # Errors
     /// If the archive can't be read, or its chain of manifests is broken.
@@ -2813,11 +2929,11 @@ impl<F: Read + Write + Seek> ContainerWriter<F> {
     /// [`Error::Usage`] when `dec` holds a password or a key and the
     /// archive is plain, since the append would leave the earlier files in the clear.
     pub fn append_decrypting(mut file: F, dec: &Decryption) -> Result<Self> {
-        let mut reader = ReaderState::open(&mut file, &ReaderLimits::default(), dec)
-            .map_err(append_open_error)?;
-        // Walk the chain back to the first manifest, checking every hop's
-        // digest, so an append never extends a chain that is already broken.
-        reader.chain_table(&mut file)?;
+        // Opening reads the whole chain back to the first manifest, checking
+        // every hop, so an append never extends a chain that is already broken.
+        let limits = ReaderLimits::default();
+        let reader = ReaderState::open(&mut file, &limits, dec).map_err(append_open_error)?;
+        check_appendable(reader.history.len() as u64, limits.max_manifests)?;
         let pos = file.seek(SeekFrom::End(0))?;
         let state = WriterState::for_append(reader, pos);
         Ok(Self { out: file, state })
@@ -2850,7 +2966,7 @@ impl<F: Read + Write + Seek> ContainerWriter<F> {
     /// [`Error::Usage`] for a step a reader would refuse, [`Error::Limit`]
     /// past the default `max-plugin-steps`, or if the archive can't be read.
     pub fn step_index(&mut self, step: &TransformUse) -> Result<u64> {
-        self.state.step_index(&mut self.out, step)
+        self.state.step_index(step)
     }
 }
 
@@ -3531,9 +3647,10 @@ mod tests {
             .expect("walk")
             .len()
             - 1;
-        let e = ContainerReader::open_with_limits(Cursor::new(bytes.clone()), &limits(n as u64 - 1))
-            .expect_err("one too many")
-            .to_string();
+        let e =
+            ContainerReader::open_with_limits(Cursor::new(bytes.clone()), &limits(n as u64 - 1))
+                .expect_err("one too many")
+                .to_string();
         assert!(e.contains(&format!("more than {} records", n - 1)), "{e}");
         ContainerReader::open_with_limits(Cursor::new(bytes), &limits(n as u64)).expect("all");
     }
@@ -4628,10 +4745,183 @@ mod tests {
         // read: its trailer's digest here is no digest of it.
         let mut good = vec![0xa2, 0x00];
         good.extend(Trailer::record(mo, Digest::of(HashAlgorithm::Sha2_256, b"x")).expect("t"));
-        let err = with_records_before(&good)
-            .expect_err("read and digested")
-            .to_string();
-        assert!(err.contains(&format!("the manifest at {mo}")), "{err}");
+        match with_records_before(&good) {
+            Err(Error::DigestMismatch(m)) => assert!(m.contains(&format!("at {mo}")), "{m}"),
+            other => panic!("read and digested: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_index_counts_in_the_table_as_it_stands_at_its_delta() {
+        let mut bytes = sample(HashAlgorithm::Sha2_256);
+        for name in ["c.txt", "d.txt"] {
+            let mut w = ContainerWriter::append(Cursor::new(bytes)).expect("append");
+            add_stored(&mut w, name, name.as_bytes());
+            bytes = w.finish().expect("finish").into_inner();
+        }
+        // The first manifest's content names step 0, which only the second
+        // manifest's table adds.
+        let prep = |m: &mut Manifest| {
+            let c = &mut m.contents[0];
+            c.prep = vec![crate::format::PrepStep {
+                kind: StepId::Plugin(0),
+                implementation: None,
+                reversible: true,
+                output_size: c.original_size,
+                params: None,
+            }];
+            c.prepped_size = Some(c.original_size);
+        };
+        let early = rechain(&bytes, |i, m, _| match i {
+            0 => prep(m),
+            1 => m.transforms_used = Some(vec![step(1)]),
+            _ => {}
+        });
+        let err = open_err(early);
+        assert!(err.contains("only a later append's table holds"), "{err}");
+        // In the same delta as its table, it opens.
+        let same = rechain(&bytes, |i, m, _| {
+            if i == 0 {
+                prep(m);
+                m.transforms_used = Some(vec![step(1)]);
+            }
+        });
+        ContainerReader::open(Cursor::new(same)).expect("opens");
+        // Past the whole table, it is left to where it is resolved.
+        let past = rechain(&bytes, |i, m, _| {
+            if i == 0 {
+                prep(m);
+            }
+        });
+        ContainerReader::open(Cursor::new(past)).expect("opens");
+    }
+
+    #[test]
+    fn a_blob_index_counts_in_the_table_as_it_stands_at_its_append() {
+        let mut w =
+            ContainerWriter::create(Cursor::new(Vec::new()), &header(HashAlgorithm::Sha2_256))
+                .expect("create");
+        let key = w.digester().digest(b"by a plugin");
+        let codec = CodecInfo {
+            codec: StepId::Plugin(0),
+            implementation: None,
+            params: None,
+        };
+        w.write_blob(key.clone(), codec, 11, &mut Cursor::new(b"by a plugin"))
+            .expect("blob");
+        w.add_content(Content {
+            original_digest: key.clone(),
+            original_size: 11,
+            prep: vec![],
+            parts: vec![key.clone()],
+            restored_digest: None,
+            prepped_size: None,
+        })
+        .expect("content");
+        w.add_file(FileEntry {
+            path: "p.bin".into(),
+            content: key.clone(),
+            modified: None,
+            mode: None,
+        })
+        .expect("file");
+        let first = w.finish().expect("finish").into_inner();
+        let mut w = ContainerWriter::append(Cursor::new(first)).expect("append");
+        add_stored(&mut w, "b.txt", b"b");
+        let bytes = w.finish().expect("finish").into_inner();
+        // The second manifest's table adds step 0 after the blob was written.
+        let later = rechain(&bytes, |i, m, _| {
+            if i == 1 {
+                m.transforms_used = Some(vec![step(1)]);
+            }
+        });
+        let mut r = ContainerReader::open(Cursor::new(later)).expect("opens");
+        let err = r.blob_info(&key).expect_err("later").to_string();
+        assert!(err.contains("only a later append's table holds"), "{err}");
+        // In its own manifest's table, it reads.
+        let own = rechain(&bytes, |i, m, _| {
+            if i == 0 {
+                m.transforms_used = Some(vec![step(1)]);
+            }
+        });
+        let mut r = ContainerReader::open(Cursor::new(own)).expect("opens");
+        r.blob_info(&key).expect("in its table");
+    }
+
+    #[test]
+    fn an_older_delta_lists_only_blobs_before_it() {
+        let mut bytes = sample(HashAlgorithm::Sha2_256);
+        let mut w = ContainerWriter::append(Cursor::new(bytes)).expect("append");
+        add_stored(&mut w, "c.txt", b"c");
+        bytes = w.finish().expect("finish").into_inner();
+        let mut w = ContainerWriter::append(Cursor::new(bytes)).expect("append");
+        add_stored(&mut w, "d.txt", b"d");
+        bytes = w.finish().expect("finish").into_inner();
+        let moved = rechain(&bytes, |i, m, _| {
+            if i == 1 {
+                m.blobs[0].offset = 0;
+            }
+        });
+        let err = open_err(moved);
+        assert!(
+            err.contains("lists a blob outside the records before it"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_writer_refuses_what_readers_would() {
+        let mut w =
+            ContainerWriter::append(Cursor::new(sample(HashAlgorithm::Sha2_256))).expect("append");
+        let err = w.remove("nowhere.txt").expect_err("missing").to_string();
+        assert!(err.contains("isn't in the archive"), "{err}");
+        // The chain's manifests together, past a reader's limit.
+        add_stored(&mut w, "c.txt", b"c");
+        let total = w.state.base.as_ref().expect("an append").manifests_total;
+        w.state.max_manifest = total + 16;
+        let err = w.finish().expect_err("together").to_string();
+        assert!(err.contains("too large together"), "{err}");
+        // A chain at a reader's manifest count takes no more appends.
+        let err = check_appendable(4, 4).expect_err("full").to_string();
+        assert!(err.contains("takes no more appends"), "{err}");
+        check_appendable(3, 4).expect("room");
+    }
+
+    #[test]
+    fn a_second_key_epoch_needs_a_newer_lysis() {
+        let bytes = sealed_sample();
+        let r = open_sealed(bytes.clone(), &ReaderLimits::default()).expect("open");
+        let (ke_at, ke_end) = r.state.sealed.as_ref().expect("sealed").key_epoch;
+        let ke =
+            bytes[usize::try_from(ke_at).expect("s")..usize::try_from(ke_end).expect("s")].to_vec();
+        let len = ke.len() as u64;
+        let mut records = 0;
+        let err = check_between(
+            &mut Cursor::new(ke.clone()),
+            (0, len),
+            &mut records,
+            9,
+            (true, None),
+        )
+        .expect_err("second");
+        assert!(matches!(err, Error::Unsupported(_)), "{err}");
+        let err = check_between(
+            &mut Cursor::new(ke.clone()),
+            (0, len),
+            &mut records,
+            9,
+            (false, None),
+        )
+        .expect_err("plain");
+        assert!(err.to_string().contains("out of place"), "{err}");
+        check_between(
+            &mut Cursor::new(ke),
+            (0, len),
+            &mut records,
+            9,
+            (true, Some(0)),
+        )
+        .expect("its own");
     }
 
     #[test]

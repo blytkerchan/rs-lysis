@@ -138,6 +138,6 @@ Feature: Delta manifests
     And opening the archive with a limit of 3 manifests succeeds
 
   Scenario: A single older manifest over the limit is named
-    Given an archive holding 40 small files
-    When I append the file "b.txt" containing "two"
+    Given an archive holding 80 small files
+    When I append 40 more small files
     Then opening the archive with a manifest limit just above the newest manifest fails, saying "is too large"

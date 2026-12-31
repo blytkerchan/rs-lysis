@@ -1157,7 +1157,8 @@ mod tests {
         let mut w = ArchiveWriter::append(out, opts.clone()).expect("append");
         w.add_reader("a.txt", &mut &b"alpha, changed"[..], meta())
             .expect("replace");
-        w.add_reader("e.txt", &mut &b"echo"[..], meta()).expect("add");
+        w.add_reader("e.txt", &mut &b"echo"[..], meta())
+            .expect("add");
         w.remove("b.txt").expect("remove");
         let (out, _) = w.finish().expect("finish");
         let mut w = ArchiveWriter::append(out, opts.clone()).expect("append");

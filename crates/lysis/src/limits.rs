@@ -52,6 +52,15 @@ pub const MAX_RECORDS: LimitSpec = LimitSpec {
     default: 1 << 24,
     ceiling: 1 << 32,
 };
+/// `max-manifests`: most manifests in the chain, the first and one per
+/// append. Opening an archive reads and holds every one, so this bounds
+/// that work beside `max-manifest`, which bounds their size.
+pub const MAX_MANIFESTS: LimitSpec = LimitSpec {
+    name: "max-manifests",
+    floor: 1,
+    default: 1 << 16,
+    ceiling: 1 << 24,
+};
 /// `max-zstd-window-log`: largest zstd window, as a power of two, per decode.
 pub const MAX_ZSTD_WINDOW_LOG: LimitSpec = LimitSpec {
     name: "max-zstd-window-log",
@@ -169,7 +178,7 @@ pub fn check_one(spec: &LimitSpec, value: u64) -> Result<()> {
 }
 
 /// How many limits there are.
-pub const COUNT: usize = 9;
+pub const COUNT: usize = 10;
 
 /// Every limit, for listing and for checking a configuration.
 pub const ALL: [LimitSpec; COUNT] = [
@@ -182,6 +191,7 @@ pub const ALL: [LimitSpec; COUNT] = [
     MAX_PLUGIN_STEPS,
     MAX_PLUGIN_STREAM,
     MAX_KEY_EPOCH,
+    MAX_MANIFESTS,
 ];
 
 /// The limits a reader applies.
@@ -205,6 +215,8 @@ pub struct ReaderLimits {
     pub max_plugin_stream: u64,
     /// See [`MAX_KEY_EPOCH`].
     pub max_key_epoch: u64,
+    /// See [`MAX_MANIFESTS`].
+    pub max_manifests: u64,
 }
 
 impl Default for ReaderLimits {
@@ -219,6 +231,7 @@ impl Default for ReaderLimits {
             max_plugin_steps: MAX_PLUGIN_STEPS.default,
             max_plugin_stream: MAX_PLUGIN_STREAM.default,
             max_key_epoch: MAX_KEY_EPOCH.default,
+            max_manifests: MAX_MANIFESTS.default,
         }
     }
 }
@@ -237,6 +250,7 @@ impl ReaderLimits {
             (MAX_PLUGIN_STEPS, self.max_plugin_steps),
             (MAX_PLUGIN_STREAM, self.max_plugin_stream),
             (MAX_KEY_EPOCH, self.max_key_epoch),
+            (MAX_MANIFESTS, self.max_manifests),
         ]
     }
 
@@ -254,6 +268,7 @@ impl ReaderLimits {
             max_plugin_steps: v[6],
             max_plugin_stream: v[7],
             max_key_epoch: v[8],
+            max_manifests: v[9],
         }
     }
 
@@ -275,9 +290,9 @@ mod tests {
 
     #[test]
     fn values_round_trip() {
-        let l = ReaderLimits::from_values([1, 2, 3, 4, 5, 6, 7, 8, 9]);
+        let l = ReaderLimits::from_values([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
         let v: Vec<u64> = l.values().iter().map(|x| x.1).collect();
-        assert_eq!(v, [1, 2, 3, 4, 5, 6, 7, 8, 9]);
+        assert_eq!(v, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
         for (i, (spec, _)) in l.values().iter().enumerate() {
             assert_eq!(*spec, ALL[i]);
         }
