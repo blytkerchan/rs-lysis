@@ -78,7 +78,8 @@ enum Command {
         #[arg(required = true, value_name = "PATH")]
         paths: Vec<PathBuf>,
         /// Also remove, under the paths given, every file the archive holds
-        /// that is no longer on disk.
+        /// that is no longer on disk. Its name and data stay readable in the
+        /// archive file.
         #[arg(long)]
         mirror: bool,
         #[command(flatten)]
@@ -87,7 +88,8 @@ enum Command {
         settings: SettingArgs,
     },
     /// Rename a file, or a folder with everything under it, in an archive.
-    /// Nothing is compressed again.
+    /// Nothing is compressed again. The old name stays readable in the
+    /// archive file.
     Rename {
         /// The archive.
         archive: PathBuf,
@@ -101,7 +103,7 @@ enum Command {
         settings: SettingArgs,
     },
     /// Remove files, or folders with everything under them, from an
-    /// archive. Their data stays in the archive file.
+    /// archive. Their names and data stay readable in the archive file.
     Remove {
         /// The archive.
         archive: PathBuf,
@@ -141,7 +143,7 @@ enum Command {
         #[arg(value_name = "PATH")]
         paths: Vec<String>,
         /// Extract the file or folder OLD under NEW, leaving the archive as
-        /// it is; repeat for more.
+        /// it is; the first `=` splits them. Repeat for more.
         #[arg(long = "as", value_name = "OLD=NEW", value_parser = parse_as)]
         renames: Vec<(String, String)>,
         #[command(flatten)]
@@ -737,24 +739,35 @@ fn append(
     err: &mut dyn Write,
 ) -> Done {
     let shown = archive.display();
-    // Collected before the archive is touched, so a bad path writes nothing.
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(archive)
+        .map_err(|e| failed(format!("{shown}: {e}")))?;
+    // One writer at a time: another append between this one's start and a
+    // cut-back would be cut off with it.
+    file.try_lock().map_err(|e| match e {
+        std::fs::TryLockError::WouldBlock => {
+            failed(format!("{shown}: another lysis is writing to this archive"))
+        }
+        std::fs::TryLockError::Error(e) => failed(format!("{shown}: {e}")),
+    })?;
+    // Collected before anything is written, so a bad path writes nothing.
     let found = match change {
         Change::Add { base, paths, .. } => {
             let mut found = files::collect_in(base, paths).map_err(|e| match e {
                 lysis::Error::Usage(_) => usage(e),
                 _ => failed(e),
             })?;
-            // The archive never goes into itself.
-            if let Ok(me) = std::fs::canonicalize(archive) {
-                let (mine, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut found.files)
-                    .into_iter()
-                    .partition(|f| std::fs::canonicalize(&f.path).is_ok_and(|p| p == me));
-                found.files = rest;
-                found.skipped.extend(
-                    mine.into_iter()
-                        .map(|f| (f.path, "it is the archive itself".to_owned())),
-                );
-            }
+            let me = file.metadata().map_err(failed)?;
+            let (mine, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut found.files)
+                .into_iter()
+                .partition(|f| same_file(&me, archive, &f.path));
+            found.files = rest;
+            found.skipped.extend(
+                mine.into_iter()
+                    .map(|f| (f.path, "it is the archive itself".to_owned())),
+            );
             for (path, why) in &found.skipped {
                 writeln!(err, "lysis: skipped {}: {why}", path.display()).map_err(failed)?;
             }
@@ -762,75 +775,118 @@ fn append(
         }
         _ => None,
     };
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(archive)
-        .map_err(|e| failed(format!("{shown}: {e}")))?;
+    append_collected(s, dec, (file, archive), change, found.as_ref(), out, err)
+}
+
+/// Whether `path` is the archive whose metadata is `me`: the same file,
+/// whatever name reaches it.
+#[cfg(unix)]
+fn same_file(me: &std::fs::Metadata, _archive: &Path, path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(path).is_ok_and(|m| m.dev() == me.dev() && m.ino() == me.ino())
+}
+
+/// Whether `path` is the archive: by its canonical path, on systems with
+/// no file ids in the standard library.
+#[cfg(not(unix))]
+fn same_file(_me: &std::fs::Metadata, archive: &Path, path: &Path) -> bool {
+    std::fs::canonicalize(archive).is_ok_and(|a| std::fs::canonicalize(path).is_ok_and(|p| p == a))
+}
+
+/// Do `change` in an append to the locked `file` at `archive`, and say what
+/// it did; on any failure, cut the file back to its length before.
+fn append_collected(
+    s: &Settings,
+    dec: Decryption,
+    (file, archive): (File, &Path),
+    change: &Change<'_>,
+    found: Option<&files::Collected>,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Done {
+    let shown = archive.display();
     let start = file.metadata().map_err(failed)?.len();
     let keep = file.try_clone().map_err(failed)?;
-    let done = append_to(s, dec, file, change, found.as_ref());
-    let (size, summary, removed) = match done {
+    let (size, summary, removed) = match append_to(s, dec, file, change, found) {
         Ok(d) => d,
         Err(e) => {
             // Cut back to the old trailer: the archive reads as it did.
-            keep.set_len(start)
-                .and_then(|()| keep.sync_all())
-                .map_err(|c| failed(format!("{shown}: {e}; and cutting it back failed: {c}")))?;
+            let grown = keep.metadata().map(|m| m.len() != start);
+            if !matches!(grown, Ok(false)) {
+                keep.set_len(start)
+                    .and_then(|()| keep.sync_all())
+                    .map_err(|c| {
+                        failed(format!("{shown}: {e}; and cutting it back failed: {c}"))
+                    })?;
+            }
             return Err(failed(format!("{shown}: {e}")));
         }
     };
     writeln!(out, "{shown}: {summary}; {} bytes added", size - start).map_err(failed)?;
-    if removed > 0 {
+    for p in &removed {
+        writeln!(err, "lysis: removed {}", escape(p.as_bytes())).map_err(failed)?;
+    }
+    if !removed.is_empty() || matches!(change, Change::Rename(..)) {
         writeln!(
             err,
-            "lysis: note: the removed files' data is still in the archive file, readable by anyone who can read it"
+            "lysis: note: the old names and the data are still in the archive file, readable by anyone who can read it; list --history shows them"
         )
         .map_err(failed)?;
     }
     Ok(())
 }
 
+/// The files under `roots` that the archive holds and that are no longer on
+/// disk under `base`. One that is there but wasn't collected (a link, a
+/// name the format refuses) is still there, so it stays.
+fn gone_from_disk<'a>(
+    held: impl Iterator<Item = &'a str>,
+    roots: &[String],
+    base: &Path,
+) -> Vec<String> {
+    held.filter(|p| {
+        roots.iter().any(|r| {
+            r.is_empty()
+                || p == r
+                || p.strip_prefix(r.as_str())
+                    .is_some_and(|t| t.starts_with('/'))
+        })
+    })
+    .filter(|p| {
+        let on_disk = base.join(p.split('/').collect::<PathBuf>());
+        matches!(std::fs::symlink_metadata(on_disk), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+    })
+    .map(str::to_owned)
+    .collect()
+}
+
 /// Do `change` in an append to `file`; give the new size, a summary and
-/// how many files it removed.
+/// the paths it removed.
 fn append_to(
     s: &Settings,
     dec: Decryption,
     file: File,
     change: &Change<'_>,
     found: Option<&files::Collected>,
-) -> Result<(u64, String, usize), lysis::Error> {
+) -> Result<(u64, String, Vec<String>), lysis::Error> {
     let mut w = ArchiveWriter::append_decrypting(file, s.options(), dec)?;
     let (summary, removed) = match change {
-        Change::Add { paths, mirror, .. } => {
+        Change::Add {
+            base,
+            paths,
+            mirror,
+        } => {
             let found = found.expect("collected");
-            let mut removed = 0usize;
+            let mut removed = Vec::new();
             if *mirror {
                 let roots: Vec<String> = paths
                     .iter()
                     .map(|p| files::archive_path_of(p))
                     .collect::<lysis::Result<_>>()?;
-                let on_disk: std::collections::BTreeSet<&str> = found
-                    .files
-                    .iter()
-                    .map(|f| f.archive_path.as_str())
-                    .collect();
-                let gone: Vec<String> = w
-                    .paths()
-                    .filter(|p| {
-                        roots.iter().any(|r| {
-                            r.is_empty()
-                                || p == r
-                                || p.strip_prefix(r.as_str())
-                                    .is_some_and(|t| t.starts_with('/'))
-                        }) && !on_disk.contains(p)
-                    })
-                    .map(str::to_owned)
-                    .collect();
-                for p in &gone {
+                removed = gone_from_disk(w.paths(), &roots, base);
+                for p in &removed {
                     w.remove(p)?;
                 }
-                removed = gone.len();
             }
             for f in &found.files {
                 w.add_file(&f.archive_path, &f.path, f.meta)
@@ -845,28 +901,33 @@ fn append_to(
             let n = report.files.len();
             file.sync_all()?;
             let size = file.metadata()?.len();
-            return Ok((
-                size,
-                format!(
-                    "{n} files, {written} compressed, {} already in the archive, {removed} removed",
-                    n - written
-                ),
-                removed,
-            ));
+            let summary = format!(
+                "{n} files, {written} compressed, {} already in the archive, {} removed",
+                n - written,
+                removed.len()
+            );
+            return Ok((size, summary, removed));
         }
         Change::Rename(old, new) => {
-            let moved = w.rename(old, new)?;
-            (
-                format!("renamed {} file{}", moved.len(), plural(moved.len())),
-                0,
-            )
+            let moved = w.rename(old.trim_end_matches('/'), new)?;
+            let n = moved.len();
+            (format!("renamed {n} file{}", plural(n)), Vec::new())
         }
         Change::Remove(paths) => {
-            let mut n = 0;
+            let mut gone: Vec<String> = Vec::new();
+            let mut roots: Vec<&str> = Vec::new();
             for p in *paths {
-                n += w.remove_tree(p.trim_end_matches('/'))?.len();
+                let p = p.trim_end_matches('/');
+                // A path an earlier one already took away is no error.
+                let covered =
+                    |r: &&str| p == *r || p.strip_prefix(*r).is_some_and(|t| t.starts_with('/'));
+                if !roots.iter().any(covered) {
+                    gone.extend(w.remove_tree(p)?);
+                    roots.push(p);
+                }
             }
-            (format!("removed {n} file{}", plural(n)), n)
+            let n = gone.len();
+            (format!("removed {n} file{}", plural(n)), gone)
         }
     };
     let (file, _) = w.finish().map_err(|e| e.error)?;
@@ -1073,6 +1134,131 @@ mod tests {
             "xz",
         ]);
         v
+    }
+
+    #[test]
+    fn a_failed_append_is_cut_back_and_a_second_writer_waits() {
+        let (d, out) = tree();
+        let dir = p(d.path());
+        let arch = p(&out);
+        let (code, _, e) = lysis(&fast(&[
+            "create",
+            "--no-config",
+            "-C",
+            &dir,
+            "-o",
+            &arch,
+            "in",
+        ]));
+        assert_eq!(code, 0, "{e}");
+        let before = fs::read(&out).expect("read");
+        fs::write(
+            d.path().join("big.txt"),
+            "words and more words ".repeat(400),
+        )
+        .expect("big");
+        let found = files::Collected {
+            files: vec![
+                files::SourceFile {
+                    archive_path: "big.txt".into(),
+                    path: d.path().join("big.txt"),
+                    meta: lysis::archive::FileMeta::default(),
+                },
+                // Gone by the time it is read: the append fails after the
+                // first file's blob is written.
+                files::SourceFile {
+                    archive_path: "gone.txt".into(),
+                    path: d.path().join("gone.txt"),
+                    meta: lysis::archive::FileMeta::default(),
+                },
+            ],
+            skipped: vec![],
+        };
+        let s = Settings::resolve(&SettingArgs::default(), &NoEnv).expect("settings");
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&out)
+            .expect("open");
+        let paths = [PathBuf::from(".")];
+        let change = Change::Add {
+            base: d.path(),
+            paths: &paths,
+            mirror: false,
+        };
+        let (mut o, mut e) = (Vec::new(), Vec::new());
+        let r = append_collected(
+            &s,
+            Decryption::default(),
+            (file, &out),
+            &change,
+            Some(&found),
+            &mut o,
+            &mut e,
+        );
+        let Err(Stop(code, why)) = r else {
+            panic!("the append should fail")
+        };
+        assert_eq!(code, FAILED, "{why}");
+        assert!(why.contains("gone.txt"), "{why}");
+        assert_eq!(fs::read(&out).expect("read"), before, "cut back");
+        // While one append holds the archive, another is refused.
+        let held = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&out)
+            .expect("open");
+        held.lock().expect("lock");
+        let (code, _, e) = lysis(&["remove", "--no-config", &arch, "in/a.txt"]);
+        assert_eq!(code, FAILED, "{e}");
+        assert!(e.contains("another lysis is writing"), "{e}");
+        drop(held);
+        assert_eq!(fs::read(&out).expect("read"), before);
+    }
+
+    #[test]
+    fn mirror_keeps_what_is_on_disk_but_not_collected() {
+        let (d, out) = tree();
+        let dir = p(d.path());
+        let arch = p(&out);
+        let (code, _, e) = lysis(&fast(&[
+            "create",
+            "--no-config",
+            "-C",
+            &dir,
+            "-o",
+            &arch,
+            "in",
+        ]));
+        assert_eq!(code, 0, "{e}");
+        // in/a.txt is now a link to a file elsewhere: skipped, still there.
+        #[cfg(unix)]
+        {
+            fs::rename(d.path().join("in/a.txt"), d.path().join("a-real.txt")).expect("mv");
+            std::os::unix::fs::symlink(d.path().join("a-real.txt"), d.path().join("in/a.txt"))
+                .expect("link");
+            let (code, o, e) = lysis(&fast(&[
+                "append",
+                "--no-config",
+                "--mirror",
+                "-C",
+                &dir,
+                &arch,
+                "in",
+            ]));
+            assert_eq!(code, 0, "{e}");
+            assert!(o.contains("0 removed"), "{o}");
+            assert!(e.contains("skipped"), "{e}");
+        }
+        // A removal named twice, or under one already named, is done once;
+        // a trailing slash names the folder.
+        let (code, o, e) = lysis(&["remove", "--no-config", &arch, "in/", "in/a.txt", "in"]);
+        assert_eq!(code, 0, "{e}");
+        assert!(o.contains("removed 2 files"), "{o}");
+        assert!(e.contains("lysis: removed in/empty"), "{e}");
+        let (code, _, e) = lysis(&["rename", "--no-config", &arch, "in/", "x"]);
+        assert_eq!(code, FAILED, "{e}");
+        assert!(e.contains("isn't in the archive"), "{e}");
     }
 
     #[test]

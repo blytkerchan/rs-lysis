@@ -471,10 +471,34 @@ struct Tree {
 /// On a system that folds case, or that refuses some names, refuse the
 /// rename to `new` that extract here would refuse: a rename is mostly for
 /// fixing a name this system can't take.
+/// Only the moved paths are checked, so names that already collide
+/// elsewhere in the archive can be fixed one rename at a time.
 #[cfg(any(windows, target_os = "macos"))]
-fn check_rename_here(files: &BTreeMap<String, FileEntry>, new: &str) -> Result<()> {
-    let paths: Vec<&str> = files.keys().map(String::as_str).collect();
-    crate::files::collisions(&paths, true)?;
+fn check_rename_here(
+    files: &BTreeMap<String, FileEntry>,
+    moved: &[(String, String)],
+    new: &str,
+) -> Result<()> {
+    let targets: std::collections::BTreeSet<&str> = moved.iter().map(|(_, t)| t.as_str()).collect();
+    let others: Vec<&str> = files
+        .keys()
+        .map(String::as_str)
+        .filter(|p| !targets.contains(p))
+        .collect();
+    for t in &targets {
+        let mut pair = vec![*t];
+        let folded = t.to_lowercase();
+        pair.extend(others.iter().copied().filter(|o| {
+            let o = o.to_lowercase();
+            o == folded
+                || o.strip_prefix(folded.as_str())
+                    .is_some_and(|r| r.starts_with('/'))
+                || folded
+                    .strip_prefix(o.as_str())
+                    .is_some_and(|r| r.starts_with('/'))
+        }));
+        crate::files::collisions(&pair, true)?;
+    }
     if cfg!(windows)
         && let Some(bad) = new.split('/').find(|c| crate::files::windows_refuses(c))
     {
@@ -487,7 +511,11 @@ fn check_rename_here(files: &BTreeMap<String, FileEntry>, new: &str) -> Result<(
 
 #[cfg(not(any(windows, target_os = "macos")))]
 #[allow(clippy::unnecessary_wraps)]
-const fn check_rename_here(_files: &BTreeMap<String, FileEntry>, _new: &str) -> Result<()> {
+const fn check_rename_here(
+    _files: &BTreeMap<String, FileEntry>,
+    _moved: &[(String, String)],
+    _new: &str,
+) -> Result<()> {
     Ok(())
 }
 
@@ -2546,7 +2574,7 @@ impl WriterState {
                 return Err(Error::Usage(format!("the archive would have {e}")));
             }
         }
-        check_rename_here(&files, new)?;
+        check_rename_here(&files, &moves, new)?;
         self.files = files;
         Ok(moves)
     }
