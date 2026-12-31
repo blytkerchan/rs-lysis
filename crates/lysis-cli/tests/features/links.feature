@@ -143,3 +143,38 @@ Feature: Symbolic links on the command line
     And the error output mentions "a link the archive doesn't hold"
     And "restored/in/l" doesn't exist
     And "restored/in/a.txt" doesn't exist
+
+  Scenario: A link out of the tree can be stored as a copy of its file
+    Given a folder "src/in" holding "a.txt" that starts with "alpha"
+    And a folder "lib" holding "x.txt" that starts with "far away"
+    And a link "src/in/out" to "../../lib/x.txt"
+    When I run lysis with "create --no-config --outside-links copy -C src -o out.lys in"
+    Then it succeeds
+    And the error output mentions "copied in/out"
+    When I run lysis with "extract --no-config out.lys -C restored"
+    Then it succeeds
+    And "restored/in/out" is a file, not a link
+    And "restored/in/out" holds the same bytes as "lib/x.txt"
+
+  Scenario: Only a file is copied for a link out of the tree
+    Given a folder "src/in" holding "a.txt" that starts with "alpha"
+    And a folder "lib" holding "x.txt" that starts with "far away"
+    And a link "src/in/far" to "../../lib"
+    And a link "src/in/gone" to "/nothing/here"
+    When I run lysis with "create --no-config --outside-links copy -C src -o out.lys in"
+    Then it succeeds
+    And the error output mentions "skipped in/far: it leads out of the archive, and only a file is copied"
+    And the error output mentions "skipped in/gone"
+    When I run lysis with "extract --no-config out.lys -C restored"
+    Then "restored/in/far" doesn't exist
+    And "restored/in/gone" doesn't exist
+
+  Scenario: An append can store a copy for a link out of the tree
+    Given a folder "src/in" holding "a.txt" that starts with "alpha"
+    And a folder "lib" holding "x.txt" that starts with "far away"
+    When I run lysis with "create --no-config -C src -o out.lys in"
+    And a link "src/in/out" to "../../lib/x.txt"
+    And I run lysis with "append --no-config --outside-links copy -C src out.lys in"
+    Then it succeeds
+    When I run lysis with "extract --no-config out.lys -C restored"
+    Then "restored/in/out" holds the same bytes as "lib/x.txt"

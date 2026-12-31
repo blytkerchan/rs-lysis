@@ -277,6 +277,13 @@ fn is_link_to(world: &mut CliWorld, path: String, target: String) {
     );
 }
 
+#[then(expr = "{string} is a file, not a link")]
+fn is_plain_file(world: &mut CliWorld, path: String) {
+    let p = world.dir().join(path);
+    let meta = fs::symlink_metadata(&p).expect("there");
+    assert!(meta.is_file(), "{} isn't a plain file", p.display());
+}
+
 #[then(expr = "{string} is an empty folder")]
 fn is_empty_folder(world: &mut CliWorld, path: String) {
     let p = world.dir().join(path);
