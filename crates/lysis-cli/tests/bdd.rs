@@ -255,7 +255,12 @@ fn a_folder_with_empty(world: &mut CliWorld, folder: String, empty: String) {
 fn is_empty_folder(world: &mut CliWorld, path: String) {
     let p = world.dir().join(path);
     assert!(p.is_dir(), "{} isn't a folder", p.display());
-    assert_eq!(fs::read_dir(&p).expect("ls").count(), 0, "{} isn't empty", p.display());
+    assert_eq!(
+        fs::read_dir(&p).expect("ls").count(),
+        0,
+        "{} isn't empty",
+        p.display()
+    );
 }
 
 #[when(expr = "{string} is deleted")]

@@ -441,6 +441,20 @@ pub struct FileEntry {
     pub mode: Option<u32>,
 }
 
+/// A folder with nothing under it, kept so that extract gives back the
+/// same tree. No file or other folder entry may lie under it.
+#[derive(Clone, Debug, Eq, PartialEq, Sequence)]
+pub struct FolderEntry {
+    /// Relative, '/'-separated, normalised path, by the file path rules.
+    pub path: String,
+    /// Modification time.
+    #[asn1(optional = "true")]
+    pub modified: Option<GeneralizedTime>,
+    /// POSIX permission bits.
+    #[asn1(optional = "true")]
+    pub mode: Option<u32>,
+}
+
 /// Where a blob record sits in the file.
 #[derive(Clone, Debug, Eq, PartialEq, Sequence)]
 pub struct BlobLocation {
@@ -511,8 +525,13 @@ pub struct Manifest {
     /// index. Each append keeps the previous table and adds at the end.
     #[asn1(context_specific = "4", optional = "true")]
     pub transforms_used: Option<Vec<TransformUse>>,
-    /// The paths this delta takes away from the tree before it, sorted and
-    /// unique; each must be there, and none may also be added here.
+    /// The empty folders this delta adds, sorted by path, with no
+    /// duplicates.
+    #[asn1(context_specific = "5", optional = "true")]
+    pub empty_folders: Option<Vec<FolderEntry>>,
+    /// The paths of files and empty folders this delta takes away from the
+    /// tree before it, sorted and unique; each must be there, and none may
+    /// also be added here.
     #[asn1(context_specific = "6", optional = "true")]
     pub removed: Option<Vec<String>>,
     /// The digest of the previous manifest record (its tag, length and
@@ -851,6 +870,11 @@ mod tests {
                 id: ObjectIdentifier::new_unwrap("1.3.6.1.4.1.49974.1.0.1.2.1.2.1"),
                 format_version: 1,
                 implementation: "lysis-preflate 0.1.0; preflate-rs 0.7.6".into(),
+            }]),
+            empty_folders: Some(vec![FolderEntry {
+                path: "e".into(),
+                modified: None,
+                mode: Some(0o755),
             }]),
             removed: Some(vec!["gone.txt".into()]),
             previous_digest: Some(Digest::of(hash, b"previous manifest")),
