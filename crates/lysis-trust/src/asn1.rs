@@ -10,7 +10,8 @@ use lysis_der::{choice_number, decode_explicit, explicit};
 pub struct AlgorithmIdentifier {
     /// The algorithm.
     pub algorithm: ObjectIdentifier,
-    /// Its parameters: absent for every algorithm plugin trust accepts.
+    /// Its parameters: absent for every algorithm plugin trust accepts, or
+    /// NULL for a SHA-2 digest in a timestamp (RFC 5754).
     #[asn1(optional = "true")]
     pub parameters: Option<Any>,
 }

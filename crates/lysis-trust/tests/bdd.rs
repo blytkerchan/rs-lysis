@@ -926,6 +926,72 @@ fn imprint_256(w: &mut TrustWorld) {
     w.token().imprint_alg = DigestAlgorithm::Sha256;
 }
 
+/// DER NULL, as parameters.
+const NULL: [u8; 2] = [0x05, 0x00];
+
+#[given("the timestamp's message imprint identifier has NULL parameters")]
+fn imprint_null(w: &mut TrustWorld) {
+    w.token().imprint_params = NULL.to_vec();
+}
+
+#[given("the timestamp's message imprint is made with SHA3-512 and NULL parameters")]
+fn imprint_sha3_null(w: &mut TrustWorld) {
+    w.token().imprint_alg = DigestAlgorithm::Sha3_512;
+    w.token().imprint_params = NULL.to_vec();
+}
+
+#[given("the timestamp's message imprint identifier has an OCTET STRING as parameters")]
+fn imprint_other_params(w: &mut TrustWorld) {
+    w.token().imprint_params = vec![0x04, 0x00];
+}
+
+#[given("the timestamp's attribute digest identifier has NULL parameters")]
+fn digest_null(w: &mut TrustWorld) {
+    w.token().digest_params = NULL.to_vec();
+    w.token().listed_params = NULL.to_vec();
+}
+
+#[given("the timestamp's message imprint identifier has a NULL that holds an octet")]
+fn imprint_full_null(w: &mut TrustWorld) {
+    w.token().imprint_params = vec![0x05, 0x01, 0x00];
+}
+
+#[given("the timestamp's attribute digest is made with SHA3-512 and NULL parameters")]
+fn digest_sha3_null(w: &mut TrustWorld) {
+    w.token().digest_alg = DigestAlgorithm::Sha3_512;
+    w.token().digest_params = NULL.to_vec();
+}
+
+#[given("the timestamp names its authority's certificate with SHA3-512 and NULL parameters")]
+fn ess_sha3_null(w: &mut TrustWorld) {
+    w.token().ess = Ess::AlgWith(DigestAlgorithm::Sha3_512, NULL.to_vec());
+}
+
+#[given("the timestamp's SignerInfo names its digest with NULL parameters")]
+fn signer_null(w: &mut TrustWorld) {
+    w.token().digest_params = NULL.to_vec();
+}
+
+#[given("the timestamp's SignedData also lists something that isn't an AlgorithmIdentifier")]
+fn listed_junk(w: &mut TrustWorld) {
+    w.token().listed_extra = Some(vec![0x30, 0x03, 0x02, 0x01, 0x01]);
+}
+
+#[given("the timestamp's SignedData lists its digest with NULL parameters")]
+fn listed_null(w: &mut TrustWorld) {
+    w.token().listed_params = NULL.to_vec();
+}
+
+#[given("the timestamp names its authority's certificate with SHA-512 and NULL parameters")]
+fn ess_sha512_null(w: &mut TrustWorld) {
+    w.token().ess = Ess::AlgWith(DigestAlgorithm::Sha512, NULL.to_vec());
+}
+
+#[given("the timestamp names its authority's certificate with SHA-256 and NULL parameters")]
+fn ess_sha256_null(w: &mut TrustWorld) {
+    w.token().ess = Ess::AlgWith(DigestAlgorithm::Sha256, NULL.to_vec());
+}
+
 #[given("the timestamp's attributes are digested with SHA-256")]
 fn attrs_256(w: &mut TrustWorld) {
     w.token().digest_alg = DigestAlgorithm::Sha256;
