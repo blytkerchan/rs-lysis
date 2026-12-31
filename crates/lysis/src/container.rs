@@ -1213,10 +1213,15 @@ impl ReaderState {
             header_end,
             // Filled in by load_chain.
             manifest: Manifest {
+                header_digest: manifest.header_digest.clone(),
+                previous: None,
+                chunking: None,
                 blobs: Vec::new(),
                 contents: Vec::new(),
                 files: Vec::new(),
-                ..manifest.clone()
+                transforms_used: None,
+                removed: None,
+                previous_digest: None,
             },
             newest: manifest,
             history: Vec::new(),
@@ -1280,7 +1285,11 @@ impl ReaderState {
                         _ => None,
                     }),
             );
-            blob_steps.extend(m.blobs.iter().map(|b| (b.offset, steps)));
+            // A blob listed again keeps the table of the delta that first
+            // listed it.
+            for b in &m.blobs {
+                blob_steps.entry(b.offset).or_insert(steps);
+            }
             tables.push(table);
             history.push(tree.apply(m, offset)?);
         }
@@ -1343,10 +1352,10 @@ impl ReaderState {
             }
             // The newest and every older one read so far, and this one.
             if manifests.len() as u64 + 2 > self.max_manifests {
-                return format_err(format!(
+                return Err(Error::Limit(format!(
                     "more than {} manifests: the chain passes max-manifests",
                     self.max_manifests
-                ));
+                )));
             }
             let (hdr, len, digest, tend) =
                 check_previous(inner, offset, (self.header_end, hi), sealed.is_some())?;
@@ -4837,6 +4846,26 @@ mod tests {
         });
         let mut r = ContainerReader::open(Cursor::new(later)).expect("opens");
         let err = r.blob_info(&key).expect_err("later").to_string();
+        assert!(err.contains("only a later append's table holds"), "{err}");
+        // Listing the blob again in that later delta changes nothing. The
+        // blob lies before the first manifest, so rechaining doesn't move it.
+        let at = ContainerReader::open(Cursor::new(bytes.clone()))
+            .expect("open")
+            .manifest()
+            .blobs
+            .iter()
+            .find(|b| b.key == key)
+            .expect("listed")
+            .clone();
+        let relisted = rechain(&bytes, |i, m, _| {
+            if i == 1 {
+                m.transforms_used = Some(vec![step(1)]);
+                m.blobs.push(at.clone());
+                m.blobs.sort_by_key(|b| b.key.der_key());
+            }
+        });
+        let mut r = ContainerReader::open(Cursor::new(relisted)).expect("opens");
+        let err = r.blob_info(&key).expect_err("relisted").to_string();
         assert!(err.contains("only a later append's table holds"), "{err}");
         // In its own manifest's table, it reads.
         let own = rechain(&bytes, |i, m, _| {

@@ -141,3 +141,17 @@ Feature: Delta manifests
     Given an archive holding 80 small files
     When I append 40 more small files
     Then opening the archive with a manifest limit just above the newest manifest fails, saying "is too large"
+
+  Scenario: A file can take the place of a folder that was removed
+    Given an archive holding "a/b.txt" containing "one"
+    When I append a delta that removes "a/b.txt"
+    And I append the file "a" containing "two"
+    Then the archive lists 1 file
+    And reading "a" gives "two"
+
+  Scenario: A folder can take the place of a file that was removed
+    Given an archive holding "a" containing "one"
+    When I append a delta that removes "a"
+    And I append the file "a/b.txt" containing "two"
+    Then the archive lists 1 file
+    And reading "a/b.txt" gives "two"
