@@ -19,9 +19,8 @@ use lysis::crypt::{
     PasswordBudget, PasswordLimits, PasswordSpec, SealWriter,
 };
 use lysis::format::{
-    FolderEntry,
-    ArchiveHeader, Codec, CodecInfo, Content, Digest, FileEntry, Manifest, PrepStep, RecordKind,
-    StepId, Trailer, TransformUse, VERSION_V1, encode_record,
+    ArchiveHeader, Codec, CodecInfo, Content, Digest, FileEntry, FolderEntry, Manifest, PrepStep,
+    RecordKind, StepId, Trailer, TransformUse, VERSION_V1, encode_record,
 };
 use lysis::format::{Argon2idParams, KeyEpoch, KeySlot, PasswordSlot};
 use lysis::limits::ReaderLimits;
@@ -381,6 +380,22 @@ fn append_file(world: &mut LibWorld, path: String, data: String) {
     cur.seek(SeekFrom::End(0)).expect("seek");
     let mut w = ContainerWriter::append(cur).expect("append");
     add_stored(&mut w, &path, data.as_bytes());
+    world.archive = w.finish().expect("finish").into_inner();
+}
+
+#[when(expr = "I append the empty folder {string} and the file {string} containing {string}")]
+fn append_folder_and_file(world: &mut LibWorld, folder: String, path: String, data: String) {
+    world.before_append = world.archive.clone();
+    let mut cur = Cursor::new(world.archive.clone());
+    cur.seek(SeekFrom::End(0)).expect("seek");
+    let mut w = ContainerWriter::append(cur).expect("append");
+    add_stored(&mut w, &path, data.as_bytes());
+    w.add_folder(FolderEntry {
+        path: folder,
+        modified: None,
+        mode: None,
+    })
+    .expect("folder");
     world.archive = w.finish().expect("finish").into_inner();
 }
 
@@ -4003,13 +4018,13 @@ fn also_lists_folder(world: &mut LibWorld, path: String) {
 #[when(expr = "the newest manifest also lists the empty folders {string} and then {string}")]
 fn also_lists_folders(world: &mut LibWorld, a: String, b: String) {
     rewrite_newest(world, |m| {
-        m.empty_folders.get_or_insert_with(Vec::new).extend(
-            [a, b].map(|path| FolderEntry {
+        m.empty_folders
+            .get_or_insert_with(Vec::new)
+            .extend([a, b].map(|path| FolderEntry {
                 path,
                 modified: None,
                 mode: None,
-            }),
-        );
+            }));
     });
 }
 

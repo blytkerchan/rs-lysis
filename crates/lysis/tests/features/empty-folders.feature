@@ -29,11 +29,18 @@ Feature: Empty folders
     When I rename "e" to "f/g" in an append
     Then the archive lists the empty folder "f/g"
 
-  Scenario: An empty folder entry with a file under it is refused
+  Scenario: One append that lists a path as both a file and an empty folder is refused
     Given an archive holding the file "a.txt" and the empty folder "e"
     When I append the file "b.txt" containing "b"
-    And the newest manifest also lists the empty folder "a.txt"
+    And the newest manifest also lists the empty folder "b.txt"
     Then opening the archive fails, saying "both a file"
+
+  Scenario: An empty folder can take a file's place, and a file a folder's
+    Given an archive holding the file "a.txt" and the empty folder "e"
+    When I append the empty folder "a.txt" and the file "e" containing "x"
+    Then the archive lists the empty folder "a.txt"
+    And append 2 of the history replaces "a.txt"
+    And append 2 of the history replaces "e"
 
   Scenario: An empty folder entry over another one is refused
     Given an archive holding the file "a.txt" and the empty folder "e/f"
