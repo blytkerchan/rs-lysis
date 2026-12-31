@@ -222,6 +222,43 @@ fn it_fails_with(world: &mut CliWorld, code: i32) {
     );
 }
 
+#[when(expr = "{string} gets an append that replaces {string}, adds {string} and removes {string}")]
+fn append_changes(
+    world: &mut CliWorld,
+    archive: String,
+    replaced: String,
+    added: String,
+    removed: String,
+) {
+    use lysis::archive::{ArchiveWriter, FileMeta, Options};
+    let path = world.dir().join(archive);
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&path)
+        .expect("archive");
+    let mut w = ArchiveWriter::append(file, Options::default()).expect("append");
+    w.add_reader(&replaced, &mut &b"new bytes"[..], FileMeta::default())
+        .expect("replace");
+    w.add_reader(&added, &mut &b"added bytes"[..], FileMeta::default())
+        .expect("add");
+    w.remove(&removed).expect("remove");
+    w.finish().map_err(|e| e.error).expect("finish");
+}
+
+#[then(expr = "the output has {int} line(s)")]
+fn output_lines(world: &mut CliWorld, n: usize) {
+    let stdout = world.stdout();
+    assert_eq!(stdout.lines().count(), n, "stdout was: {stdout}");
+}
+
+#[then(expr = "append {int} of the history {word} {string}")]
+fn history_line(world: &mut CliWorld, n: usize, change: String, path: String) {
+    let stdout = world.stdout();
+    let want = format!("{n}\t{change}\t{path}");
+    assert!(stdout.lines().any(|l| l == want), "stdout was: {stdout}");
+}
+
 #[then(expr = "the output starts with {string}")]
 fn output_starts_with(world: &mut CliWorld, prefix: String) {
     let stdout = world.stdout();
