@@ -1140,6 +1140,81 @@ mod tests {
         }
     }
 
+    /// An archive of three manifests: a create, an append that replaces,
+    /// adds and removes, and one that removes and adds a file back.
+    fn delta_archive(opts: &lysis::archive::Options) -> Vec<u8> {
+        use lysis::archive::{ArchiveWriter, FileMeta};
+        let meta = FileMeta::default;
+        let mut w = ArchiveWriter::create(Cursor::new(Vec::new()), opts.clone()).expect("create");
+        for (path, data) in [
+            ("a.txt", &b"alpha alpha alpha"[..]),
+            ("b.txt", b"bravo"),
+            ("c/d.txt", b"delta"),
+        ] {
+            w.add_reader(path, &mut &data[..], meta()).expect("add");
+        }
+        let (out, _) = w.finish().expect("finish");
+        let mut w = ArchiveWriter::append(out, opts.clone()).expect("append");
+        w.add_reader("a.txt", &mut &b"alpha, changed"[..], meta())
+            .expect("replace");
+        w.add_reader("e.txt", &mut &b"echo"[..], meta())
+            .expect("add");
+        w.remove("b.txt").expect("remove");
+        let (out, _) = w.finish().expect("finish");
+        let mut w = ArchiveWriter::append(out, opts.clone()).expect("append");
+        w.remove("c/d.txt").expect("remove");
+        w.add_reader("b.txt", &mut &b"bravo"[..], meta())
+            .expect("add back");
+        let (out, _) = w.finish().expect("finish");
+        out.into_inner()
+    }
+
+    fn delta_seeds() -> [(&'static str, Vec<u8>); 2] {
+        let plain = lysis::archive::Options::default();
+        let sealed = lysis::archive::Options {
+            encryption: Some(lysis::crypt::Encryption::new(vec![tiny_spec(b"fuzz")])),
+            ..lysis::archive::Options::default()
+        };
+        [
+            ("archives/deltas.lys", delta_archive(&plain)),
+            ("encrypted/deltas.lys", delta_archive(&sealed)),
+        ]
+    }
+
+    /// Write the seeds with delta manifests: `cargo test -p lysis-fuzz --
+    /// --ignored write_delta_seeds`.
+    #[test]
+    #[ignore = "rewrites the checked-in seeds"]
+    fn write_delta_seeds() {
+        for (name, bytes) in delta_seeds() {
+            let path = format!("{}/seeds/{name}", env!("CARGO_MANIFEST_DIR"));
+            std::fs::write(path, bytes).expect("write seed");
+        }
+    }
+
+    #[test]
+    fn the_delta_seeds_hold_three_deltas() {
+        for (name, _) in delta_seeds() {
+            let path = format!("{}/seeds/{name}", env!("CARGO_MANIFEST_DIR"));
+            let bytes = std::fs::read(path).expect("seed");
+            let dec = if name.starts_with("encrypted") {
+                fuzz_decryption()
+            } else {
+                lysis::crypt::Decryption::default()
+            };
+            let r = ContainerReader::open_decrypting(Cursor::new(&bytes[..]), &fuzz_limits(), &dec)
+                .expect("open");
+            let history = r.history();
+            assert_eq!(history.len(), 3, "{name}");
+            assert_eq!(history[1].removed, ["b.txt"], "{name}");
+            assert_eq!(history[2].removed, ["c/d.txt"], "{name}");
+            let paths: Vec<_> = r.manifest().files.iter().map(|f| f.path.as_str()).collect();
+            assert_eq!(paths, ["a.txt", "b.txt", "e.txt"], "{name}");
+            open_archive(&bytes);
+            encrypted_archive(&bytes);
+        }
+    }
+
     /// Write the encrypted seed with master key slots: `cargo test -p
     /// lysis-fuzz -- --ignored write_master_key_seed`.
     #[test]

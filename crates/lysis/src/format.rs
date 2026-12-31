@@ -486,13 +486,15 @@ impl ChunkingParams {
     }
 }
 
-/// The dictionary: every blob, content and path in the archive.
+/// One append's delta: the blobs, contents and files it adds or replaces,
+/// and the paths it removes, over the tree its `previous` manifest leaves.
+/// The first manifest is a delta over an empty archive.
 #[derive(Clone, Debug, Eq, PartialEq, Sequence)]
 pub struct Manifest {
     /// Digest of the DER `ArchiveHeader` (the value inside its record),
     /// with the header's hash. Binds the header to every manifest.
     pub header_digest: Digest,
-    /// Offset of the manifest this one supersedes. Required in every
+    /// Offset of the manifest this delta applies to. Required in every
     /// manifest after the first.
     #[asn1(context_specific = "0", optional = "true")]
     pub previous: Option<u64>,
@@ -509,6 +511,10 @@ pub struct Manifest {
     /// index. Each append keeps the previous table and adds at the end.
     #[asn1(context_specific = "4", optional = "true")]
     pub transforms_used: Option<Vec<TransformUse>>,
+    /// The paths this delta takes away from the tree before it, sorted and
+    /// unique; each must be there, and none may also be added here.
+    #[asn1(context_specific = "6", optional = "true")]
+    pub removed: Option<Vec<String>>,
     /// The digest of the previous manifest record (its tag, length and
     /// value, with the header's hash), the one `previous` points at; there
     /// exactly when `previous` is. It binds the whole chain to the newest
@@ -846,6 +852,7 @@ mod tests {
                 format_version: 1,
                 implementation: "lysis-preflate 0.1.0; preflate-rs 0.7.6".into(),
             }]),
+            removed: Some(vec!["gone.txt".into()]),
             previous_digest: Some(Digest::of(hash, b"previous manifest")),
         };
         let der = m.to_der().expect("encodes");

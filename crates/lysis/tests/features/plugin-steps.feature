@@ -108,7 +108,7 @@ Feature: Plugin steps in the format
     And its "a.txt" is a blob made by plugin step 0
     And it is appended to
     And its table lists the plugin step "1.3.6.1.4.1.49974.1.0.1.2.2.1.1" in format 1 by "lysis-openzl 0.1.0"
-    Then extracting "a.txt" fails, saying "lists the same plugin step twice"
+    Then opening the archive fails, saying "lists the same plugin step twice"
 
   Scenario: A prep step can't be used as a codec, nor a codec as a prep step
     Given a crafted archive

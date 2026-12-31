@@ -195,6 +195,9 @@ pub struct SettingArgs {
     /// Reader limit: largest key epoch record of an encrypted archive.
     #[arg(long, value_name = "SIZE", value_parser = parse_size)]
     pub max_key_epoch: Option<u64>,
+    /// Reader limit: most manifests in the chain, one per append.
+    #[arg(long, value_name = "N", value_parser = parse_count)]
+    pub max_manifests: Option<u64>,
     /// Use no plugins, even installed ones.
     #[arg(long)]
     pub no_plugins: bool,
@@ -254,6 +257,7 @@ impl SettingArgs {
             self.max_plugin_steps,
             self.max_plugin_stream,
             self.max_key_epoch,
+            self.max_manifests,
         ]
     }
 
@@ -366,6 +370,7 @@ struct FileSettings {
     max_plugin_steps: Option<CountValue>,
     max_plugin_stream: Option<SizeValue>,
     max_key_epoch: Option<SizeValue>,
+    max_manifests: Option<CountValue>,
     plugin_dir: Option<PathBuf>,
     plugin_max_memory: Option<SizeValue>,
     plugin_max_memory_ceiling: Option<SizeValue>,
@@ -455,6 +460,7 @@ impl FileSettings {
             self.max_plugin_steps.as_ref().map(|v| v.0),
             self.max_plugin_stream.as_ref().map(|v| v.0),
             self.max_key_epoch.as_ref().map(|v| v.0),
+            self.max_manifests.as_ref().map(|v| v.0),
         ]
     }
 }
@@ -854,6 +860,7 @@ fn show_limit(spec: &LimitSpec, v: u64) -> String {
         limits::MAX_RECORDS,
         limits::MAX_ZSTD_WINDOW_LOG,
         limits::MAX_PLUGIN_STEPS,
+        limits::MAX_MANIFESTS,
         limits::ARGON2_MAX_ITERATIONS,
         limits::ARGON2_MAX_PARALLELISM,
     ]

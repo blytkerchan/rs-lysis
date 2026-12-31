@@ -981,17 +981,21 @@ mod tests {
     }
 
     #[test]
-    fn a_file_and_a_folder_of_one_name_write_nothing() {
-        let bytes = archive(&[
-            ("a", b"file", FileMeta::default()),
-            ("a/b", b"under it", FileMeta::default()),
-        ]);
-        let out = tempfile::tempdir().expect("out");
-        let e = reader(bytes)
-            .extract_to(out.path(), &ExtractOptions::default())
+    fn a_file_and_a_folder_of_one_name_are_refused() {
+        // The writer refuses them, and so does opening an archive; extract
+        // checks again, also for names that fold to one another.
+        let mut w = ArchiveWriter::create(Cursor::new(Vec::new()), fast()).expect("create");
+        w.add_reader("a", &mut &b"file"[..], FileMeta::default())
+            .expect("add");
+        let e = w
+            .add_reader("a/b", &mut &b"under it"[..], FileMeta::default())
             .expect_err("collide");
         assert!(e.to_string().contains("under it"), "{e}");
-        assert_eq!(fs::read_dir(out.path()).expect("ls").count(), 0);
+        let e = collisions(&["a", "a/b"], false).expect_err("collide");
+        assert!(e.to_string().contains("under it"), "{e}");
+        let e = collisions(&["A", "a/b"], true).expect_err("collide");
+        assert!(e.to_string().contains("under it"), "{e}");
+        collisions(&["a", "ab/c"], false).expect("no collision");
     }
 
     #[test]

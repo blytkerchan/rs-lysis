@@ -231,6 +231,16 @@ fn any_chunking() -> impl Strategy<Value = Option<ChunkingParams>> {
 /// Up to eight files with safe relative paths and every optional field the
 /// manifest has. A small pool of payloads makes duplicate contents likely,
 /// so deduplication is exercised too.
+/// Whether no path of any of `specs` is a folder of another: a file can't
+/// also be a folder, across appends too.
+fn no_file_over_folder<'a>(specs: impl IntoIterator<Item = &'a Specs>) -> bool {
+    let paths: Vec<&String> = specs.into_iter().flat_map(BTreeMap::keys).collect();
+    paths.iter().all(|p| {
+        let under = format!("{p}/");
+        !paths.iter().any(|q| q.starts_with(&under))
+    })
+}
+
 fn any_specs() -> impl Strategy<Value = Specs> {
     let payloads = prop::collection::vec(prop::collection::vec(any::<u8>(), 0..512), 1..4);
     payloads.prop_flat_map(|pool| {
@@ -245,9 +255,15 @@ fn any_specs() -> impl Strategy<Value = Specs> {
         );
         prop::collection::btree_map("[a-z]{1,6}(/[a-z0-9._-]{1,6}){0,2}", spec, 0..8).prop_map(
             move |picks| {
+                // No path may be another's folder: a file can't be one.
+                let folders: std::collections::BTreeSet<String> = picks
+                    .keys()
+                    .flat_map(|p| p.match_indices('/').map(|(i, _)| p[..i].to_owned()))
+                    .collect();
                 picks
                     .into_iter()
                     .filter(|(p, _)| p.split('/').all(|c| c != "." && c != ".."))
+                    .filter(|(p, _)| !folders.contains(p))
                     .map(|(p, (i, cuts, codec, prep, modified, mode))| {
                         let data = pool[i].clone();
                         let mut cuts: Vec<usize> =
@@ -324,6 +340,7 @@ proptest! {
         hash in any_hash(),
         layers in prop::collection::vec((any_hash(), any_specs()), 1..4),
     ) {
+        prop_assume!(no_file_over_folder(layers.iter().map(|(_, s)| s)));
         let mut cursor = Cursor::new(write_archive(hash, None, &Specs::new()));
         let mut expected = Files::new();
         for (layer_hash, specs) in &layers {
@@ -392,6 +409,7 @@ proptest! {
         first in any_specs(),
         second in any_specs(),
     ) {
+        prop_assume!(no_file_over_folder([&first, &second]));
         let mut cursor = Cursor::new(write_archive(hash, chunking.as_ref(), &first));
         let first_manifest = ContainerReader::open(&mut cursor).expect("open").manifest_offset();
         let mut w = ContainerWriter::append(&mut cursor).expect("append");

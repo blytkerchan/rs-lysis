@@ -18,7 +18,7 @@ Feature: The chain of manifests
     Given an archive holding "a.txt" containing "one"
     When I append the file "b.txt" containing "two"
     And the newest manifest's previous manifest is removed
-    Then checking the chain of manifests fails, saying "no previous manifest"
+    Then opening the archive fails, saying "doesn't point at the manifest before it"
 
   Scenario: A previous manifest that skips an append is refused when the archive is opened
     Given an archive holding "a.txt" containing "one"
@@ -47,13 +47,12 @@ Feature: The chain of manifests
     And the first manifest's header digest is changed and its trailer rewritten to match
     Then opening the archive fails, saying "the previous manifest's digest doesn't match"
 
-  Scenario: An older manifest with a changed header digest is refused by the chain check
+  Scenario: An older manifest with a changed header digest is refused when the archive is opened
     Given an archive holding "a.txt" containing "one"
     When I append the file "b.txt" containing "two"
     And the first manifest's header digest is changed and its trailer rewritten to match
     And the newest manifest's previous digest is rewritten to match
-    Then opening the archive succeeds
-    And checking the chain of manifests fails, saying "header digest"
+    Then opening the archive fails, saying "header digest"
 
   Scenario: Each append names the digest of the manifest before it
     Given an archive holding "a.txt" containing "one"

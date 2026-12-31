@@ -20,6 +20,21 @@ Feature: Creating, listing, extracting and verifying archives
     Then it succeeds
     And the output mentions "2 contents"
 
+  Scenario: The history lists what each append changed
+    When I run lysis with "create --no-config -o out.lys in"
+    And "out.lys" gets an append that replaces "in/a.txt", adds "in/c.txt" and removes "in/sub/b.bin"
+    And I run lysis with "list --no-config --history out.lys"
+    Then it succeeds
+    And the output has 5 lines
+    And append 1 of the history added "in/a.txt"
+    And append 1 of the history added "in/sub/b.bin"
+    And append 2 of the history added "in/c.txt"
+    And append 2 of the history replaced "in/a.txt"
+    And append 2 of the history removed "in/sub/b.bin"
+    When I run lysis with "list --no-config out.lys"
+    Then the output lists "in/a.txt" and "in/c.txt"
+    And the output doesn't mention "b.bin"
+
   Scenario: Extracting only some paths
     When I run lysis with "create --no-config -o out.lys in"
     And I run lysis with "extract --no-config out.lys -C restored in/sub"

@@ -59,7 +59,7 @@ Feature: Keyed chunking and appends in encrypted archives
     And I try to append "b.txt" holding 100 bytes of repeated text with the password "correct horse"
     And one byte of the first sealed manifest's ciphertext is changed
     And the reader's password is "correct horse"
-    Then checking the chain of manifests fails, saying "digest mismatch"
+    Then opening the archive fails, saying "digest mismatch"
 
   Scenario: A plain append to an encrypted archive is refused
     When I add "a.txt" holding 100 bytes of repeated text

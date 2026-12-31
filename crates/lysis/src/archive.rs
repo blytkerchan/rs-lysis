@@ -638,6 +638,15 @@ impl<F: Read + Write + Seek> ArchiveWriter<F> {
             .add(&mut self.inner, path, &|| Ok(spool.reopen()?), meta)
     }
 
+    /// Take the file at `path` out of the archive: an append's delta lists
+    /// it as removed. Its blobs stay in the file.
+    ///
+    /// # Errors
+    /// [`Error::Usage`] when the archive holds no file at `path`.
+    pub fn remove(&mut self, path: &str) -> Result<()> {
+        self.inner.remove(path)
+    }
+
     /// Offer each new file to `plugins`' prep steps from now on, and read
     /// the finished archive back through them. Without, no file is prepped.
     pub fn set_prep_plugins(&mut self, plugins: Box<dyn PrepPlugins>) {
