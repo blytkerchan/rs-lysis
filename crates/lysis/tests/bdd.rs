@@ -3819,3 +3819,165 @@ fn too_many_keys(_world: &mut LibWorld, n: usize, want: String) {
     let e = ArchiveWriter::create(Cursor::new(Vec::new()), opts).expect_err("refused");
     contains(&e.to_string(), &want);
 }
+
+// Delta manifests (step 9a)
+
+/// The first manifest of the archive, as stored.
+fn first_manifest(world: &LibWorld) -> Manifest {
+    let s = first_span(world, RecordKind::Manifest);
+    let rec = &world.archive[usize::try_from(s.offset).expect("small")
+        ..usize::try_from(s.offset + s.len).expect("small")];
+    Manifest::from_der(record_value(rec)).expect("manifest")
+}
+
+/// Append `f` applied to a container writer opened on the archive.
+fn append_with(world: &mut LibWorld, f: impl FnOnce(&mut Writer)) {
+    world.before_append = world.archive.clone();
+    let mut cur = Cursor::new(world.archive.clone());
+    cur.seek(SeekFrom::End(0)).expect("seek");
+    let mut w = ContainerWriter::append(cur).expect("append");
+    f(&mut w);
+    world.archive = w.finish().expect("finish").into_inner();
+}
+
+fn small_file(i: usize) -> (String, Vec<u8>) {
+    (
+        format!("file-{i:04}.txt"),
+        format!("small file {i}").into_bytes(),
+    )
+}
+
+#[given(expr = "an archive holding {int} small files")]
+fn archive_with_small_files(world: &mut LibWorld, n: usize) {
+    let mut w = ContainerWriter::create(Cursor::new(Vec::new()), &header(HashAlgorithm::default()))
+        .expect("create");
+    for i in 0..n {
+        let (path, data) = small_file(i);
+        add_stored(&mut w, &path, &data);
+    }
+    world.archive = w.finish().expect("finish").into_inner();
+}
+
+#[when(expr = "I append {int} more small files")]
+fn append_small_files(world: &mut LibWorld, n: usize) {
+    let start = container(world).manifest().files.len();
+    append_with(world, |w| {
+        for i in start..start + n {
+            let (path, data) = small_file(i);
+            add_stored(w, &path, &data);
+        }
+    });
+}
+
+#[when(expr = "I append a delta that removes {string}")]
+fn append_removal(world: &mut LibWorld, path: String) {
+    append_with(world, |w| w.remove(&path).expect("remove"));
+}
+
+#[then(expr = "the newest delta lists {int} file(s), {int} content(s) and {int} blob(s)")]
+fn newest_delta_lists(world: &mut LibWorld, files: usize, contents: usize, blobs: usize) {
+    let r = container(world);
+    let d = r.newest_delta();
+    assert_eq!(
+        (d.files.len(), d.contents.len(), d.blobs.len()),
+        (files, contents, blobs)
+    );
+}
+
+#[then(expr = "the archive doesn't list {string}")]
+fn doesnt_list(world: &mut LibWorld, path: String) {
+    let r = container(world);
+    assert!(!r.manifest().files.iter().any(|f| f.path == path));
+}
+
+#[then(expr = "the history has {int} append(s)")]
+fn history_len(world: &mut LibWorld, n: usize) {
+    assert_eq!(container(world).history().len(), n);
+}
+
+#[then(expr = "append {int} of the history {word} {string}")]
+fn history_entry(world: &mut LibWorld, n: usize, how: String, path: String) {
+    let r = container(world);
+    let d = &r.history()[n - 1];
+    let list = match how.as_str() {
+        "adds" => &d.added,
+        "replaces" => &d.replaced,
+        "removes" => &d.removed,
+        other => panic!("no such change: {other}"),
+    };
+    assert!(list.contains(&path), "{d:?}");
+}
+
+#[when("the newest manifest repeats every entry of the manifest before it")]
+fn repeat_previous(world: &mut LibWorld) {
+    let first = first_manifest(world);
+    rewrite_newest(world, |m| {
+        m.blobs.extend(first.blobs);
+        m.blobs.sort_by_key(|b| b.key.der_key());
+        m.blobs.dedup();
+        m.contents.extend(first.contents);
+        m.contents.sort_by_key(|c| c.original_digest.der_key());
+        m.contents.dedup();
+        m.files.extend(first.files);
+        m.files.sort_by(|a, b| a.path.cmp(&b.path));
+        m.files.dedup();
+    });
+}
+
+#[when(expr = "the newest manifest also removes {string}")]
+fn also_removes(world: &mut LibWorld, path: String) {
+    rewrite_newest(world, |m| m.removed.get_or_insert_with(Vec::new).push(path));
+}
+
+#[when(expr = "the newest manifest also removes {string} and then {string}")]
+fn also_removes_two(world: &mut LibWorld, a: String, b: String) {
+    rewrite_newest(world, |m| {
+        m.removed.get_or_insert_with(Vec::new).extend([a, b])
+    });
+}
+
+#[when("the newest manifest lists an older blob again at another offset")]
+fn older_blob_again(world: &mut LibWorld) {
+    let mut b = first_manifest(world).blobs[0].clone();
+    b.offset += 1;
+    rewrite_newest(world, |m| {
+        m.blobs.push(b);
+        m.blobs.sort_by_key(|b| b.key.der_key());
+    });
+}
+
+#[when("the newest manifest lists an older content again with another size")]
+fn older_content_again(world: &mut LibWorld) {
+    let mut c = first_manifest(world).contents[0].clone();
+    c.original_size += 1;
+    rewrite_newest(world, |m| {
+        m.contents.push(c);
+        m.contents.sort_by_key(|c| c.original_digest.der_key());
+    });
+}
+
+#[when(expr = "the newest manifest lists {string} with a content no manifest lists")]
+fn file_without_content(world: &mut LibWorld, path: String) {
+    rewrite_newest(world, |m| {
+        let hash = m.header_digest.check_plain("h").expect("plain");
+        m.files.push(FileEntry {
+            path,
+            content: Digest::of(hash, b"listed nowhere"),
+            modified: None,
+            mode: None,
+        });
+        m.files.sort_by(|a, b| a.path.cmp(&b.path));
+    });
+}
+
+#[then(
+    expr = "opening the archive with a manifest limit just above the newest manifest fails, saying {string}"
+)]
+fn open_with_manifest_limit_fails(world: &mut LibWorld, want: String) {
+    let t = read_trailer(&mut Cursor::new(world.archive.clone())).expect("trailer");
+    let mut limits = ReaderLimits::default();
+    limits.max_manifest = t.trailer_offset - t.manifest_offset;
+    let err = ContainerReader::open_with_limits(Cursor::new(world.archive.clone()), &limits)
+        .expect_err("the chain is over the limit");
+    contains(&err.to_string(), &want);
+}
