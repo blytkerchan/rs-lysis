@@ -1405,6 +1405,8 @@ This follows the vln-devsecops `guidance` repository (compliance scaffold, relea
 11. The `zstdDelta` codec (see "Delta against an earlier version"), starting with a measurement on real version histories.
 12. Documentation (added 2026-12-24 at Ronald's request): a user manual, and a paper on how Lysis works. The manual covers installing, each command, the config file and its precedence, enabling and trusting plugins, keys and passwords, and restoring. The paper explains the format, how a codec is picked, prep and plugins, dedup, encryption and signing. Both build on this design, the doc comments and the scenarios; the paper copies no text from the KEM paper. Where they live and in what form is still to settle.
 
+After the prototype (Ronald, 2026-12-31): S3Push, a C# Windows service that pushes a local folder to versioned S3, is to be built on Lysis once Lysis is done. Its spec predates the Vlinder CA's design, so it is updated for the CA's SLH-DSA roots before it is built.
+
 ## Sources
 
 - preflate-rs: <https://github.com/microsoft/preflate-rs> and <https://docs.rs/crate/preflate-rs/latest>
