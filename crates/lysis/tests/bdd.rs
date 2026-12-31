@@ -394,7 +394,7 @@ fn damage(world: &mut LibWorld, data: String) {
     world.archive[pos] ^= 0x01;
 }
 
-#[then(expr = "the archive lists {int} files")]
+#[then(expr = "the archive lists {int} file(s)")]
 fn lists_files(world: &mut LibWorld, n: usize) {
     let r = container(world);
     assert_eq!(r.manifest().files.len(), n);
@@ -471,7 +471,12 @@ fn change_manifest_length(world: &mut LibWorld, len: u32) {
 
 #[then(expr = "opening the archive fails, saying {string}")]
 fn open_fails(world: &mut LibWorld, want: String) {
-    let err = ContainerReader::open(Cursor::new(world.archive.clone())).expect_err("should fail");
+    let err = ContainerReader::open_decrypting(
+        Cursor::new(world.archive.clone()),
+        &ReaderLimits::default(),
+        &decryption(world),
+    )
+    .expect_err("should fail");
     contains(&err.to_string(), &want);
 }
 
@@ -3831,7 +3836,7 @@ fn first_manifest(world: &LibWorld) -> Manifest {
 }
 
 /// Append `f` applied to a container writer opened on the archive.
-fn append_with(world: &mut LibWorld, f: impl FnOnce(&mut Writer)) {
+fn append_container(world: &mut LibWorld, f: impl FnOnce(&mut Writer)) {
     world.before_append = world.archive.clone();
     let mut cur = Cursor::new(world.archive.clone());
     cur.seek(SeekFrom::End(0)).expect("seek");
@@ -3861,7 +3866,7 @@ fn archive_with_small_files(world: &mut LibWorld, n: usize) {
 #[when(expr = "I append {int} more small files")]
 fn append_small_files(world: &mut LibWorld, n: usize) {
     let start = container(world).manifest().files.len();
-    append_with(world, |w| {
+    append_container(world, |w| {
         for i in start..start + n {
             let (path, data) = small_file(i);
             add_stored(w, &path, &data);
@@ -3871,7 +3876,7 @@ fn append_small_files(world: &mut LibWorld, n: usize) {
 
 #[when(expr = "I append a delta that removes {string}")]
 fn append_removal(world: &mut LibWorld, path: String) {
-    append_with(world, |w| w.remove(&path).expect("remove"));
+    append_container(world, |w| w.remove(&path).expect("remove"));
 }
 
 #[then(expr = "the newest delta lists {int} file(s), {int} content(s) and {int} blob(s)")]
@@ -3975,8 +3980,10 @@ fn file_without_content(world: &mut LibWorld, path: String) {
 )]
 fn open_with_manifest_limit_fails(world: &mut LibWorld, want: String) {
     let t = read_trailer(&mut Cursor::new(world.archive.clone())).expect("trailer");
-    let mut limits = ReaderLimits::default();
-    limits.max_manifest = t.trailer_offset - t.manifest_offset;
+    let limits = ReaderLimits {
+        max_manifest: t.trailer_offset - t.manifest_offset,
+        ..ReaderLimits::default()
+    };
     let err = ContainerReader::open_with_limits(Cursor::new(world.archive.clone()), &limits)
         .expect_err("the chain is over the limit");
     contains(&err.to_string(), &want);

@@ -70,6 +70,11 @@ enum Command {
     List {
         /// The archive.
         archive: PathBuf,
+        /// List what each append changed instead: one line per path, with
+        /// the append's number (1 is the first), and added, replaced or
+        /// removed.
+        #[arg(long)]
+        history: bool,
         #[command(flatten)]
         password: ReadPasswordArgs,
         #[command(flatten)]
@@ -213,11 +218,16 @@ fn dispatch(command: Command, env: &dyn Env, out: &mut dyn Write, err: &mut dyn 
         }
         Command::List {
             archive,
+            history,
             password,
             settings,
         } => {
             let (s, dec) = opening(&settings, &password)?;
-            list(&s, &dec, &archive, out, err)
+            if history {
+                list_history(&s, &dec, &archive, out, err)
+            } else {
+                list(&s, &dec, &archive, out, err)
+            }
         }
         Command::Extract {
             archive,
@@ -599,6 +609,30 @@ fn list(
             need_line(step)
         )
         .map_err(failed)?;
+    }
+    Ok(())
+}
+
+/// List what each append changed, oldest first.
+fn list_history(
+    s: &Settings,
+    dec: &Decryption,
+    archive: &Path,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Done {
+    let r = open(s, dec, archive, err)?;
+    for (n, delta) in r.container().history().iter().enumerate() {
+        let n = n + 1;
+        for (change, paths) in [
+            ("added", &delta.added),
+            ("replaced", &delta.replaced),
+            ("removed", &delta.removed),
+        ] {
+            for path in paths {
+                writeln!(out, "{n}\t{change}\t{path}").map_err(failed)?;
+            }
+        }
     }
     Ok(())
 }

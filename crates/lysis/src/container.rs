@@ -362,6 +362,9 @@ fn check_content_digest(d: &Digest, keyed: Option<&Digester>, what: &str) -> Res
     }
 }
 
+/// Check one manifest on its own, as a delta: its lists sorted and unique,
+/// every digest of the right kind, every path well formed. What it refers
+/// to is checked against the chain when it is applied ([`Tree::apply`]).
 fn check_manifest(
     m: &Manifest,
     hash: HashAlgorithm,
@@ -405,9 +408,6 @@ fn check_manifest(
         check_content_digest(&c.original_digest, keyed, "a content digest")?;
         for p in &c.parts {
             check_content_digest(p, keyed, "a content part")?;
-            if blob_keys.binary_search(&p.der_key()).is_err() {
-                return format_err("a content refers to a blob the manifest doesn't list");
-            }
         }
         if let Some(r) = &c.restored_digest {
             check_content_digest(r, keyed, "a restored digest")?;
@@ -426,14 +426,136 @@ fn check_manifest(
     for f in &m.files {
         check_path(&f.path)?;
         check_content_digest(&f.content, keyed, "a file entry")?;
-        if content_keys.binary_search(&f.content.der_key()).is_err() {
-            return format_err(format!(
-                "file {:?} refers to a content the manifest doesn't list",
-                f.path
-            ));
+    }
+    if let Some(removed) = &m.removed {
+        if removed.is_empty() {
+            return format_err("a manifest's removed paths, when present, are not empty");
+        }
+        for w in removed.windows(2) {
+            if w[0].as_bytes() >= w[1].as_bytes() {
+                return format_err("a manifest's removed paths are not sorted and unique");
+            }
+        }
+        for r in removed {
+            check_path(r)?;
         }
     }
     Ok(())
+}
+
+/// What one append changed, as a reader rebuilt it from its delta: the
+/// paths it added, replaced and removed, each in path order. An entry a
+/// delta lists again unchanged counts as none of these.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Delta {
+    /// Where the delta's manifest record starts.
+    pub offset: u64,
+    /// Paths the tree didn't hold before.
+    pub added: Vec<String>,
+    /// Paths whose entry changed.
+    pub replaced: Vec<String>,
+    /// Paths taken away.
+    pub removed: Vec<String>,
+}
+
+/// The tree a chain of deltas builds, oldest first.
+#[derive(Debug, Default)]
+struct Tree {
+    blobs: BTreeMap<Vec<u8>, BlobLocation>,
+    contents: BTreeMap<Vec<u8>, Content>,
+    files: BTreeMap<String, FileEntry>,
+    /// The newest chunking parameters any delta records.
+    chunking: Option<crate::format::ChunkingParams>,
+}
+
+impl Tree {
+    /// Apply the delta `m`, whose record starts at `offset`, after
+    /// [`check_manifest`] passed it: take its removed paths away, then add
+    /// its blobs, contents and files. A blob or content the tree holds may
+    /// be listed again only unchanged; every content's parts and every
+    /// file's content must be in the tree once the delta is applied.
+    fn apply(&mut self, m: &Manifest, offset: u64) -> Result<Delta> {
+        let mut delta = Delta {
+            offset,
+            ..Delta::default()
+        };
+        for p in m.removed.as_deref().unwrap_or_default() {
+            if m.files.binary_search_by(|f| f.path.as_str().cmp(p)).is_ok() {
+                return format_err(format!(
+                    "the manifest at {offset} both adds and removes {p:?}"
+                ));
+            }
+            if self.files.remove(p).is_none() {
+                return format_err(format!(
+                    "the manifest at {offset} removes a path the archive doesn't hold: {p:?}"
+                ));
+            }
+            delta.removed.push(p.clone());
+        }
+        for b in &m.blobs {
+            match self.blobs.entry(b.key.der_key()) {
+                std::collections::btree_map::Entry::Vacant(e) => {
+                    e.insert(b.clone());
+                }
+                std::collections::btree_map::Entry::Occupied(e) if e.get().offset == b.offset => {}
+                std::collections::btree_map::Entry::Occupied(_) => {
+                    return format_err(format!(
+                        "the manifest at {offset} lists a blob again at another offset"
+                    ));
+                }
+            }
+        }
+        for c in &m.contents {
+            match self.contents.entry(c.original_digest.der_key()) {
+                std::collections::btree_map::Entry::Vacant(e) => {
+                    if c.parts.iter().any(|p| !self.blobs.contains_key(&p.der_key())) {
+                        return format_err(format!(
+                            "a content in the manifest at {offset} refers to a blob the archive doesn't list"
+                        ));
+                    }
+                    e.insert(c.clone());
+                }
+                std::collections::btree_map::Entry::Occupied(e) if e.get() == c => {}
+                std::collections::btree_map::Entry::Occupied(_) => {
+                    return format_err(format!(
+                        "the manifest at {offset} lists a content again, changed"
+                    ));
+                }
+            }
+        }
+        for f in &m.files {
+            if !self.contents.contains_key(&f.content.der_key()) {
+                return format_err(format!(
+                    "file {:?} refers to a content the archive doesn't list",
+                    f.path
+                ));
+            }
+            match self.files.insert(f.path.clone(), f.clone()) {
+                None => delta.added.push(f.path.clone()),
+                Some(old) if old == *f => {}
+                Some(_) => delta.replaced.push(f.path.clone()),
+            }
+        }
+        if m.chunking.is_some() {
+            self.chunking.clone_from(&m.chunking);
+        }
+        Ok(delta)
+    }
+
+    /// The tree as one manifest, with the newest delta's own fields.
+    fn manifest(self, newest: &Manifest) -> Manifest {
+        Manifest {
+            header_digest: newest.header_digest.clone(),
+            previous: newest.previous,
+            chunking: self.chunking,
+            blobs: self.blobs.into_values().collect(),
+            contents: self.contents.into_values().collect(),
+            files: self.files.into_values().collect(),
+            transforms_used: newest.transforms_used.clone(),
+            removed: None,
+            previous_digest: newest.previous_digest.clone(),
+        }
+    }
 }
 
 /// Check a manifest's `previous`: the record at `offset` must be a plain
@@ -856,7 +978,14 @@ struct ReaderState {
     header_digest: Digest,
     /// Offset of the first record after the header.
     header_end: u64,
+    /// The tree the whole chain of deltas builds, as one manifest.
     manifest: Manifest,
+    /// The newest manifest, the delta the trailer points at, as stored.
+    newest: Manifest,
+    /// What each manifest of the chain changed, oldest first.
+    history: Vec<Delta>,
+    /// The stored sizes of every manifest of the chain, together.
+    manifests_total: u64,
     manifest_offset: u64,
     /// The newest manifest's digest, as the trailer gave it and as checked.
     manifest_digest: Digest,
@@ -866,10 +995,9 @@ struct ReaderState {
     /// Most records [`ReaderState::check_chain`] walks before it gives up.
     max_records: usize,
     max_blob_prefix: u64,
-    /// The plugin steps of the whole chain, oldest manifest's first, read
-    /// the first time a plugin step is looked up; a failed read is kept
-    /// too, so it isn't repeated for every step.
-    chain_table: Option<Result<Vec<TransformUse>>>,
+    /// The plugin steps of the whole chain, oldest manifest's first, joined
+    /// when the archive is opened.
+    chain_table: Vec<TransformUse>,
     /// Most entries the chain's table may have.
     max_plugin_steps: u64,
     /// The keys of an encrypted archive, once a password has opened it.
@@ -1021,67 +1149,102 @@ impl ReaderState {
         {
             return format_err("a blob offset points outside the records before the manifest");
         }
-        if let Some(prev) = manifest.previous {
-            let (_, _, digest, tend) =
-                check_previous(inner, prev, (header_end, manifest_offset), sealed.is_some())?;
-            // The whole digest, so the trailer must also name the header's
-            // hash, which the pair check holds the newest manifest's to.
-            if manifest.previous_digest.as_ref() != Some(&digest) {
-                return Err(Error::DigestMismatch(
-                    "the previous manifest's digest doesn't match the record it names".into(),
+        let mut state = Self {
+            header,
+            header_digest,
+            header_end,
+            manifest: manifest.clone(),
+            newest: manifest,
+            history: Vec::new(),
+            manifests_total: 0,
+            manifest_offset,
+            manifest_digest: trailer.manifest_digest,
+            blob_index: BTreeMap::new(),
+            max_manifest,
+            max_records: usize::try_from(limits.max_records).unwrap_or(usize::MAX),
+            max_blob_prefix: limits.max_blob_prefix,
+            chain_table: Vec::new(),
+            max_plugin_steps: limits.max_plugin_steps,
+            sealed,
+        };
+        state.load_chain(inner, mlen)?;
+        Ok(state)
+    }
+
+    /// Read every manifest of the chain back along `previous`, as
+    /// [`Self::read_chain`] does, and apply the deltas in order, oldest
+    /// first, into the tree `manifest` holds. Every manifest's size counts
+    /// toward one `max-manifest`, the newest's (`newest_len` octets)
+    /// included, and every blob a delta lists must lie between the header
+    /// (or, sealed, the key epoch record) and that delta's own manifest.
+    fn load_chain(&mut self, inner: &mut dyn ReadSeek, newest_len: u64) -> Result<()> {
+        let (older, total) = self.read_chain(inner)?;
+        let most = match &self.sealed {
+            Some(_) => max_sealed_manifest(self.max_manifest),
+            None => self.max_manifest,
+        };
+        self.manifests_total = total.saturating_add(newest_len);
+        if self.manifests_total > most {
+            return format_err("the manifests are too large: together they pass max-manifest");
+        }
+        let lo = self
+            .sealed
+            .as_ref()
+            .map_or(self.header_end, |s| s.key_epoch.1);
+        let newest = std::mem::replace(&mut self.newest, self.manifest.clone());
+        let mut tree = Tree::default();
+        let mut tables = Vec::with_capacity(older.len() + 1);
+        let mut history = Vec::with_capacity(older.len() + 1);
+        for (offset, m) in older
+            .iter()
+            .map(|(o, m)| (*o, m))
+            .chain(std::iter::once((self.manifest_offset, &newest)))
+        {
+            if m.blobs.iter().any(|b| b.offset < lo || b.offset >= offset) {
+                return format_err(format!(
+                    "the manifest at {offset} lists a blob outside the records before it"
                 ));
             }
-            // Relative to that manifest only: the walk back to the first
-            // manifest, and `verify`, anchor the chain at the header.
-            let max = usize::try_from(limits.max_records).unwrap_or(usize::MAX);
-            check_between(inner, (tend, manifest_offset), &mut 0, max, None)?;
+            history.push(tree.apply(m, offset)?);
+            tables.push(m.transforms_used.clone().unwrap_or_default());
         }
-        let blob_index = manifest
+        self.chain_table = crate::steps::join_tables(tables, self.max_plugin_steps)?;
+        self.manifest = tree.manifest(&newest);
+        self.newest = newest;
+        self.history = history;
+        self.blob_index = self
+            .manifest
             .blobs
             .iter()
             .map(|b| (b.key.der_key(), b.offset))
             .collect();
-        Ok(Self {
-            header,
-            header_digest,
-            header_end,
-            manifest,
-            manifest_offset,
-            manifest_digest: trailer.manifest_digest,
-            blob_index,
-            max_manifest,
-            max_records: usize::try_from(limits.max_records).unwrap_or(usize::MAX),
-            max_blob_prefix: limits.max_blob_prefix,
-            chain_table: None,
-            max_plugin_steps: limits.max_plugin_steps,
-            sealed,
-        })
+        Ok(())
     }
 
     /// The table of plugin steps that indexes count in: every manifest's
     /// own table, oldest first. Reads each older manifest back along
     /// `previous` the first time it is asked, checking each against its
     /// trailer's digest and the header, and at most `max-records` of them.
-    fn chain_table(&mut self, inner: &mut dyn ReadSeek) -> Result<&[TransformUse]> {
-        if self.chain_table.is_none() {
-            self.chain_table = Some(self.read_chain_table(inner));
-        }
-        match self.chain_table.as_ref() {
-            Some(Ok(t)) => Ok(t),
-            Some(Err(e)) => Err(e.again()),
-            None => unreachable!("just read"),
-        }
+    fn chain_table(&mut self, _inner: &mut dyn ReadSeek) -> Result<&[TransformUse]> {
+        Ok(&self.chain_table)
     }
 
-    fn read_chain_table(&self, inner: &mut dyn ReadSeek) -> Result<Vec<TransformUse>> {
+    /// Read every manifest older than the newest back along `previous`,
+    /// checking each against its trailer's digest, the digest the manifest
+    /// after it names, the header, and that only blob records lie between
+    /// two manifests; the first must have only blobs (and, sealed, the key
+    /// epoch record) before it. Reads at most `max-records` records. Gives
+    /// the manifests oldest first, with their offsets, and the sum of their
+    /// stored sizes.
+    fn read_chain(&self, inner: &mut dyn ReadSeek) -> Result<(Vec<(u64, Manifest)>, u64)> {
         let sealed = self.sealed.as_ref();
         let key_epoch = sealed.map(|s| s.key_epoch.0);
         let hash = self.header.digest_algorithm;
-        let newest = self.manifest.transforms_used.clone().unwrap_or_default();
-        let mut count = newest.len() as u64;
-        let mut tables = vec![newest];
-        let mut previous = self.manifest.previous;
-        let mut want = self.manifest.previous_digest.clone();
+        let mut count = self.newest.transforms_used.as_ref().map_or(0, Vec::len) as u64;
+        let mut manifests = Vec::new();
+        let mut total = 0u64;
+        let mut previous = self.newest.previous;
+        let mut want = self.newest.previous_digest.clone();
         let mut hi = self.manifest_offset;
         // Every record the walk reads counts once: the newest manifest and
         // its trailer, each older manifest and trailer, and the blobs.
@@ -1099,8 +1262,9 @@ impl ReaderState {
                 Some(_) => max_sealed_manifest(self.max_manifest),
                 None => self.max_manifest,
             };
-            if len > most {
-                return format_err("the manifest is too large");
+            total = total.saturating_add(len);
+            if len > most || total > most {
+                return format_err("the manifests are too large: together they pass max-manifest");
             }
             inner.seek(SeekFrom::Start(offset + hdr))?;
             let value = read_value(inner, len)?;
@@ -1142,13 +1306,14 @@ impl ReaderState {
                 )));
             }
             check_previous_pair(&m, hash)?;
-            crate::steps::check_table(m.transforms_used.as_deref())?;
-            let table = m.transforms_used.unwrap_or_default();
-            count += table.len() as u64;
+            if sealed.is_none() {
+                check_manifest(&m, hash, &self.header_digest, None)?;
+            }
+            count += m.transforms_used.as_ref().map_or(0, Vec::len) as u64;
             crate::steps::check_count(count, self.max_plugin_steps)?;
-            tables.push(table);
             previous = m.previous;
-            want = m.previous_digest;
+            want = m.previous_digest.clone();
+            manifests.push((offset, m));
             hi = offset;
         }
         // The first manifest of the chain must be the file's first: only
@@ -1161,8 +1326,8 @@ impl ReaderState {
             self.max_records,
             key_epoch,
         )?;
-        tables.reverse();
-        crate::steps::join_tables(tables, self.max_plugin_steps)
+        manifests.reverse();
+        Ok((manifests, total))
     }
 
     /// Walk every record and check the whole chain of manifests: the file is
@@ -1311,7 +1476,7 @@ impl ReaderState {
             if t.manifest_digest != self.manifest_digest {
                 return format_err("the newest manifest changed since the archive was opened");
             }
-            &self.manifest
+            &self.newest
         } else {
             let mlen = manifest.len - hdr;
             let most = match &self.sealed {
@@ -1615,10 +1780,25 @@ impl<R: Read + Seek> ContainerReader<R> {
         &self.state.header_digest
     }
 
-    /// The newest manifest.
+    /// The archive's tree: every manifest of the chain applied in order, as
+    /// one manifest. Its `previous`, `previous_digest` and table of plugin
+    /// steps are the newest delta's own; [`Self::transforms`] gives the
+    /// chain's whole table.
     #[must_use]
     pub fn manifest(&self) -> &Manifest {
         &self.state.manifest
+    }
+
+    /// The newest manifest, as stored: the delta the newest append wrote.
+    #[must_use]
+    pub fn newest_delta(&self) -> &Manifest {
+        &self.state.newest
+    }
+
+    /// What each manifest of the chain changed, oldest first.
+    #[must_use]
+    pub fn history(&self) -> &[Delta] {
+        &self.state.history
     }
 
     /// Offset of the newest manifest record.
@@ -1727,10 +1907,24 @@ struct WriterState {
     /// For an append, what the reader knew of the archive (its lists moved
     /// into the maps above), to resolve the plugin steps of what it reuses.
     prior: Option<Box<ReaderState>>,
+    /// For an append, what the tree held before it: the delta it writes is
+    /// what changed since.
+    base: Option<Base>,
     /// The plugin steps this manifest adds to the chain's table.
     new_steps: Vec<TransformUse>,
     /// The epoch every record is sealed in, when the archive is encrypted.
     seal: Option<SealState>,
+}
+
+/// What an append's tree held before it: the keys of its blobs and
+/// contents, which an append can only add to, and its files.
+#[derive(Debug)]
+struct Base {
+    blobs: std::collections::BTreeSet<Vec<u8>>,
+    contents: std::collections::BTreeSet<Vec<u8>>,
+    files: BTreeMap<String, FileEntry>,
+    /// The stored sizes of the chain's manifests, together.
+    manifests_total: u64,
 }
 
 /// What an encrypting writer keeps of its epoch.
@@ -1804,6 +1998,7 @@ impl WriterState {
             failed: false,
             max_manifest: MAX_MANIFEST_RECORD,
             prior: None,
+            base: None,
             new_steps: Vec::new(),
             seal: None,
         })
@@ -2125,6 +2320,14 @@ impl WriterState {
         Ok(())
     }
 
+    fn remove(&mut self, path: &str) -> Result<()> {
+        self.usable()?;
+        if self.files.remove(path).is_none() {
+            return Err(Error::Usage(format!("{path:?} isn't in the archive")));
+        }
+        Ok(())
+    }
+
     fn finish(self, out: &mut dyn Write) -> Result<()> {
         self.usable()?;
         if self.chunking.as_ref().is_some_and(|c| !c.sizes_ok()) {
@@ -2132,16 +2335,54 @@ impl WriterState {
                 "chunking sizes must satisfy 1 <= min <= avg <= max".into(),
             ));
         }
+        // A delta: only what changed since the tree before this append.
+        let (blobs, contents, files, removed, total) = match &self.base {
+            None => (
+                self.blobs.into_values().collect(),
+                self.contents.into_values().collect(),
+                self.files.into_values().collect(),
+                None,
+                0,
+            ),
+            Some(base) => {
+                let removed: Vec<String> = base
+                    .files
+                    .keys()
+                    .filter(|p| !self.files.contains_key(*p))
+                    .cloned()
+                    .collect();
+                (
+                    self.blobs
+                        .into_iter()
+                        .filter(|(k, _)| !base.blobs.contains(k))
+                        .map(|(_, b)| b)
+                        .collect(),
+                    self.contents
+                        .into_iter()
+                        .filter(|(k, _)| !base.contents.contains(k))
+                        .map(|(_, c)| c)
+                        .collect(),
+                    self.files
+                        .into_iter()
+                        .filter(|(p, f)| base.files.get(p) != Some(f))
+                        .map(|(_, f)| f)
+                        .collect(),
+                    (!removed.is_empty()).then_some(removed),
+                    base.manifests_total,
+                )
+            }
+        };
         let manifest = Manifest {
             header_digest: self.header_digest.clone(),
             previous: self.previous,
             chunking: self.chunking,
-            blobs: self.blobs.into_values().collect(),
-            contents: self.contents.into_values().collect(),
-            files: self.files.into_values().collect(),
+            blobs,
+            contents,
+            files,
             // Only the steps this manifest adds: an index counts across the
             // chain.
             transforms_used: (!self.new_steps.is_empty()).then_some(self.new_steps),
+            removed,
             previous_digest: self.previous_digest,
         };
         let manifest_offset = self.pos;
@@ -2197,6 +2438,13 @@ impl WriterState {
         if rec.len() as u64 > most {
             return Err(Error::Usage("the manifest is too large".into()));
         }
+        // Readers count the chain's manifests together.
+        if total.saturating_add(rec.len() as u64) > most {
+            return Err(Error::Usage(
+                "the manifests would be too large together for a reader's default max-manifest"
+                    .into(),
+            ));
+        }
         out.write_all(&rec)?;
         let trec = Trailer::record(manifest_offset, Digest::of(self.hash, &rec))?;
         out.write_all(&trec)?;
@@ -2220,6 +2468,12 @@ impl WriterState {
             files: std::mem::take(&mut reader.manifest.files),
             ..reader.manifest.clone()
         };
+        let base = Base {
+            blobs: m.blobs.iter().map(|b| b.key.der_key()).collect(),
+            contents: m.contents.iter().map(|c| c.original_digest.der_key()).collect(),
+            files: m.files.iter().map(|f| (f.path.clone(), f.clone())).collect(),
+            manifests_total: reader.manifests_total,
+        };
         Self {
             pos,
             hash: reader.header.digest_algorithm,
@@ -2238,6 +2492,7 @@ impl WriterState {
             failed: false,
             max_manifest: MAX_MANIFEST_RECORD,
             prior: Some(Box::new(reader)),
+            base: Some(base),
             new_steps: Vec::new(),
             seal,
         }
@@ -2511,10 +2766,21 @@ impl<W: Write + Seek> ContainerWriter<W> {
         self.state.add_file(entry)
     }
 
-    /// Write the manifest and the trailer, and return the writer.
+    /// Take the file at `path` away: an append's delta lists it in
+    /// `removed`, unless the same append adds it back.
     ///
     /// # Errors
-    /// If writing fails.
+    /// [`Error::Usage`] when no file has that path, or the writer failed.
+    pub fn remove(&mut self, path: &str) -> Result<()> {
+        self.state.remove(path)
+    }
+
+    /// Write the manifest (for an append, the delta: what it adds, replaces
+    /// or removes) and the trailer, and return the writer.
+    ///
+    /// # Errors
+    /// If writing fails, or the chain's manifests together would pass a
+    /// reader's default `max-manifest`.
     pub fn finish(self) -> Result<W> {
         let Self { mut out, state } = self;
         state.finish(&mut out)?;
@@ -2524,8 +2790,8 @@ impl<W: Write + Seek> ContainerWriter<W> {
 
 impl<F: Read + Write + Seek> ContainerWriter<F> {
     /// Open an existing archive for appending. New blobs, a new manifest
-    /// (listing everything, with `previous` set) and a new trailer go after
-    /// the old trailer; nothing already written changes.
+    /// (a delta over the tree the chain builds, with `previous` set) and a
+    /// new trailer go after the old trailer; nothing already written changes.
     ///
     /// Before anything is written, the older manifests are read back along
     /// `previous`, checking every hop's digest, as the table of plugin steps
@@ -2992,7 +3258,8 @@ mod tests {
         let r = ContainerReader::open(Cursor::new(bytes.to_vec())).expect("open");
         let offset = r.manifest_offset();
         let hash = r.header().digest_algorithm;
-        let mut m = r.manifest().clone();
+        // The newest manifest as stored: the delta, not the merged view.
+        let mut m = r.state.newest.clone();
         f(&mut m);
         if m.previous.is_some() && m.previous_digest.is_none() {
             // A digest of the right form, so the checks behind it are reached.
@@ -3081,11 +3348,10 @@ mod tests {
         assert_eq!(r.transforms().expect("read once").len(), 9);
         r.check_chain().expect("chain");
 
+        // Opening reads the whole chain, so its limits are met at open.
         let walk = |bytes: &[u8], limits: &ReaderLimits| {
             ContainerReader::open_with_limits(Cursor::new(bytes.to_vec()), limits)
-                .expect("open")
-                .transforms()
-                .map(<[_]>::len)
+                .and_then(|mut r| r.transforms().map(<[_]>::len))
                 .map_err(|e| e.to_string())
         };
         let mut longer = second.clone();
@@ -3162,18 +3428,6 @@ mod tests {
                 .expect_err("twice")
                 .contains("twice")
         );
-        let mut chain = ContainerReader::open(Cursor::new(twice)).expect("open");
-        assert!(
-            chain
-                .check_chain()
-                .expect_err("twice")
-                .to_string()
-                .contains("twice")
-        );
-        // A failed read of the table is kept: the second call fails the same
-        // way without reading the chain again.
-        let first = chain.transforms().expect_err("twice").to_string();
-        assert_eq!(chain.transforms().expect_err("again").to_string(), first);
 
         // max-plugin-steps bounds the table, while walking and in verify.
         let steps_limit = |n| ReaderLimits {
@@ -3191,14 +3445,6 @@ mod tests {
                 .contains("max-plugin-steps")
         );
         assert_eq!(walk(&second, &steps_limit(9)), Ok(9));
-        let mut r = ContainerReader::open_with_limits(Cursor::new(second.clone()), &steps_limit(8))
-            .expect("open");
-        assert!(
-            r.check_chain()
-                .expect_err("steps")
-                .to_string()
-                .contains("max-plugin-steps")
-        );
 
         // An older trailer must use the header's hash.
         let mut other_hash = second.clone();
@@ -3213,7 +3459,8 @@ mod tests {
         );
         let trailer = Trailer::record(older, named_wrong).expect("t");
         other_hash[end..end + trailer.len()].copy_from_slice(&trailer);
-        assert!(open_err(other_hash).contains("previous manifest's digest"));
+        let err = open_err(other_hash);
+        assert!(err.contains("header's hash"), "{err}");
     }
 
     /// Rewrite every manifest and trailer of `bytes` in file order, moving
@@ -3268,7 +3515,7 @@ mod tests {
     }
 
     #[test]
-    fn opening_reads_the_last_appends_records_up_to_the_limit() {
+    fn opening_reads_every_record_up_to_the_limit() {
         let mut w =
             ContainerWriter::append(Cursor::new(sample(HashAlgorithm::Sha2_256))).expect("append");
         for name in ["b", "c", "d", "e"] {
@@ -3279,11 +3526,16 @@ mod tests {
             max_records: n,
             ..ReaderLimits::default()
         };
-        let e = ContainerReader::open_with_limits(Cursor::new(bytes.clone()), &limits(3))
-            .expect_err("four blobs")
+        // Every record but the header counts.
+        let n = walk_records(&mut Cursor::new(bytes.clone()))
+            .expect("walk")
+            .len()
+            - 1;
+        let e = ContainerReader::open_with_limits(Cursor::new(bytes.clone()), &limits(n as u64 - 1))
+            .expect_err("one too many")
             .to_string();
-        assert!(e.contains("more than 3 records"), "{e}");
-        ContainerReader::open_with_limits(Cursor::new(bytes), &limits(4)).expect("four");
+        assert!(e.contains(&format!("more than {} records", n - 1)), "{e}");
+        ContainerReader::open_with_limits(Cursor::new(bytes), &limits(n as u64)).expect("all");
     }
 
     #[test]
@@ -3296,16 +3548,13 @@ mod tests {
         }
         // rechain with no edit gives the same file back.
         assert_eq!(rechain(&bytes, |_, _, _| {}), bytes);
+        // Opening reads every manifest of the chain, so it finds each.
         let check = |b: Vec<u8>, want: &str| {
-            let mut r = ContainerReader::open(Cursor::new(b)).expect("opens");
-            let walked = r.transforms().map(|_| ()).expect_err("walk").to_string();
-            assert!(walked.contains(want), "walk: {walked}");
-            let checked = r.check_chain().expect_err("chain").to_string();
-            assert!(checked.contains(want), "chain: {checked}");
+            let err = open_err(b);
+            assert!(err.contains(want), "open: {err}");
         };
         // The second manifest names a wrong digest of the first, and every
-        // newer manifest is relinked over it: open passes, the walk and
-        // verify don't.
+        // newer manifest is relinked over it.
         check(
             rechain(&bytes, |i, m, _| {
                 if i == 1 {
@@ -3334,7 +3583,7 @@ mod tests {
             .to_string();
         assert!(err.contains("previous manifest's digest"), "{err}");
         // An older manifest that skips an append, with every newer one
-        // relinked over it: open passes, the walk and verify don't.
+        // relinked over it.
         check(
             rechain(&bytes, |i, m, h| {
                 if i == 2 {
@@ -3345,18 +3594,14 @@ mod tests {
             "doesn't point at the manifest before it",
         );
         // An older manifest with no previous manifest at all, as if it were
-        // the first: open passes, the walk finds the manifests before it.
+        // the first: the walk finds the manifests before it.
         let unlinked = rechain(&bytes, |i, m, _| {
             if i == 2 {
                 m.previous = None;
                 m.previous_digest = None;
             }
         });
-        let mut r = ContainerReader::open(Cursor::new(unlinked)).expect("opens");
-        let e = r.transforms().map(|_| ()).expect_err("walk").to_string();
-        assert!(e.contains("a later one lies between"), "{e}");
-        let e = r.check_chain().expect_err("chain").to_string();
-        assert!(e.contains("isn't the first"), "{e}");
+        check(unlinked, "a later one lies between");
         // A key epoch record in the newest append: not yet read here.
         let spans = walk_records(&mut Cursor::new(&bytes[..])).expect("walk");
         let last_trailer = spans
@@ -3845,17 +4090,11 @@ mod tests {
             assert_eq!(bytes[at + 1], 0x81, "test expects at most one length octet");
             bytes[at + 2] = 0xff;
         }
-        let mut r = ContainerReader::open(Cursor::new(bytes)).expect("open");
-        let key = r
-            .manifest()
-            .blobs
-            .iter()
-            .find(|b| b.offset == last.offset)
-            .expect("listed")
-            .key
-            .clone();
-        let err = r.blob_info(&key).expect_err("runs over").to_string();
-        assert!(err.contains("runs into the manifest"), "{err}");
+        // Opening walks every record before the newest manifest.
+        let err = ContainerReader::open(Cursor::new(bytes))
+            .expect_err("runs over")
+            .to_string();
+        assert!(err.contains("runs past the next manifest"), "{err}");
     }
 
     #[test]
@@ -4252,12 +4491,13 @@ mod tests {
         let spans = walk_records(&mut Cursor::new(&bytes[..])).expect("walk");
         let n = spans.len();
         let blobs: BTreeMap<u64, Vec<u8>> = r
-            .manifest()
+            .state
+            .newest
             .blobs
             .iter()
             .map(|b| (b.offset, b.key.der_key()))
             .collect();
-        let hdr = spans[n - 2].len - (r.manifest().to_der().expect("der").len() as u64);
+        let hdr = spans[n - 2].len - (r.state.newest.to_der().expect("der").len() as u64);
         let err = r
             .state
             .check_group(
@@ -4271,7 +4511,13 @@ mod tests {
             .to_string();
         assert!(err.contains("names a previous manifest"), "{err}");
         // Blob offsets swapped: each is a blob record, but with another key.
-        let swapped = with_manifest(&bytes, |m| {
+        let mut w =
+            ContainerWriter::create(Cursor::new(Vec::new()), &header(HashAlgorithm::Sha2_256))
+                .expect("create");
+        add_stored(&mut w, "a.txt", b"one");
+        add_stored(&mut w, "b.txt", b"two");
+        let two_blobs = w.finish().expect("finish").into_inner();
+        let swapped = with_manifest(&two_blobs, |m| {
             let o = m.blobs[0].offset;
             m.blobs[0].offset = m.blobs[1].offset;
             m.blobs[1].offset = o;
@@ -4323,9 +4569,10 @@ mod tests {
             &rec,
         );
         assert!(open_err(edited.clone()).contains("previous manifest's digest"));
-        let mut r = ContainerReader::open(Cursor::new(relink(&edited))).expect("open");
-        let err = r.check_chain().expect_err("hash").to_string();
-        assert!(err.contains("header's hash"), "{err}");
+        // Opening reads the whole chain, so it finds the older manifest's
+        // header digest under another hash.
+        let err = open_err(relink(&edited));
+        assert!(err.contains("header digest"), "{err}");
     }
 
     #[test]
@@ -4377,9 +4624,14 @@ mod tests {
             .expect_err("elsewhere")
             .to_string();
         assert!(err.contains("doesn't point at it"), "{err}");
+        // A manifest followed by its trailer passes these checks, and is then
+        // read: its trailer's digest here is no digest of it.
         let mut good = vec![0xa2, 0x00];
         good.extend(Trailer::record(mo, Digest::of(HashAlgorithm::Sha2_256, b"x")).expect("t"));
-        with_records_before(&good).expect("a manifest followed by its trailer is accepted");
+        let err = with_records_before(&good)
+            .expect_err("read and digested")
+            .to_string();
+        assert!(err.contains(&format!("the manifest at {mo}")), "{err}");
     }
 
     #[test]
@@ -4402,11 +4654,11 @@ mod tests {
         let err = open_err(with_manifest(&base, |m| {
             m.contents[0].parts[0] = other(&m.contents[0].parts[0]);
         }));
-        assert!(err.contains("a blob the manifest doesn't list"), "{err}");
+        assert!(err.contains("a blob the archive doesn't list"), "{err}");
         let err = open_err(with_manifest(&base, |m| {
             m.files[0].content = other(&m.files[0].content);
         }));
-        assert!(err.contains("a content the manifest doesn't list"), "{err}");
+        assert!(err.contains("a content the archive doesn't list"), "{err}");
     }
 
     #[test]
@@ -4846,7 +5098,8 @@ mod tests {
         let many = w.finish().expect("finish").into_inner();
         let plain = open_sealed(many.clone(), &limits)
             .expect("open")
-            .manifest()
+            .state
+            .newest
             .to_der()
             .expect("der")
             .len() as u64;
@@ -5026,11 +5279,7 @@ mod tests {
         let mut r = open_sealed(three, &ReaderLimits::default()).expect("open");
         assert_eq!(r.check_chain().expect("chain").len(), 3);
         // An older sealed manifest past the reader's limit is refused by the
-        // table of plugin steps and by the chain check.
-        let mut r = open_sealed(two.clone(), &ReaderLimits::default()).expect("open");
-        r.state.max_manifest = 16;
-        let err = r.transforms().expect_err("table").to_string();
-        assert!(err.contains("too large"), "{err}");
+        // chain check.
         let mut r = open_sealed(two.clone(), &ReaderLimits::default()).expect("open");
         r.state.max_manifest = 16;
         let err = r.check_chain().expect_err("walk").to_string();
@@ -5094,10 +5343,9 @@ mod tests {
             .expect_err("before")
             .to_string();
         assert!(err.contains("another epoch"), "{err}");
-        let r = open_sealed(changed.clone(), &ReaderLimits::default()).expect("still opens");
-        let err = r
-            .state
-            .check_chain(&mut Cursor::new(changed))
+        // Opening reads the older sealed manifest and finds the change.
+        let err = open_sealed(changed, &ReaderLimits::default())
+            .map(|_| ())
             .expect_err("caught")
             .to_string();
         assert!(err.contains("digest mismatch"), "{err}");
