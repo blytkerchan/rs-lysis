@@ -850,28 +850,35 @@ fn append_collected(
     Ok(())
 }
 
-/// The files under `roots` that the archive holds and that are no longer on
-/// disk under `base`. One that is there but wasn't collected (a link, a
-/// name the format refuses) is still there, so it stays.
+/// The paths under `roots` that the archive holds and that are no longer on
+/// disk under `base`: not there, or with a file where a folder on its way
+/// was, or a folder now where a file was (one with something collected in
+/// it). One that is there but wasn't collected (a link, a name the format
+/// refuses) is still there, so it stays.
 fn gone_from_disk<'a>(
     held: impl Iterator<Item = &'a str>,
+    files: &[&str],
     roots: &[String],
     base: &Path,
+    found: &files::Collected,
 ) -> Vec<String> {
-    held.filter(|p| {
-        roots.iter().any(|r| {
-            r.is_empty()
-                || p == r
-                || p.strip_prefix(r.as_str())
-                    .is_some_and(|t| t.starts_with('/'))
+    let collected: Vec<&str> = found
+        .files
+        .iter()
+        .map(|f| f.archive_path.as_str())
+        .chain(found.folders.iter().map(|f| f.archive_path.as_str()))
+        .collect();
+    held.filter(|p| roots.iter().any(|r| r.is_empty() || at_or_under(p, r)))
+        .filter(|p| {
+            let on_disk = base.join(p.split('/').collect::<PathBuf>());
+            let gone = matches!(
+                std::fs::symlink_metadata(on_disk),
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory)
+            );
+            gone || (files.contains(p) && collected.iter().any(|c| c != p && at_or_under(c, p)))
         })
-    })
-    .filter(|p| {
-        let on_disk = base.join(p.split('/').collect::<PathBuf>());
-        matches!(std::fs::symlink_metadata(on_disk), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
-    })
-    .map(str::to_owned)
-    .collect()
+        .map(str::to_owned)
+        .collect()
 }
 
 /// Do `change` in an append to `file`; give the new size, a summary and
@@ -897,7 +904,8 @@ fn append_to(
                     .iter()
                     .map(|p| files::archive_path_of(p))
                     .collect::<lysis::Result<_>>()?;
-                removed = gone_from_disk(w.paths(), &roots, base);
+                let files: Vec<&str> = w.paths().filter(|p| !w.is_folder(p)).collect();
+                removed = gone_from_disk(w.paths(), &files, &roots, base, found);
                 for p in &removed {
                     w.remove(p)?;
                 }
@@ -934,26 +942,28 @@ fn append_to(
         Change::Rename(old, new) => {
             let moved = w.rename(old.trim_end_matches('/'), new)?;
             let n = moved.len();
-            (format!("renamed {n} file{}", plural(n)), Vec::new())
+            (format!("renamed {n} path{}", plural(n)), Vec::new())
         }
         Change::Remove(paths, keep) => {
             let mut gone: Vec<String> = Vec::new();
             let mut roots: Vec<&str> = Vec::new();
-            for p in *paths {
-                let p = p.trim_end_matches('/');
-                // A path an earlier one already took away is no error.
-                let covered =
-                    |r: &&str| p == *r || p.strip_prefix(*r).is_some_and(|t| t.starts_with('/'));
-                if !roots.iter().any(covered) {
+            // In order, so a folder comes before the paths in it, which it
+            // takes away too: a path under one already named is no error.
+            let mut wanted: Vec<&str> = paths.iter().map(|p| p.trim_end_matches('/')).collect();
+            wanted.sort_unstable();
+            for p in wanted {
+                if !roots.iter().any(|r| at_or_under(p, r)) {
                     gone.extend(w.remove_tree(p)?);
                     roots.push(p);
                 }
             }
             let mut kept = 0usize;
             if *keep {
+                // Not a folder that was itself named, or one inside it.
                 let parents: std::collections::BTreeSet<&str> = roots
                     .iter()
                     .filter_map(|p| p.rsplit_once('/').map(|(parent, _)| parent))
+                    .filter(|parent| !roots.iter().any(|r| at_or_under(parent, r)))
                     .collect();
                 for parent in parents {
                     if w.keep_folder(parent, lysis::archive::FileMeta::default())? {
@@ -971,6 +981,11 @@ fn append_to(
     let (file, _) = w.finish().map_err(|e| e.error)?;
     file.sync_all()?;
     Ok((file.metadata()?.len(), summary, removed))
+}
+
+/// Whether `path` is `root` or lies under it.
+fn at_or_under(path: &str, root: &str) -> bool {
+    path == root || path.strip_prefix(root).is_some_and(|t| t.starts_with('/'))
 }
 
 fn plural(n: usize) -> &'static str {
@@ -1366,7 +1381,7 @@ mod tests {
         assert!(o.contains("1 removed"), "{o}");
         assert!(e.contains("it is the archive itself"), "{e}");
         let (o, _) = ok(&["rename", "--no-config", &arch, "in", "out"]);
-        assert!(o.contains("renamed 1 file;"), "{o}");
+        assert!(o.contains("renamed 1 path;"), "{o}");
         let (o, _) = ok(&["list", "--no-config", &arch]);
         assert!(o.starts_with("out/a.txt\t"), "{o}");
         // A failed append leaves the archive as it was.

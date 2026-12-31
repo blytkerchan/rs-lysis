@@ -719,6 +719,13 @@ impl<F: Read + Write + Seek> ArchiveWriter<F> {
         self.inner.keep_folder(folder_entry(path, meta)?)
     }
 
+    /// Whether `path` is an empty folder in the archive as this writer has
+    /// it.
+    #[must_use]
+    pub fn is_folder(&self, path: &str) -> bool {
+        self.inner.is_folder(path)
+    }
+
     /// Offer each new file to `plugins`' prep steps from now on, and read
     /// the finished archive back through them. Without, no file is prepped.
     pub fn set_prep_plugins(&mut self, plugins: Box<dyn PrepPlugins>) {

@@ -667,7 +667,11 @@ mod imp {
             let before = self.made.len();
             let at = self.descend(dirs, true)?;
             let made = self.made.len() > before && self.made.last().is_some_and(|m| m == dirs);
-            Ok(made.then(|| File::from(at)))
+            // A folder swapped in after mkdirat isn't ours to change: one
+            // made here belongs to this process's user.
+            let ours = rustix::fs::fstat(&at)
+                .is_ok_and(|st| st.st_uid == rustix::process::geteuid().as_raw());
+            Ok((made && ours).then(|| File::from(at)))
         }
 
         fn commit(&mut self, slot: usize, name: &str, overwrite: bool) -> Result<()> {
@@ -789,23 +793,28 @@ mod imp {
         }
 
         fn folder(&mut self, dirs: &[&str]) -> Result<Option<File>> {
-            use std::os::windows::fs::OpenOptionsExt;
+            use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
             /// Lets `CreateFileW` open a folder.
             const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
             /// Enough to set its times, and no more.
             const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
+            /// Opens a link or junction itself, not what it points at.
+            const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
             let owned: Vec<String> = dirs.iter().map(|s| (*s).to_owned()).collect();
             let before = self.made.len();
             let at = self.walk(&owned, true)?;
             if self.made.len() == before || self.made.last() != Some(&at) {
                 return Ok(None);
             }
-            Ok(Some(
-                fs::OpenOptions::new()
-                    .access_mode(FILE_WRITE_ATTRIBUTES)
-                    .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-                    .open(&at)?,
-            ))
+            let dir = fs::OpenOptions::new()
+                .access_mode(FILE_WRITE_ATTRIBUTES)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(&at)?;
+            // A junction swapped in after create_dir isn't ours to change.
+            let meta = dir.metadata()?;
+            let plain = meta.is_dir() && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0;
+            Ok(plain.then_some(dir))
         }
 
         fn commit(&mut self, slot: usize, name: &str, overwrite: bool) -> Result<()> {

@@ -489,15 +489,11 @@ struct Tree {
 /// Only the moved paths are checked, so names that already collide
 /// elsewhere in the archive can be fixed one rename at a time.
 #[cfg(any(windows, target_os = "macos"))]
-fn check_rename_here(
-    files: &BTreeMap<String, FileEntry>,
-    moved: &[(String, String)],
-    new: &str,
-) -> Result<()> {
+fn check_rename_here(paths: &[&str], moved: &[(String, String)], new: &str) -> Result<()> {
     let targets: std::collections::BTreeSet<&str> = moved.iter().map(|(_, t)| t.as_str()).collect();
-    let others: Vec<&str> = files
-        .keys()
-        .map(String::as_str)
+    let others: Vec<&str> = paths
+        .iter()
+        .copied()
         .filter(|p| !targets.contains(p))
         .collect();
     for t in &targets {
@@ -526,11 +522,7 @@ fn check_rename_here(
 
 #[cfg(not(any(windows, target_os = "macos")))]
 #[allow(clippy::unnecessary_wraps)]
-const fn check_rename_here(
-    _files: &BTreeMap<String, FileEntry>,
-    _moved: &[(String, String)],
-    _new: &str,
-) -> Result<()> {
+const fn check_rename_here(_paths: &[&str], _moved: &[(String, String)], _new: &str) -> Result<()> {
     Ok(())
 }
 
@@ -579,21 +571,21 @@ fn leaf_problem<T, U>(
         return Some(e);
     }
     let under = format!("{path}/");
-    if folders.contains_key(path) {
-        if let Some((other, _)) = files.range(under.clone()..).next()
-            && other.starts_with(&under)
-        {
-            return Some(format!(
-                "the empty folder {path:?} isn't empty: {other:?} is under it"
-            ));
-        }
-        if let Some((other, _)) = folders.range(under.clone()..).next()
-            && other.starts_with(&under)
-        {
-            return Some(format!(
-                "the empty folder {path:?} isn't empty: {other:?} is under it"
-            ));
-        }
+    // An entry under the path, whether it is a file or an empty folder.
+    if let Some((other, _)) = folders.range(under.clone()..).next()
+        && other.starts_with(&under)
+    {
+        return Some(format!(
+            "{path:?} isn't empty: the empty folder {other:?} is under it"
+        ));
+    }
+    if folders.contains_key(path)
+        && let Some((other, _)) = files.range(under.clone()..).next()
+        && other.starts_with(&under)
+    {
+        return Some(format!(
+            "the empty folder {path:?} isn't empty: {other:?} is under it"
+        ));
     }
     // An empty folder at one of the path's folders.
     let mut at = path.len();
@@ -2758,10 +2750,19 @@ impl WriterState {
                 return Err(Error::Usage(format!("the archive would have {e}")));
             }
         }
-        check_rename_here(&files, &moves, new)?;
+        let all: Vec<&str> = files
+            .keys()
+            .chain(folders.keys())
+            .map(String::as_str)
+            .collect();
+        check_rename_here(&all, &moves, new)?;
         self.files = files;
         self.folders = folders;
         Ok(moves)
+    }
+
+    fn is_folder(&self, path: &str) -> bool {
+        self.folders.contains_key(path)
     }
 
     /// The paths of every file and empty folder in the archive, in order.
@@ -3276,6 +3277,13 @@ impl<W: Write + Seek> ContainerWriter<W> {
         self.state.keep_folder(entry)
     }
 
+    /// Whether `path` is an empty folder in the archive as this writer has
+    /// it.
+    #[must_use]
+    pub fn is_folder(&self, path: &str) -> bool {
+        self.state.is_folder(path)
+    }
+
     /// Rename the file at `old`, or the folder `old` with every file under
     /// it, to `new`: each keeps its content, so nothing is stored again.
     /// Gives each old path with its new one. A refused rename changes
@@ -3291,8 +3299,8 @@ impl<W: Write + Seek> ContainerWriter<W> {
         self.state.rename(old, new)
     }
 
-    /// The paths of every file in the archive as this writer has it, in
-    /// order.
+    /// The paths of every file and empty folder in the archive as this
+    /// writer has it, in order.
     pub fn paths(&self) -> impl Iterator<Item = &str> {
         self.state.paths()
     }
