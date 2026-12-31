@@ -14,7 +14,7 @@ use std::path::{Component, Path, PathBuf};
 use crate::archive::{ArchiveReader, FileMeta};
 use crate::container::check_path;
 use crate::error::{Error, Result};
-use crate::format::{FileEntry, FolderEntry};
+use crate::format::{FileEntry, FolderEntry, LinkEntry};
 
 /// A file to add: its path in the archive, where it is on disk, and what
 /// is recorded about it.
@@ -38,14 +38,35 @@ pub struct SourceFolder {
     pub meta: FileMeta,
 }
 
+/// A symbolic link found: its path in the archive, where it is on disk,
+/// and its target as the link holds it, with `/` between components.
+/// Whether it may go in an archive is the writer's to say.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SourceLink {
+    /// The path in the archive.
+    pub archive_path: String,
+    /// The path on disk.
+    pub path: PathBuf,
+    /// The target text.
+    pub target: String,
+    /// Modification time of the link itself.
+    pub meta: FileMeta,
+    /// What is recorded about the folder it was found in, when that folder
+    /// was walked: kept as an empty folder if the link is left out and
+    /// nothing else is in it. `None` for a link given as a root.
+    pub folder: Option<FileMeta>,
+}
+
 /// What [`collect`] found.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Collected {
     /// Regular files, sorted by archive path.
     pub files: Vec<SourceFile>,
-    /// Folders with no file or other folder collected under them (only
-    /// skipped ones, at most), sorted by archive path.
+    /// Folders with no file, link or other folder collected under them
+    /// (only skipped ones, at most), sorted by archive path.
     pub folders: Vec<SourceFolder>,
+    /// Symbolic links, sorted by archive path, never followed.
+    pub links: Vec<SourceLink>,
     /// Paths that can't go in an archive yet, with the reason.
     pub skipped: Vec<(PathBuf, String)>,
 }
@@ -100,7 +121,7 @@ pub fn collect_in(base: &Path, roots: &[PathBuf]) -> Result<Collected> {
         let on_disk = base.join(root);
         let meta = fs::symlink_metadata(&on_disk)
             .map_err(|e| Error::Usage(format!("{}: {e}", root.display())))?;
-        walk(&on_disk, name, &meta, &mut found)?;
+        walk(&on_disk, name, &meta, None, &mut found)?;
     }
     found
         .files
@@ -114,13 +135,25 @@ pub fn collect_in(base: &Path, roots: &[PathBuf]) -> Result<Collected> {
     found
         .folders
         .dedup_by(|a, b| a.archive_path == b.archive_path);
+    found
+        .links
+        .sort_by(|a, b| a.archive_path.cmp(&b.archive_path));
+    found
+        .links
+        .dedup_by(|a, b| a.archive_path == b.archive_path);
     Ok(found)
 }
 
-fn walk(path: &Path, name: String, meta: &fs::Metadata, found: &mut Collected) -> Result<()> {
+fn walk(
+    path: &Path,
+    name: String,
+    meta: &fs::Metadata,
+    folder: Option<FileMeta>,
+    found: &mut Collected,
+) -> Result<()> {
     let kind = meta.file_type();
     if kind.is_dir() {
-        let before = found.files.len() + found.folders.len();
+        let before = found.files.len() + found.folders.len() + found.links.len();
         let mut children: Vec<_> = fs::read_dir(path)
             .and_then(Iterator::collect::<std::io::Result<_>>)
             .map_err(|e| at(path, &e))?;
@@ -139,30 +172,47 @@ fn walk(path: &Path, name: String, meta: &fs::Metadata, found: &mut Collected) -
                 format!("{name}/{child_name}")
             };
             let child_meta = fs::symlink_metadata(&child_path).map_err(|e| at(&child_path, &e))?;
-            walk(&child_path, full, &child_meta, found)?;
+            walk(&child_path, full, &child_meta, Some(meta_of(meta)), found)?;
         }
         // Nothing went in under it: an empty folder, kept as one.
-        if found.files.len() + found.folders.len() == before && !name.is_empty() {
+        if found.files.len() + found.folders.len() + found.links.len() == before && !name.is_empty()
+        {
             match check_path(&name) {
                 Ok(()) => found.folders.push(SourceFolder {
                     archive_path: name,
-                    meta: FileMeta {
-                        modified: meta.modified().ok(),
-                        mode: mode_of(meta),
-                    },
+                    meta: meta_of(meta),
                 }),
                 Err(e) => found.skipped.push((path.to_owned(), e.to_string())),
             }
         }
         return Ok(());
     }
+    if kind.is_symlink() {
+        if let Err(e) = check_path(&name) {
+            found.skipped.push((path.to_owned(), e.to_string()));
+            return Ok(());
+        }
+        let target = fs::read_link(path).map_err(|e| at(path, &e))?;
+        match link_text(&target) {
+            Some(target) => found.links.push(SourceLink {
+                archive_path: name,
+                path: path.to_owned(),
+                target,
+                meta: meta_of(meta),
+                folder,
+            }),
+            None => found.skipped.push((
+                path.to_owned(),
+                "the link's target isn't valid UTF-8".into(),
+            )),
+        }
+        return Ok(());
+    }
     if !kind.is_file() {
-        let why = if kind.is_symlink() {
-            "symbolic links aren't archived yet"
-        } else {
-            "only regular files and folders are archived"
-        };
-        found.skipped.push((path.to_owned(), why.into()));
+        found.skipped.push((
+            path.to_owned(),
+            "only regular files, folders and links are archived".into(),
+        ));
         return Ok(());
     }
     if let Err(e) = check_path(&name) {
@@ -172,12 +222,33 @@ fn walk(path: &Path, name: String, meta: &fs::Metadata, found: &mut Collected) -
     found.files.push(SourceFile {
         archive_path: name,
         path: path.to_owned(),
-        meta: FileMeta {
-            modified: meta.modified().ok(),
-            mode: mode_of(meta),
-        },
+        meta: meta_of(meta),
     });
     Ok(())
+}
+
+/// A link's target as text with `/` between its components, as the
+/// archive keeps it, or `None` when it isn't UTF-8.
+#[cfg(unix)]
+fn link_text(target: &Path) -> Option<String> {
+    target.to_str().map(str::to_owned)
+}
+
+/// A link's target as text with `/` between its components, as the
+/// archive keeps it, or `None` when it isn't UTF-8. A drive or a root
+/// stays at its start, so the target still reads as absolute.
+#[cfg(not(unix))]
+fn link_text(target: &Path) -> Option<String> {
+    target.to_str().map(|t| t.replace('\\', "/"))
+}
+
+/// The time and permission bits recorded for what `meta` describes.
+#[must_use]
+pub fn meta_of(meta: &fs::Metadata) -> FileMeta {
+    FileMeta {
+        modified: meta.modified().ok(),
+        mode: mode_of(meta),
+    }
 }
 
 /// An I/O error that names the path.
@@ -211,6 +282,8 @@ pub struct ExtractOptions {
     /// under `NEW` instead, without changing the archive. `NEW` goes
     /// through every destination check.
     pub renames: Vec<(String, String)>,
+    /// Make no symbolic links.
+    pub skip_links: bool,
 }
 
 /// What [`ArchiveReader::extract_to`] did.
@@ -220,6 +293,8 @@ pub struct ExtractReport {
     pub files: usize,
     /// Empty folders made or found in place.
     pub folders: usize,
+    /// Symbolic links made.
+    pub links: usize,
     /// Bytes written.
     pub bytes: u64,
 }
@@ -229,6 +304,8 @@ pub struct ExtractReport {
 trait Extract {
     fn entries(&self) -> &[FileEntry];
     fn folders(&self) -> &[FolderEntry];
+    fn links(&self) -> &[LinkEntry];
+    fn max_link_hops(&self) -> u64;
     fn extract(&mut self, path: &str, out: &mut dyn Write) -> Result<u64>;
 }
 
@@ -238,6 +315,12 @@ impl<R: std::io::Read + std::io::Seek> Extract for ArchiveReader<R> {
     }
     fn folders(&self) -> &[FolderEntry] {
         Self::folders(self)
+    }
+    fn links(&self) -> &[LinkEntry] {
+        Self::links(self)
+    }
+    fn max_link_hops(&self) -> u64 {
+        self.container().max_link_hops()
     }
     fn extract(&mut self, path: &str, out: &mut dyn Write) -> Result<u64> {
         Self::extract(self, path, out)
@@ -426,6 +509,53 @@ fn folder_destination(dir: &Path, path: &str, windows: bool) -> Result<()> {
     Ok(())
 }
 
+/// For each link of `links`, at its destination, whether it leads to a
+/// folder; `paths` are every destination of the extract. A link that
+/// leads outside the extract's root, or through too many links, refuses
+/// the whole extract.
+fn link_kinds(links: &[(LinkEntry, String)], paths: &[&str], max_hops: u64) -> Result<Vec<bool>> {
+    let placed: std::collections::BTreeMap<String, LinkEntry> = links
+        .iter()
+        .map(|(l, to)| {
+            (
+                to.clone(),
+                LinkEntry {
+                    path: to.clone(),
+                    ..l.clone()
+                },
+            )
+        })
+        .collect();
+    let mut sorted: Vec<&str> = paths.to_vec();
+    sorted.sort_unstable();
+    let is_folder = |to: &str| {
+        let under = format!("{to}/");
+        to.is_empty()
+            || sorted
+                .get(sorted.partition_point(|p| *p < under.as_str()))
+                .is_some_and(|p| p.starts_with(&under))
+    };
+    let mut r = crate::links::Resolver::new(&placed, max_hops);
+    links
+        .iter()
+        .map(|(_, to)| match r.resolve(to) {
+            Ok(at) => Ok(is_folder(&at)),
+            Err(e) => Err(Error::Usage(e.describe(to, max_hops))),
+        })
+        .collect()
+}
+
+/// What [`Staging::link`] makes.
+struct LinkToMake<'a> {
+    target: &'a str,
+    /// Whether it leads to a folder, which Windows makes differently.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    dir_link: bool,
+    /// Replace what is at its path (the link itself, never through it).
+    overwrite: bool,
+    modified: Option<std::time::SystemTime>,
+}
+
 const SYMLINK: &str = "is a symbolic link; lysis doesn't extract through one";
 const FILE_IN_THE_WAY: &str = "is a file, but the archive has files under it";
 
@@ -441,6 +571,9 @@ trait Staging {
     fn folder(&mut self, dirs: &[&str]) -> Result<Option<fs::File>>;
     /// Move the temp file in `slot` to `name` in its folder.
     fn commit(&mut self, slot: usize, name: &str, overwrite: bool) -> Result<()>;
+    /// Make the symbolic link `name` in the folder `dirs` (made as needed,
+    /// never through a link).
+    fn link(&mut self, dirs: &[&str], name: &str, link: &LinkToMake<'_>) -> Result<()>;
     /// Remove every temp file not yet moved, and the folders this made.
     fn abandon(&mut self);
 }
@@ -456,6 +589,7 @@ fn extract_to(
         .iter()
         .map(|e| e.path.as_str())
         .chain(reader.folders().iter().map(|f| f.path.as_str()))
+        .chain(reader.links().iter().map(|l| l.path.as_str()))
         .collect();
     let wanted = wanted(&all, &opts.paths)?;
     check_renames(&all, &opts.renames)?;
@@ -472,19 +606,53 @@ fn extract_to(
         .filter(|f| picked(&f.path))
         .map(|f| Ok((f.clone(), renamed(&f.path, &opts.renames)?)))
         .collect::<Result<_>>()?;
+    let links: Vec<(LinkEntry, String)> = if opts.skip_links {
+        Vec::new()
+    } else {
+        reader
+            .links()
+            .iter()
+            .filter(|l| picked(&l.path))
+            .map(|l| Ok((l.clone(), renamed(&l.path, &opts.renames)?)))
+            .collect::<Result<_>>()?
+    };
     let paths: Vec<&str> = entries
         .iter()
         .map(|(_, to)| to.as_str())
         .chain(folders.iter().map(|(_, to)| to.as_str()))
+        .chain(links.iter().map(|(_, to)| to.as_str()))
         .collect();
     collisions(&paths, cfg!(any(windows, target_os = "macos")))?;
+    // The archive may be hostile, and a rename moves a link but not its
+    // target text: each link must still lead inside, as it lands.
+    let placed = link_kinds(&links, &paths, reader.max_link_hops())?;
     for (_, p) in &entries {
         destination(dir, p, opts.overwrite, cfg!(windows))?;
     }
     for (_, p) in &folders {
         folder_destination(dir, p, cfg!(windows))?;
     }
-    let result = stage_and_commit(reader, place, &entries, &folders, opts.overwrite);
+    for (_, p) in &links {
+        destination(dir, p, opts.overwrite, cfg!(windows))?;
+    }
+    let result = stage_and_commit(reader, place, &entries, &folders, opts.overwrite).and_then(
+        |mut report| {
+            // After every file, so nothing is ever written through one.
+            for ((entry, to), dir_link) in links.iter().zip(placed) {
+                let mut parts: Vec<&str> = to.split('/').collect();
+                let name = parts.pop().unwrap_or_default();
+                let made = LinkToMake {
+                    target: &entry.target,
+                    dir_link,
+                    overwrite: opts.overwrite,
+                    modified: entry.modified.map(|t| t.to_system_time()),
+                };
+                place.link(&parts, name, &made)?;
+                report.links += 1;
+            }
+            Ok(report)
+        },
+    );
     if result.is_err() {
         place.abandon();
     }
@@ -564,10 +732,13 @@ mod imp {
     use std::os::fd::OwnedFd;
     use std::path::{Path, PathBuf};
 
-    use rustix::fs::{AtFlags, Mode, OFlags, mkdirat, openat, renameat, statat, unlinkat};
+    use rustix::fs::{
+        AtFlags, Mode, OFlags, Timespec, Timestamps, mkdirat, openat, renameat, statat, symlinkat,
+        unlinkat, utimensat,
+    };
     use rustix::io::Errno;
 
-    use super::{FILE_IN_THE_WAY, SYMLINK, Staging, temp_name};
+    use super::{FILE_IN_THE_WAY, LinkToMake, SYMLINK, Staging, temp_name};
     use crate::error::{Error, Result};
 
     /// Folders are opened one at a time from `root` with `O_NOFOLLOW`, so
@@ -699,6 +870,52 @@ mod imp {
             })
         }
 
+        fn link(&mut self, dirs: &[&str], name: &str, link: &LinkToMake<'_>) -> Result<()> {
+            let at = self.descend(dirs, true)?;
+            let mut shown = dirs.to_vec();
+            shown.push(name);
+            if link.overwrite {
+                // Made beside it, then moved over it: a rename replaces
+                // the name itself, link or file, and refuses a folder.
+                let temp = loop {
+                    let temp = temp_name();
+                    match symlinkat(link.target, &at, temp.as_str()) {
+                        Ok(()) => break temp,
+                        Err(Errno::EXIST) => {}
+                        Err(e) => return Err(io(e)),
+                    }
+                };
+                renameat(&at, temp.as_str(), &at, name).map_err(|e| {
+                    let _ = unlinkat(&at, temp.as_str(), AtFlags::empty());
+                    Error::Usage(format!("{}: {}", self.shown(&shown), io(e)))
+                })?;
+            } else {
+                symlinkat(link.target, &at, name).map_err(|e| {
+                    if e == Errno::EXIST {
+                        Error::Usage(format!(
+                            "{} already exists (--overwrite replaces it)",
+                            self.shown(&shown)
+                        ))
+                    } else {
+                        io(e)
+                    }
+                })?;
+            }
+            if let Some(t) = link.modified {
+                let since = t.duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+                let when = Timespec {
+                    tv_sec: i64::try_from(since.as_secs()).unwrap_or(i64::MAX),
+                    tv_nsec: since.subsec_nanos().into(),
+                };
+                let times = Timestamps {
+                    last_access: when,
+                    last_modification: when,
+                };
+                utimensat(&at, name, &times, AtFlags::SYMLINK_NOFOLLOW).map_err(io)?;
+            }
+            Ok(())
+        }
+
         fn abandon(&mut self) {
             for (dirs, temp) in std::mem::take(&mut self.staged).into_iter().flatten() {
                 if let Ok(at) = self.descend(&strs(&dirs), false) {
@@ -736,7 +953,7 @@ mod imp {
 
     use tempfile::TempPath;
 
-    use super::{FILE_IN_THE_WAY, SYMLINK, Staging, temp_name};
+    use super::{FILE_IN_THE_WAY, LinkToMake, SYMLINK, Staging, temp_name};
     use crate::error::{Error, Result};
 
     /// Folders are walked by path, each checked for a link before use and
@@ -837,6 +1054,55 @@ mod imp {
                     Error::Io(e.error)
                 }
             })
+        }
+
+        fn link(&mut self, dirs: &[&str], name: &str, link: &LinkToMake<'_>) -> Result<()> {
+            use std::os::windows::fs::{FileTypeExt, OpenOptionsExt};
+            /// Lets `CreateFileW` open a folder, or a link to one.
+            const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+            /// Opens the link itself, not what it points at.
+            const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+            /// Enough to set its times, and no more.
+            const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
+            let owned: Vec<String> = dirs.iter().map(|s| (*s).to_owned()).collect();
+            let at = self.walk(&owned, true)?.join(name);
+            if let Ok(meta) = fs::symlink_metadata(&at) {
+                let kind = meta.file_type();
+                if !link.overwrite {
+                    return Err(Error::Usage(format!(
+                        "{} already exists (--overwrite replaces it)",
+                        at.display()
+                    )));
+                }
+                // The link itself goes, never what it points at.
+                if kind.is_symlink_dir() {
+                    fs::remove_dir(&at)?;
+                } else if meta.is_dir() {
+                    return Err(Error::Usage(format!("{} is a folder", at.display())));
+                } else {
+                    fs::remove_file(&at)?;
+                }
+            }
+            let target = link.target.replace('/', "\\");
+            let made = if link.dir_link {
+                std::os::windows::fs::symlink_dir(&target, &at)
+            } else {
+                std::os::windows::fs::symlink_file(&target, &at)
+            };
+            made.map_err(|e| {
+                Error::Usage(format!(
+                    "{}: the link can't be made: {e} (Windows may need Developer Mode for it; --links skip extracts the rest)",
+                    at.display()
+                ))
+            })?;
+            if let Some(t) = link.modified {
+                fs::OpenOptions::new()
+                    .access_mode(FILE_WRITE_ATTRIBUTES)
+                    .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+                    .open(&at)?
+                    .set_modified(t)?;
+            }
+            Ok(())
         }
 
         fn abandon(&mut self) {
@@ -969,7 +1235,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn links_sockets_and_odd_names_are_skipped() {
+    fn links_are_found_and_sockets_and_odd_names_skipped() {
         use std::os::unix::ffi::OsStrExt;
         let d = tree();
         std::os::unix::fs::symlink("a.txt", d.path().join("in/link")).expect("link");
@@ -983,9 +1249,15 @@ mod tests {
         .expect("odd name");
         let found = collect_in(d.path(), &[PathBuf::from("in")]).expect("collect");
         assert_eq!(found.files.len(), 2);
+        assert_eq!(found.links.len(), 1);
+        let l = &found.links[0];
+        assert_eq!(
+            (l.archive_path.as_str(), l.target.as_str()),
+            ("in/link", "a.txt")
+        );
+        assert!(l.folder.is_some(), "found in a walked folder");
         let why: Vec<_> = found.skipped.iter().map(|s| s.1.as_str()).collect();
-        assert_eq!(why.len(), 3, "{why:?}");
-        assert!(why.iter().any(|w| w.contains("symbolic")));
+        assert_eq!(why.len(), 2, "{why:?}");
         assert!(why.iter().any(|w| w.contains("regular")));
         assert!(why.iter().any(|w| w.contains("UTF-8")));
     }
@@ -1014,6 +1286,7 @@ mod tests {
             ExtractReport {
                 files: 2,
                 folders: 0,
+                links: 0,
                 bytes: 9
             }
         );
@@ -1361,12 +1634,8 @@ mod tests {
             .iter()
             .map(|f| f.archive_path.as_str())
             .collect();
-        let want: &[&str] = if cfg!(unix) {
-            &["in/deep/er", "in/empty", "in/only-a-link"]
-        } else {
-            &["in/deep/er", "in/empty"]
-        };
-        assert_eq!(names, want);
+        // A folder holding a link isn't empty: the link is kept.
+        assert_eq!(names, ["in/deep/er", "in/empty"]);
         assert!(found.folders[0].meta.modified.is_some());
         assert!(
             found.skipped.iter().any(|(_, why)| why.contains("NFC")),
@@ -1508,5 +1777,129 @@ mod tests {
             .extract_to(d.path(), &opts)
             .expect_err("not there");
         assert!(e.to_string().contains("isn't in the archive"), "{e}");
+    }
+
+    fn with_links(links: &[(&str, &str)], meta: FileMeta) -> Vec<u8> {
+        let mut w = ArchiveWriter::create(Cursor::new(Vec::new()), fast()).expect("create");
+        w.add_reader("in/a.txt", &mut &b"alpha"[..], FileMeta::default())
+            .expect("a");
+        for (p, t) in links {
+            w.add_link(p, t, meta).expect("link");
+        }
+        let e = w
+            .add_link("x", "a.txt", before_1970())
+            .expect_err("before 1970");
+        assert!(e.to_string().contains("modification time"), "{e}");
+        w.finish().expect("finish").0.into_inner()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn extract_makes_links_after_the_files() {
+        let when = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let bytes = with_links(
+            &[("in/l", "a.txt"), ("top", "in"), ("in/up", "../top/a.txt")],
+            FileMeta {
+                modified: Some(when),
+                mode: None,
+            },
+        );
+        assert_eq!(reader(bytes.clone()).links().len(), 3);
+        let out = tempfile::tempdir().expect("out");
+        let report = reader(bytes.clone())
+            .extract_to(out.path(), &ExtractOptions::default())
+            .expect("extract");
+        assert_eq!((report.files, report.links), (1, 3));
+        let l = out.path().join("in/l");
+        assert_eq!(fs::read_link(&l).expect("link"), Path::new("a.txt"));
+        assert_eq!(
+            fs::read(out.path().join("in/up")).expect("through"),
+            b"alpha"
+        );
+        assert_eq!(
+            fs::symlink_metadata(&l)
+                .expect("meta")
+                .modified()
+                .expect("t"),
+            when
+        );
+        // A link there is replaced only with --overwrite, and never written
+        // through.
+        let e = reader(bytes.clone())
+            .extract_to(out.path(), &ExtractOptions::default())
+            .expect_err("there");
+        assert!(e.to_string().contains("already exists"), "{e}");
+        fs::remove_file(&l).expect("rm");
+        std::os::unix::fs::symlink("../elsewhere", &l).expect("planted");
+        let opts = ExtractOptions {
+            overwrite: true,
+            ..ExtractOptions::default()
+        };
+        let report = reader(bytes.clone())
+            .extract_to(out.path(), &opts)
+            .expect("again");
+        assert_eq!(report.links, 3);
+        assert_eq!(fs::read_link(&l).expect("link"), Path::new("a.txt"));
+        // Left out on request.
+        let other = tempfile::tempdir().expect("other");
+        let opts = ExtractOptions {
+            skip_links: true,
+            ..ExtractOptions::default()
+        };
+        let report = reader(bytes.clone())
+            .extract_to(other.path(), &opts)
+            .expect("no links");
+        assert_eq!((report.files, report.links), (1, 0));
+        assert!(fs::symlink_metadata(other.path().join("top")).is_err());
+        // A folder where a link goes is refused before anything is written.
+        let third = tempfile::tempdir().expect("third");
+        fs::create_dir_all(third.path().join("top")).expect("dir");
+        let e = reader(bytes)
+            .extract_to(third.path(), &ExtractOptions::default())
+            .expect_err("folder");
+        assert!(e.to_string().contains("is a folder"), "{e}");
+        assert!(!third.path().join("in/a.txt").exists());
+    }
+
+    #[test]
+    fn a_rename_that_makes_a_link_lead_out_refuses_the_extract() {
+        let bytes = with_links(&[("d/l", "../in/a.txt")], FileMeta::default());
+        let out = tempfile::tempdir().expect("out");
+        let opts = ExtractOptions {
+            renames: vec![("d/l".into(), "l".into())],
+            ..ExtractOptions::default()
+        };
+        let e = reader(bytes.clone())
+            .extract_to(out.path(), &opts)
+            .expect_err("out");
+        assert!(e.to_string().contains("outside the archive"), "{e}");
+        assert!(!out.path().join("in/a.txt").exists(), "nothing written");
+        // Moved deeper, it still leads inside.
+        let opts = ExtractOptions {
+            renames: vec![("d".into(), "e/d".into())],
+            paths: vec!["d".into()],
+            ..ExtractOptions::default()
+        };
+        let report = reader(bytes).extract_to(out.path(), &opts).expect("inside");
+        assert_eq!(report.links, 1);
+    }
+
+    #[test]
+    fn link_kinds_say_which_links_lead_to_folders() {
+        let l = |p: &str, t: &str| {
+            (
+                LinkEntry {
+                    path: p.into(),
+                    target: t.into(),
+                    modified: None,
+                },
+                p.to_owned(),
+            )
+        };
+        let links = [l("a", "d"), l("b", "d/f"), l("c", "."), l("e", "nothing")];
+        let kinds = link_kinds(&links, &["d/f", "a", "b", "c", "e"], 40).expect("kinds");
+        assert_eq!(kinds, [true, false, true, false]);
+        let e = link_kinds(&[l("x", "x")], &["x"], 40).expect_err("loop");
+        assert!(e.to_string().contains("more than 40 links"), "{e}");
     }
 }

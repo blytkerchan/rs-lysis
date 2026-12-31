@@ -150,6 +150,10 @@ enum Command {
         /// it is; the first `=` splits them. Repeat for more.
         #[arg(long = "as", value_name = "OLD=NEW", value_parser = parse_as)]
         renames: Vec<(String, String)>,
+        /// Make the archive's symbolic links (`make`), or leave them out
+        /// (`skip`), as where links can't be made.
+        #[arg(long, value_enum, default_value = "make")]
+        links: LinksOnExtract,
         #[command(flatten)]
         password: ReadPasswordArgs,
         #[command(flatten)]
@@ -178,6 +182,15 @@ pub const USAGE: u8 = 2;
 
 /// Why a command stopped, with its exit code.
 struct Stop(u8, String);
+
+/// What extract does with the archive's symbolic links.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, clap::ValueEnum)]
+enum LinksOnExtract {
+    /// Make them.
+    Make,
+    /// Leave them out.
+    Skip,
+}
 
 type Done = Result<(), Stop>;
 
@@ -329,6 +342,7 @@ fn dispatch(command: Command, env: &dyn Env, out: &mut dyn Write, err: &mut dyn 
             overwrite,
             paths,
             renames,
+            links,
             password,
             settings,
         } => {
@@ -336,6 +350,7 @@ fn dispatch(command: Command, env: &dyn Env, out: &mut dyn Write, err: &mut dyn 
                 paths,
                 overwrite,
                 renames,
+                skip_links: links == LinksOnExtract::Skip,
             };
             let (s, dec) = opening(&settings, &password)?;
             extract(&s, &dec, &archive, &directory, &opts, out, err)
@@ -393,9 +408,9 @@ fn create(
     for (path, why) in &found.skipped {
         writeln!(err, "lysis: skipped {}: {why}", path.display()).map_err(failed)?;
     }
-    if found.files.is_empty() && found.folders.is_empty() {
+    if found.files.is_empty() && found.folders.is_empty() && found.links.is_empty() {
         return Err(failed(
-            "nothing to archive: no regular files or folders under those paths",
+            "nothing to archive: no regular files, folders or links under those paths",
         ));
     }
     // A plugin named for writing must be there before anything is written.
@@ -410,9 +425,9 @@ fn create(
     }
     let prepping = prep.is_some();
     let encrypted = opts.encryption.as_ref().map(|e| e.passwords.len());
-    let written = write_archive(opts, output, &found, prep);
+    let written = write_archive(opts, output, (&found, LinkRules::of(s)), prep, err);
     say_notes(&notes, err)?;
-    let (size, report) = written?;
+    let (size, report, links) = written?;
     let mut needs: Vec<TransformUse> = Vec::new();
     let mut prepped = 0usize;
     for f in &report.files {
@@ -478,10 +493,11 @@ fn create(
     }
     writeln!(
         out,
-        "{}: {} files{}, {written} compressed{prepped}{chunks}, {} already in the archive; {bytes} bytes in, {size} bytes written",
+        "{}: {} files{}{}, {written} compressed{prepped}{chunks}, {} already in the archive; {bytes} bytes in, {size} bytes written",
         output.display(),
         report.files.len(),
         folders_note(found.folders.len()),
+        links_note(links),
         report.files.len() - written,
     )
     .map_err(failed)?;
@@ -536,9 +552,10 @@ fn need_line(step: &TransformUse) -> String {
 fn write_archive(
     opts: Options,
     output: &Path,
-    found: &files::Collected,
+    (found, rules): (&files::Collected, LinkRules),
     prep: Option<Plugins>,
-) -> Result<(u64, lysis::archive::Report), Stop> {
+    err: &mut dyn Write,
+) -> Result<(u64, lysis::archive::Report, usize), Stop> {
     let folder = match output.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
@@ -559,12 +576,158 @@ fn write_archive(
             .add_folder(&f.archive_path, f.meta)
             .map_err(|e| failed(format!("{}: {e}", f.archive_path)))?;
     }
+    let links = put_links(&mut writer, found, rules, err)?;
     let (tmp, report) = writer.finish().map_err(failed)?;
     tmp.as_file().sync_all().map_err(failed)?;
     let size = tmp.as_file().metadata().map_err(failed)?.len();
     tmp.persist_noclobber(output)
         .map_err(|e| failed(format!("{}: {}", output.display(), e.error)))?;
-    Ok((size, report))
+    Ok((size, report, links))
+}
+
+/// How a run keeps symbolic links: `inside-links` and `outside-links`.
+#[derive(Clone, Copy, Debug)]
+struct LinkRules {
+    /// Keep links that lead inside the archive.
+    store: bool,
+    /// A link that leads out of the archive stops the run.
+    outside_is_error: bool,
+}
+
+impl LinkRules {
+    const fn of(s: &Settings) -> Self {
+        Self {
+            store: s.inside_links.value,
+            outside_is_error: s.outside_links.value,
+        }
+    }
+}
+
+/// A link left out: where it is, and why.
+struct LeftOut {
+    at: String,
+    why: String,
+    outside: bool,
+    /// The folder it was in, with what is recorded about it, to keep as an
+    /// empty folder if nothing else is left in it.
+    folder: Option<(String, lysis::archive::FileMeta)>,
+}
+
+/// The links of `found` to add as `rules` says, and those left out before
+/// the writer sees them: one whose target is absolute leads out of the
+/// archive, and one the format can't hold is named.
+fn links_to_add(
+    found: &files::Collected,
+    rules: LinkRules,
+) -> (Vec<&files::SourceLink>, Vec<LeftOut>) {
+    let mut add = Vec::new();
+    let mut left = Vec::new();
+    if !rules.store {
+        return (add, left);
+    }
+    for l in &found.links {
+        let absolute = l.target.starts_with('/') || Path::new(&l.target).is_absolute();
+        let problem = lysis::links::target_problem(&l.target);
+        if absolute || problem.is_some() {
+            left.push(LeftOut {
+                at: l.archive_path.clone(),
+                why: problem
+                    .filter(|_| !absolute)
+                    .unwrap_or_else(|| "it leads out of the archive".into()),
+                outside: absolute,
+                folder: folder_of(l),
+            });
+        } else {
+            add.push(l);
+        }
+    }
+    (add, left)
+}
+
+/// The folder `link` was found in, if it was walked.
+fn folder_of(link: &files::SourceLink) -> Option<(String, lysis::archive::FileMeta)> {
+    let meta = link.folder?;
+    let (parent, _) = link.archive_path.rsplit_once('/')?;
+    Some((parent.to_owned(), meta))
+}
+
+/// Add to `left` the links the writer dropped, then say what was left out
+/// on `err`, or stop on the first that leads outside when `rules` say so.
+/// Gives the folders to keep empty.
+fn left_out(
+    found: &files::Collected,
+    mut left: Vec<LeftOut>,
+    dropped: Vec<(String, lysis::links::LinkProblem)>,
+    rules: LinkRules,
+    err: &mut dyn Write,
+) -> Result<Vec<(String, lysis::archive::FileMeta)>, Stop> {
+    let max = lysis::limits::MAX_LINK_HOPS.default;
+    for (path, problem) in dropped {
+        let at_path = path.clone();
+        let why = match problem {
+            lysis::links::LinkProblem::Outside => "it leads out of the archive".to_owned(),
+            lysis::links::LinkProblem::TooManyLinks => {
+                format!("it goes through more than {max} links")
+            }
+        };
+        left.push(LeftOut {
+            at: path,
+            why,
+            outside: true,
+            folder: found
+                .links
+                .iter()
+                .find(|l| l.archive_path == at_path)
+                .and_then(folder_of),
+        });
+    }
+    if rules.outside_is_error
+        && let Some(l) = left.iter().find(|l| l.outside)
+    {
+        return Err(failed(format!(
+            "{}: {}, and outside-links is error",
+            l.at, l.why
+        )));
+    }
+    for l in &left {
+        writeln!(err, "lysis: skipped {}: {}", escape(l.at.as_bytes()), l.why).map_err(failed)?;
+    }
+    Ok(left.into_iter().filter_map(|l| l.folder).collect())
+}
+
+/// Add `found`'s links to `w` as `rules` says, say on `err` what was left
+/// out and what leads to nothing, and give how many went in.
+fn put_links<F: std::io::Read + Write + std::io::Seek>(
+    w: &mut ArchiveWriter<F>,
+    found: &files::Collected,
+    rules: LinkRules,
+    err: &mut dyn Write,
+) -> Result<usize, Stop> {
+    let (add, left) = links_to_add(found, rules);
+    for l in &add {
+        w.add_link(&l.archive_path, &l.target, l.meta)
+            .map_err(|e| failed(format!("{}: {e}", l.path.display())))?;
+    }
+    let dropped = w.drop_bad_links();
+    let kept = add.len() - dropped.len();
+    for (folder, meta) in left_out(found, left, dropped, rules, err)? {
+        w.keep_folder(&folder, meta).map_err(failed)?;
+    }
+    dangling_notes(&w.dangling_links(), err)?;
+    Ok(kept)
+}
+
+/// Say which links lead to nothing the archive holds: kept, but named.
+fn dangling_notes(dangling: &[String], err: &mut dyn Write) -> Done {
+    for p in dangling {
+        writeln!(
+            err,
+            "lysis: note: {}: the link leads to nothing in the archive",
+            escape(p.as_bytes())
+        )
+        .map_err(failed)?;
+    }
+    Ok(())
 }
 
 /// Open `archive`, with `dec`'s passwords if any. Before any Argon2id
@@ -821,7 +984,7 @@ fn append_collected(
     let shown = archive.display();
     let start = file.metadata().map_err(failed)?.len();
     let keep = file.try_clone().map_err(failed)?;
-    let (size, summary, removed) = match append_to(s, dec, file, change, found) {
+    let (size, summary, removed) = match append_to(s, dec, file, change, found, err) {
         Ok(d) => d,
         Err(e) => {
             // Cut back to the old trailer: the archive reads as it did.
@@ -870,15 +1033,34 @@ fn gone_from_disk<'a>(
         .collect();
     held.filter(|p| roots.iter().any(|r| r.is_empty() || at_or_under(p, r)))
         .filter(|p| {
-            let on_disk = base.join(p.split('/').collect::<PathBuf>());
-            let gone = matches!(
-                std::fs::symlink_metadata(on_disk),
-                Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory)
-            );
+            let gone = gone_on_disk(base, p);
             gone || (files.contains(p) && collected.iter().any(|c| c != p && at_or_under(c, p)))
         })
         .map(str::to_owned)
         .collect()
+}
+
+/// Whether the archive path `p` is no longer on disk under `base`: not
+/// there, or a folder on its way is now a file or a link, which is never
+/// followed.
+fn gone_on_disk(base: &Path, p: &str) -> bool {
+    let mut at = base.to_owned();
+    let parts: Vec<&str> = p.split('/').collect();
+    for (i, part) in parts.iter().enumerate() {
+        at.push(part);
+        match std::fs::symlink_metadata(&at) {
+            // A folder that can't be read keeps what the archive has.
+            Err(e) => {
+                return matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                );
+            }
+            Ok(m) if i + 1 < parts.len() && !m.is_dir() => return true,
+            Ok(_) => {}
+        }
+    }
+    false
 }
 
 /// Do `change` in an append to `file`; give the new size, a summary and
@@ -889,7 +1071,9 @@ fn append_to(
     file: File,
     change: &Change<'_>,
     found: Option<&files::Collected>,
+    err: &mut dyn Write,
 ) -> Result<(u64, String, Vec<String>), lysis::Error> {
+    let rules = LinkRules::of(s);
     let mut w = ArchiveWriter::append_decrypting(file, s.options(), dec)?;
     let (summary, removed) = match change {
         Change::Add {
@@ -922,6 +1106,8 @@ fn append_to(
                     folders += 1;
                 }
             }
+            let links =
+                put_links(&mut w, found, rules, err).map_err(|stop| lysis::Error::Usage(stop.1))?;
             let (file, report) = w.finish().map_err(|e| e.error)?;
             let written = report
                 .files
@@ -932,8 +1118,9 @@ fn append_to(
             file.sync_all()?;
             let size = file.metadata()?.len();
             let summary = format!(
-                "{n} files{}, {written} compressed, {} already in the archive, {} removed",
+                "{n} files{}{}, {written} compressed, {} already in the archive, {} removed",
                 folders_note(folders),
+                links_note(links),
                 n - written,
                 removed.len()
             );
@@ -992,6 +1179,15 @@ fn plural(n: usize) -> &'static str {
     if n == 1 { "" } else { "s" }
 }
 
+/// ", N links" for a summary, or nothing when there are none.
+fn links_note(n: usize) -> String {
+    if n == 0 {
+        String::new()
+    } else {
+        format!(", {n} link{}", plural(n))
+    }
+}
+
 /// ", N empty folders" for a summary, or nothing when there are none.
 fn folders_note(n: usize) -> String {
     if n == 0 {
@@ -1032,12 +1228,24 @@ fn list_entries(
     needs: &mut Vec<TransformUse>,
     out: &mut dyn Write,
 ) -> Done {
-    let folders: Vec<String> = r.folders().iter().map(|f| f.path.clone()).collect();
-    let mut folders = folders.into_iter().peekable();
+    // Empty folders and links, each line with the path it sorts by.
+    let mut others: Vec<(String, String)> = r
+        .folders()
+        .iter()
+        .map(|f| (f.path.clone(), format!("{}/\t0\tempty folder", f.path)))
+        .chain(r.links().iter().map(|l| {
+            (
+                l.path.clone(),
+                format!("{} -> {}\t0\tlink", l.path, l.target),
+            )
+        }))
+        .collect();
+    others.sort_unstable();
+    let mut others = others.into_iter().peekable();
     for entry in r.entries().to_vec() {
-        // Both lists are sorted: merge them, so the listing is in order.
-        while let Some(f) = folders.next_if(|f| *f < entry.path) {
-            writeln!(out, "{f}/\t0\tempty folder").map_err(failed)?;
+        // The lists are sorted: merge them, so the listing is in order.
+        while let Some((_, line)) = others.next_if(|(p, _)| *p < entry.path) {
+            writeln!(out, "{line}").map_err(failed)?;
         }
         let parts = r.parts(&entry).map_err(failed)?;
         let size: u64 = parts.iter().map(|p| p.decoded_size).sum();
@@ -1046,8 +1254,8 @@ fn list_entries(
             .map_err(|e| failed(format!("{}: {e}", entry.path)))?;
         writeln!(out, "{}\t{size}\t{steps}", entry.path).map_err(failed)?;
     }
-    for f in folders {
-        writeln!(out, "{f}/\t0\tempty folder").map_err(failed)?;
+    for (_, line) in others {
+        writeln!(out, "{line}").map_err(failed)?;
     }
     Ok(())
 }
@@ -1067,9 +1275,10 @@ fn extract(
     let report = report?;
     writeln!(
         out,
-        "extracted {} files{}, {} bytes",
+        "extracted {} files{}{}, {} bytes",
         report.files,
         folders_note(report.folders),
+        links_note(report.links),
         report.bytes
     )
     .map_err(failed)
@@ -1246,6 +1455,7 @@ mod tests {
                 },
             ],
             folders: vec![],
+            links: vec![],
             skipped: vec![],
         };
         let s = Settings::resolve(&SettingArgs::default(), &NoEnv).expect("settings");
@@ -1936,5 +2146,88 @@ mod tests {
         let (code, _, e) = lysis(&["create", "--no-config", "-C", &p(&empty), "-o", &x, "."]);
         assert_eq!(code, FAILED, "{e}");
         assert!(e.contains("nothing to archive"), "{e}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_in_process() {
+        let d = tempfile::tempdir().expect("d");
+        fs::create_dir_all(d.path().join("t/odd")).expect("odd");
+        fs::write(d.path().join("t/a.txt"), b"alpha").expect("a");
+        let link = |at: &str, to: &str| {
+            std::os::unix::fs::symlink(to, d.path().join(at)).expect("link");
+        };
+        link("t/l", "a.txt");
+        link("t/none", "nothing");
+        link("t/bad", "a\\b");
+        let dir = p(d.path());
+        let arch = p(&d.path().join("out.lys"));
+        let ok = |args: &[&str]| {
+            let (code, o, e) = lysis(args);
+            assert_eq!(code, 0, "{args:?}: {o}{e}");
+            (o, e)
+        };
+        let (o, e) = ok(&fast(&[
+            "create",
+            "--no-config",
+            "-C",
+            &dir,
+            "-o",
+            &arch,
+            "t",
+        ]));
+        assert!(
+            o.contains("1 file, 1 empty folder, 2 links") || o.contains("2 links"),
+            "{o}"
+        );
+        assert!(e.contains("t/none: the link leads to nothing"), "{e}");
+        assert!(e.contains("skipped t/bad: bad link target"), "{e}");
+        // An append that finds a link out of the archive in a folder keeps
+        // the folder empty, or stops when that is an error.
+        link("t/odd/out", "../../..");
+        link("t/odd/loop", "loop");
+        let before = fs::read(d.path().join("out.lys")).expect("read");
+        let (code, _, e) = lysis(&fast(&[
+            "append",
+            "--no-config",
+            "--outside-links",
+            "error",
+            "-C",
+            &dir,
+            &arch,
+            "t",
+        ]));
+        assert_eq!(code, FAILED, "{e}");
+        assert!(e.contains("outside-links is error"), "{e}");
+        assert_eq!(fs::read(d.path().join("out.lys")).expect("read"), before);
+        let (o, e) = ok(&fast(&["append", "--no-config", "-C", &dir, &arch, "t"]));
+        assert!(
+            e.contains("skipped t/odd/out: it leads out of the archive"),
+            "{e}"
+        );
+        assert!(
+            e.contains("skipped t/odd/loop: it goes through more than 40 links"),
+            "{e}"
+        );
+        assert!(o.contains("removed"), "{o}");
+        let (o, _) = ok(&["list", "--no-config", &arch]);
+        assert!(o.contains("t/odd/\t0\tempty folder"), "{o}");
+        assert!(o.contains("t/l -> a.txt\t0\tlink"), "{o}");
+        let out = d.path().join("restored");
+        let (o, _) = ok(&["extract", "--no-config", &arch, "-C", &p(&out)]);
+        assert!(o.contains("2 links"), "{o}");
+        // Links can be left out altogether.
+        let (o, _) = ok(&fast(&[
+            "create",
+            "--no-config",
+            "--inside-links",
+            "skip",
+            "-C",
+            &dir,
+            "-o",
+            &p(&d.path().join("none.lys")),
+            "t/l",
+        ]));
+        assert!(!o.contains("link"), "{o}");
     }
 }

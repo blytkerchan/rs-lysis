@@ -20,7 +20,7 @@ pub use crate::crypt::Encryption;
 use crate::error::{Error, Result, format_err};
 use crate::format::{
     ArchiveHeader, ChunkingParams, Codec, CodecInfo, Content, Digest, FileEntry, FolderEntry,
-    Manifest, PrepStep, StepId, TransformUse, VERSION_V1,
+    LinkEntry, Manifest, PrepStep, StepId, TransformUse, VERSION_V1,
 };
 use crate::hash::{Digester, HashAlgorithm, Hasher};
 use crate::limits::{self, ReaderLimits};
@@ -724,6 +724,41 @@ impl<F: Read + Write + Seek> ArchiveWriter<F> {
     #[must_use]
     pub fn is_folder(&self, path: &str) -> bool {
         self.inner.is_folder(path)
+    }
+
+    /// Add a symbolic link with the target text `target`, as
+    /// [`ContainerWriter::add_link`] does.
+    ///
+    /// # Errors
+    /// As [`ContainerWriter::add_link`], and when the time can't be
+    /// recorded.
+    pub fn add_link(&mut self, path: &str, target: &str, meta: FileMeta) -> Result<()> {
+        let folder = folder_entry(path, meta)?;
+        self.inner.add_link(LinkEntry {
+            path: folder.path,
+            target: target.to_owned(),
+            modified: folder.modified,
+        })
+    }
+
+    /// The links that don't resolve inside the archive, as
+    /// [`ContainerWriter::link_problems`].
+    #[must_use]
+    pub fn link_problems(&self) -> Vec<(String, crate::links::LinkProblem)> {
+        self.inner.link_problems()
+    }
+
+    /// The links that lead to nothing the archive holds, as
+    /// [`ContainerWriter::dangling_links`].
+    #[must_use]
+    pub fn dangling_links(&self) -> Vec<String> {
+        self.inner.dangling_links()
+    }
+
+    /// Take away the links that don't resolve inside the archive, as
+    /// [`ContainerWriter::drop_bad_links`].
+    pub fn drop_bad_links(&mut self) -> Vec<(String, crate::links::LinkProblem)> {
+        self.inner.drop_bad_links()
     }
 
     /// Offer each new file to `plugins`' prep steps from now on, and read
@@ -2203,6 +2238,12 @@ impl<R: Read + Seek> ArchiveReader<R> {
             .empty_folders
             .as_deref()
             .unwrap_or_default()
+    }
+
+    /// Every symbolic link, sorted by path.
+    #[must_use]
+    pub fn links(&self) -> &[LinkEntry] {
+        self.inner.manifest().links.as_deref().unwrap_or_default()
     }
 
     /// The content a file entry names, or `None` for an entry from

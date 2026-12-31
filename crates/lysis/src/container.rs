@@ -14,11 +14,12 @@ use crate::crypt::{
 use crate::error::{Error, Result, format_err};
 use crate::format::{
     ArchiveHeader, BlobLocation, Codec, CodecInfo, Content, Digest, FileEntry, FolderEntry,
-    ID_LYSIS_ARCHIVE, Manifest, RecordKind, StepId, Trailer, TransformUse, encode_length,
-    encode_record, wrap_record,
+    ID_LYSIS_ARCHIVE, LinkEntry, Manifest, RecordKind, StepId, Trailer, TransformUse,
+    encode_length, encode_record, wrap_record,
 };
 use crate::hash::Digester;
 use crate::hash::HashAlgorithm;
+use crate::links::{LinkProblem, Resolver};
 
 use crate::limits::{self, ReaderLimits};
 
@@ -441,6 +442,20 @@ fn check_manifest(
             check_path(&f.path)?;
         }
     }
+    if let Some(links) = &m.links {
+        if links.is_empty() {
+            return format_err("a manifest's links, when present, are not empty");
+        }
+        for w in links.windows(2) {
+            if w[0].path.as_bytes() >= w[1].path.as_bytes() {
+                return format_err("a manifest's links are not sorted and unique");
+            }
+        }
+        for l in links {
+            check_path(&l.path)?;
+            crate::links::check_target(&l.target)?;
+        }
+    }
     if let Some(removed) = &m.removed {
         if removed.is_empty() {
             return format_err("a manifest's removed paths, when present, are not empty");
@@ -479,6 +494,7 @@ struct Tree {
     contents: BTreeMap<Vec<u8>, Content>,
     files: BTreeMap<String, FileEntry>,
     folders: BTreeMap<String, crate::format::FolderEntry>,
+    links: BTreeMap<String, LinkEntry>,
     /// The newest chunking parameters any delta records.
     chunking: Option<crate::format::ChunkingParams>,
 }
@@ -549,6 +565,16 @@ fn ancestors(path: &str) -> impl Iterator<Item = &str> {
     path.match_indices('/').map(|(i, _)| &path[..i]).rev()
 }
 
+/// Refuse `links` when any of them doesn't resolve inside the archive, as a
+/// writer must before it writes them.
+fn check_links(links: &BTreeMap<String, LinkEntry>) -> Result<()> {
+    let max = crate::limits::MAX_LINK_HOPS.default;
+    match Resolver::new(links, max).first_problem() {
+        Some((p, e)) => Err(Error::Usage(e.describe(&p, max))),
+        None => Ok(()),
+    }
+}
+
 /// An empty folder entry under `path`, as a problem to name.
 fn folder_under<T>(folders: &BTreeMap<String, T>, path: &str) -> Option<String> {
     tree_at(folders, path)
@@ -557,51 +583,44 @@ fn folder_under<T>(folders: &BTreeMap<String, T>, path: &str) -> Option<String> 
         .map(|f| format!("the empty folder {f:?} where {path:?} goes"))
 }
 
-/// What is wrong with `path`, a file or empty folder just added, among
-/// `files` and `folders`: a file that is also a folder (as
-/// [`file_and_folder`] finds), a path that is both a file and an empty
-/// folder, or an empty folder with a file or another empty folder at or
-/// under it.
-fn leaf_problem<T, U>(
+/// What is wrong with `path`, an entry just added among `files`, `folders`
+/// and `links`: anything under a file, an empty folder or a link, or a file,
+/// an empty folder or a link at one of the path's folders.
+fn leaf_problem<T, U, V>(
     files: &BTreeMap<String, T>,
     folders: &BTreeMap<String, U>,
+    links: &BTreeMap<String, V>,
     path: &str,
 ) -> Option<String> {
-    if let Some(e) = file_and_folder(files, path) {
-        return Some(e);
-    }
     let under = format!("{path}/");
-    // An entry under the path, whether it is a file or an empty folder.
-    if let Some((other, _)) = folders.range(under.clone()..).next()
-        && other.starts_with(&under)
-    {
-        return Some(format!(
-            "{path:?} isn't empty: the empty folder {other:?} is under it"
-        ));
+    let first = |keys: &mut dyn Iterator<Item = &String>| {
+        keys.next().filter(|k| k.starts_with(&under)).cloned()
+    };
+    let below = first(&mut files.range(under.clone()..).map(|(k, _)| k))
+        .or_else(|| first(&mut folders.range(under.clone()..).map(|(k, _)| k)))
+        .or_else(|| first(&mut links.range(under.clone()..).map(|(k, _)| k)));
+    if let Some(other) = below {
+        return Some(if links.contains_key(path) {
+            format!("{other:?} under the link {path:?}")
+        } else if folders.contains_key(path) {
+            format!("the empty folder {path:?} isn't empty: {other:?} is under it")
+        } else {
+            format!("both a file {path:?} and {other:?} under it")
+        });
     }
-    if folders.contains_key(path)
-        && let Some((other, _)) = files.range(under.clone()..).next()
-        && other.starts_with(&under)
-    {
-        return Some(format!(
-            "the empty folder {path:?} isn't empty: {other:?} is under it"
-        ));
-    }
-    // An empty folder at one of the path's folders.
-    let mut at = path.len();
-    while let Some(i) = path[..at].rfind('/') {
-        let folder = &path[..i];
-        if folders.contains_key(folder) {
-            return Some(format!(
+    ancestors(path).find_map(|folder| {
+        if links.contains_key(folder) {
+            Some(format!("{path:?} under the link {folder:?}"))
+        } else if folders.contains_key(folder) {
+            Some(format!(
                 "the empty folder {folder:?} isn't empty: {path:?} is under it"
-            ));
+            ))
+        } else {
+            files
+                .contains_key(folder)
+                .then(|| format!("both a file {folder:?} and {path:?} under it"))
         }
-        if files.contains_key(folder) {
-            return Some(format!("both a file {folder:?} and {path:?} under it"));
-        }
-        at = i;
-    }
-    None
+    })
 }
 
 /// Refuse `path` in `files` when a file holds a folder of its own path: a
@@ -638,19 +657,32 @@ impl Tree {
             ..Delta::default()
         };
         let folders = m.empty_folders.unwrap_or_default();
+        let links = m.links.unwrap_or_default();
+        let has = |list: &[&str], p: &str| list.binary_search(&p).is_ok();
+        let file_paths: Vec<&str> = m.files.iter().map(|f| f.path.as_str()).collect();
+        let folder_paths: Vec<&str> = folders.iter().map(|f| f.path.as_str()).collect();
+        let link_paths: Vec<&str> = links.iter().map(|l| l.path.as_str()).collect();
+        // An entry takes the place of whatever had its path, but one delta
+        // can't list a path as two kinds.
+        for (a, b, what) in [
+            (&file_paths, &folder_paths, "a file and an empty folder"),
+            (&file_paths, &link_paths, "a file and a link"),
+            (&folder_paths, &link_paths, "an empty folder and a link"),
+        ] {
+            if let Some(p) = a.iter().find(|p| has(b, p)) {
+                return format_err(format!("the manifest at {offset} lists both {what} {p:?}"));
+            }
+        }
         for p in m.removed.unwrap_or_default() {
-            if m.files
-                .binary_search_by(|f| f.path.as_str().cmp(&p))
-                .is_ok()
-                || folders
-                    .binary_search_by(|f| f.path.as_str().cmp(&p))
-                    .is_ok()
-            {
+            if has(&file_paths, &p) || has(&folder_paths, &p) || has(&link_paths, &p) {
                 return format_err(format!(
                     "the manifest at {offset} both adds and removes {p:?}"
                 ));
             }
-            if self.files.remove(&p).is_none() && self.folders.remove(&p).is_none() {
+            if self.files.remove(&p).is_none()
+                && self.folders.remove(&p).is_none()
+                && self.links.remove(&p).is_none()
+            {
                 return format_err(format!(
                     "the manifest at {offset} removes a path the archive doesn't hold: {p:?}"
                 ));
@@ -691,18 +723,6 @@ impl Tree {
                 }
             }
         }
-        // A file or an empty folder takes the place of whatever had its
-        // path, but one delta can't list it as both.
-        if let Some(f) = m.files.iter().find(|f| {
-            folders
-                .binary_search_by(|d| d.path.as_str().cmp(&f.path))
-                .is_ok()
-        }) {
-            return format_err(format!(
-                "the manifest at {offset} lists both a file and an empty folder {:?}",
-                f.path
-            ));
-        }
         for f in m.files {
             if !self.contents.contains_key(&f.content.der_key()) {
                 return format_err(format!(
@@ -711,9 +731,10 @@ impl Tree {
                 ));
             }
             let path = f.path.clone();
-            let was_folder = self.folders.remove(&path).is_some();
+            let was_other =
+                self.folders.remove(&path).is_some() | self.links.remove(&path).is_some();
             match self.files.insert(f.path.clone(), f) {
-                None if was_folder => delta.replaced.push(path),
+                None if was_other => delta.replaced.push(path),
                 None => delta.added.push(path),
                 Some(old) if self.files.get(&path) == Some(&old) => {}
                 Some(_) => delta.replaced.push(path),
@@ -721,11 +742,22 @@ impl Tree {
         }
         for f in folders {
             let path = f.path.clone();
-            let was_file = self.files.remove(&path).is_some();
+            let was_other = self.files.remove(&path).is_some() | self.links.remove(&path).is_some();
             match self.folders.insert(f.path.clone(), f) {
-                None if was_file => delta.replaced.push(path),
+                None if was_other => delta.replaced.push(path),
                 None => delta.added.push(path),
                 Some(old) if self.folders.get(&path) == Some(&old) => {}
+                Some(_) => delta.replaced.push(path),
+            }
+        }
+        for l in links {
+            let path = l.path.clone();
+            let was_other =
+                self.files.remove(&path).is_some() | self.folders.remove(&path).is_some();
+            match self.links.insert(l.path.clone(), l) {
+                None if was_other => delta.replaced.push(path),
+                None => delta.added.push(path),
+                Some(old) if self.links.get(&path) == Some(&old) => {}
                 Some(_) => delta.replaced.push(path),
             }
         }
@@ -735,7 +767,7 @@ impl Tree {
             .added
             .iter()
             .chain(&delta.replaced)
-            .find_map(|p| leaf_problem(&self.files, &self.folders, p))
+            .find_map(|p| leaf_problem(&self.files, &self.folders, &self.links, p))
         {
             return format_err(format!("the manifest at {offset} leaves {e}"));
         }
@@ -758,6 +790,7 @@ impl Tree {
             empty_folders: (!self.folders.is_empty()).then(|| self.folders.into_values().collect()),
             removed: None,
             previous_digest: newest.previous_digest.clone(),
+            links: (!self.links.is_empty()).then(|| self.links.into_values().collect()),
         }
     }
 }
@@ -1218,6 +1251,8 @@ struct ReaderState {
     max_manifest: u64,
     /// Most manifests the chain may have.
     max_manifests: u64,
+    /// See [`crate::limits::MAX_LINK_HOPS`].
+    max_link_hops: u64,
     /// Most records [`ReaderState::check_chain`] walks before it gives up.
     max_records: usize,
     max_blob_prefix: u64,
@@ -1391,6 +1426,7 @@ impl ReaderState {
                 empty_folders: None,
                 removed: None,
                 previous_digest: None,
+                links: None,
             },
             newest: manifest,
             history: Vec::new(),
@@ -1401,6 +1437,7 @@ impl ReaderState {
             blob_steps: BTreeMap::new(),
             max_manifest,
             max_manifests: limits.max_manifests,
+            max_link_hops: limits.max_link_hops,
             max_records: usize::try_from(limits.max_records).unwrap_or(usize::MAX),
             max_blob_prefix: limits.max_blob_prefix,
             chain_table: Vec::new(),
@@ -1468,6 +1505,13 @@ impl ReaderState {
             ));
         }
         self.chain_table = crate::steps::join_tables(tables, self.max_plugin_steps)?;
+        // Links are checked on the whole tree: removing one can change
+        // where another leads.
+        if let Some((p, e)) =
+            crate::links::Resolver::new(&tree.links, self.max_link_hops).first_problem()
+        {
+            return format_err(e.describe(&p, self.max_link_hops));
+        }
         self.manifest = tree.manifest(&self.newest);
         self.history = history;
         self.blob_index = self
@@ -2076,6 +2120,12 @@ impl<R: Read + Seek> ContainerReader<R> {
         &self.state.manifest
     }
 
+    /// The `max-link-hops` this reader was opened with.
+    #[must_use]
+    pub const fn max_link_hops(&self) -> u64 {
+        self.state.max_link_hops
+    }
+
     /// The newest manifest, as stored: the delta the newest append wrote.
     #[must_use]
     pub fn newest_delta(&self) -> &Manifest {
@@ -2188,6 +2238,7 @@ struct WriterState {
     parts: u64,
     files: BTreeMap<String, FileEntry>,
     folders: BTreeMap<String, FolderEntry>,
+    links: BTreeMap<String, LinkEntry>,
     /// Set while a record is half written; a failure leaves it set.
     failed: bool,
     /// Largest manifest record this writer produces.
@@ -2212,6 +2263,7 @@ struct Base {
     contents: std::collections::BTreeSet<Vec<u8>>,
     files: BTreeMap<String, FileEntry>,
     folders: BTreeMap<String, FolderEntry>,
+    links: BTreeMap<String, LinkEntry>,
     /// The stored sizes of the chain's manifests, together.
     manifests_total: u64,
 }
@@ -2285,6 +2337,7 @@ impl WriterState {
             parts: 0,
             files: BTreeMap::new(),
             folders: BTreeMap::new(),
+            links: BTreeMap::new(),
             failed: false,
             max_manifest: MAX_MANIFEST_RECORD,
             prior: None,
@@ -2599,12 +2652,22 @@ impl WriterState {
         Ok(())
     }
 
+    /// The link at one of `path`'s folders, as a problem to name.
+    fn under_link(&self, path: &str) -> Option<String> {
+        ancestors(path)
+            .find(|a| self.links.contains_key(*a))
+            .map(|l| format!("{path:?} would be under the link {l:?}"))
+    }
+
     fn add_file(&mut self, entry: FileEntry) -> Result<()> {
         self.usable()?;
         check_path(&entry.path).map_err(|e| Error::Usage(e.to_string()))?;
         self.check_digest(&entry.content, "the file's content digest")?;
         if !self.has_content(&entry.content) {
             return Err(Error::Usage(format!("no content for {:?}", entry.path)));
+        }
+        if let Some(e) = self.under_link(&entry.path) {
+            return Err(Error::Usage(e));
         }
         if !self.files.contains_key(&entry.path)
             && let Some(e) = file_and_folder(&self.files, &entry.path)
@@ -2614,9 +2677,19 @@ impl WriterState {
         if let Some(e) = folder_under(&self.folders, &entry.path) {
             return Err(Error::Usage(format!("the archive would have {e}")));
         }
-        // A file where an empty folder was takes its place; a folder the
-        // file goes in is no longer empty.
+        if let Some(l) = tree_at(&self.links, &entry.path)
+            .into_iter()
+            .find(|l| *l != entry.path)
+        {
+            return Err(Error::Usage(format!(
+                "the archive would have both a file {:?} and the link {l:?} under it",
+                entry.path
+            )));
+        }
+        // A file where an empty folder or a link was takes its place; a
+        // folder the file goes in is no longer empty.
         self.folders.remove(&entry.path);
+        self.links.remove(&entry.path);
         for folder in ancestors(&entry.path) {
             self.folders.remove(folder);
         }
@@ -2632,11 +2705,15 @@ impl WriterState {
         if let Some(other) = tree_at(&self.files, path)
             .into_iter()
             .chain(tree_at(&self.folders, path))
+            .chain(tree_at(&self.links, path))
             .find(under)
         {
             return Err(Error::Usage(format!(
                 "{path:?} isn't empty: {other:?} is under it"
             )));
+        }
+        if let Some(e) = self.under_link(path) {
+            return Err(Error::Usage(e));
         }
         if let Some(file) = ancestors(path).find(|a| self.files.contains_key(*a)) {
             return Err(Error::Usage(format!(
@@ -2646,14 +2723,58 @@ impl WriterState {
         for folder in ancestors(path) {
             self.folders.remove(folder);
         }
-        // An empty folder where a file was takes its place.
+        // An empty folder where a file or a link was takes its place.
         self.files.remove(path);
+        self.links.remove(path);
         self.folders.insert(entry.path.clone(), entry);
+        Ok(())
+    }
+
+    fn add_link(&mut self, entry: LinkEntry) -> Result<()> {
+        self.usable()?;
+        check_path(&entry.path).map_err(|e| Error::Usage(e.to_string()))?;
+        if let Some(why) = crate::links::target_problem(&entry.target) {
+            return Err(Error::Usage(why));
+        }
+        let path = entry.path.as_str();
+        let under = |p: &String| p.as_str() != path;
+        if let Some(other) = tree_at(&self.files, path)
+            .into_iter()
+            .chain(tree_at(&self.folders, path))
+            .chain(tree_at(&self.links, path))
+            .find(under)
+        {
+            return Err(Error::Usage(format!(
+                "{other:?} would be under the link {path:?}"
+            )));
+        }
+        if let Some(e) = self.under_link(path) {
+            return Err(Error::Usage(e));
+        }
+        if let Some(file) = ancestors(path).find(|a| self.files.contains_key(*a)) {
+            return Err(Error::Usage(format!(
+                "the archive would have both a file {file:?} and {path:?} under it"
+            )));
+        }
+        for folder in ancestors(path) {
+            self.folders.remove(folder);
+        }
+        // A link where a file or an empty folder was takes its place.
+        self.files.remove(path);
+        self.folders.remove(path);
+        self.links.insert(entry.path.clone(), entry);
         Ok(())
     }
 
     fn remove(&mut self, path: &str) -> Result<()> {
         self.usable()?;
+        if self.links.contains_key(path) {
+            let mut links = self.links.clone();
+            links.remove(path);
+            check_links(&links)?;
+            self.links = links;
+            return Ok(());
+        }
         if self.files.remove(path).is_none() && self.folders.remove(path).is_none() {
             return Err(Error::Usage(format!("{path:?} isn't in the archive")));
         }
@@ -2665,8 +2786,18 @@ impl WriterState {
         check_path(path).map_err(|e| Error::Usage(e.to_string()))?;
         let files = tree_at(&self.files, path);
         let folders = tree_at(&self.folders, path);
-        if files.is_empty() && folders.is_empty() {
+        let links = tree_at(&self.links, path);
+        if files.is_empty() && folders.is_empty() && links.is_empty() {
             return Err(Error::Usage(format!("{path:?} isn't in the archive")));
+        }
+        // Where the other links lead may hang on the ones going.
+        if !links.is_empty() {
+            let mut left = self.links.clone();
+            for p in &links {
+                left.remove(p);
+            }
+            check_links(&left)?;
+            self.links = left;
         }
         for p in &files {
             self.files.remove(p);
@@ -2676,6 +2807,7 @@ impl WriterState {
         }
         let mut gone = files;
         gone.extend(folders);
+        gone.extend(links);
         gone.sort();
         Ok(gone)
     }
@@ -2687,6 +2819,7 @@ impl WriterState {
         if tree_at(&self.files, path)
             .iter()
             .chain(&tree_at(&self.folders, path))
+            .chain(&tree_at(&self.links, path))
             .any(|p| p != path)
         {
             return Ok(false);
@@ -2708,12 +2841,14 @@ impl WriterState {
         let to = |p: &str| format!("{new}{}", &p[old.len()..]);
         let file_moves = tree_at(&self.files, old);
         let folder_moves = tree_at(&self.folders, old);
-        if file_moves.is_empty() && folder_moves.is_empty() {
+        let link_moves = tree_at(&self.links, old);
+        if file_moves.is_empty() && folder_moves.is_empty() && link_moves.is_empty() {
             return Err(Error::Usage(format!("{old:?} isn't in the archive")));
         }
         // Build the result aside, so a refused rename changes nothing.
         let mut files = self.files.clone();
         let mut folders = self.folders.clone();
+        let mut links = self.links.clone();
         let file_entries: Vec<FileEntry> = file_moves
             .iter()
             .map(|p| files.remove(p).expect("listed"))
@@ -2722,12 +2857,20 @@ impl WriterState {
             .iter()
             .map(|p| folders.remove(p).expect("listed"))
             .collect();
-        if !tree_at(&files, new).is_empty() || !tree_at(&folders, new).is_empty() {
+        let link_entries: Vec<LinkEntry> = link_moves
+            .iter()
+            .map(|p| links.remove(p).expect("listed"))
+            .collect();
+        if !tree_at(&files, new).is_empty()
+            || !tree_at(&folders, new).is_empty()
+            || !tree_at(&links, new).is_empty()
+        {
             return Err(Error::Usage(format!(
                 "{new:?} already exists in the archive"
             )));
         }
-        let mut moves = Vec::with_capacity(file_moves.len() + folder_moves.len());
+        let mut moves =
+            Vec::with_capacity(file_moves.len() + folder_moves.len() + link_moves.len());
         for (from, mut entry) in file_moves.into_iter().zip(file_entries) {
             entry.path = to(&from);
             check_path(&entry.path).map_err(|e| Error::Usage(e.to_string()))?;
@@ -2740,24 +2883,34 @@ impl WriterState {
             moves.push((from, entry.path.clone()));
             folders.insert(entry.path.clone(), entry);
         }
+        // A link keeps its target text, so where it leads may change.
+        for (from, mut entry) in link_moves.into_iter().zip(link_entries) {
+            entry.path = to(&from);
+            check_path(&entry.path).map_err(|e| Error::Usage(e.to_string()))?;
+            moves.push((from, entry.path.clone()));
+            links.insert(entry.path.clone(), entry);
+        }
         moves.sort();
         // The new place's folders, if empty entries, now hold something.
         for folder in ancestors(new) {
             folders.remove(folder);
         }
         for (_, to) in &moves {
-            if let Some(e) = leaf_problem(&files, &folders, to) {
+            if let Some(e) = leaf_problem(&files, &folders, &links, to) {
                 return Err(Error::Usage(format!("the archive would have {e}")));
             }
         }
+        check_links(&links)?;
         let all: Vec<&str> = files
             .keys()
             .chain(folders.keys())
+            .chain(links.keys())
             .map(String::as_str)
             .collect();
         check_rename_here(&all, &moves, new)?;
         self.files = files;
         self.folders = folders;
+        self.links = links;
         Ok(moves)
     }
 
@@ -2765,12 +2918,57 @@ impl WriterState {
         self.folders.contains_key(path)
     }
 
-    /// The paths of every file and empty folder in the archive, in order.
+    /// Take away every link that doesn't resolve inside the archive, and
+    /// then those that no longer do once they are gone; gives each with
+    /// its problem, in the order taken.
+    fn drop_bad_links(&mut self) -> Vec<(String, LinkProblem)> {
+        let mut dropped = Vec::new();
+        loop {
+            let bad = self.link_problems();
+            if bad.is_empty() {
+                return dropped;
+            }
+            for (p, _) in &bad {
+                self.links.remove(p);
+            }
+            dropped.extend(bad);
+        }
+    }
+
+    /// Each link that doesn't resolve inside the archive as it stands,
+    /// with its problem, in path order.
+    fn link_problems(&self) -> Vec<(String, LinkProblem)> {
+        let mut r = Resolver::new(&self.links, crate::limits::MAX_LINK_HOPS.default);
+        self.links
+            .keys()
+            .filter_map(|p| r.resolve(p).err().map(|e| (p.clone(), e)))
+            .collect()
+    }
+
+    /// The links that resolve inside the archive but to nothing it holds.
+    fn dangling_links(&self) -> Vec<String> {
+        let mut r = Resolver::new(&self.links, crate::limits::MAX_LINK_HOPS.default);
+        let held = |to: &str| {
+            to.is_empty()
+                || !tree_at(&self.files, to).is_empty()
+                || !tree_at(&self.folders, to).is_empty()
+                || !tree_at(&self.links, to).is_empty()
+        };
+        self.links
+            .keys()
+            .filter(|p| r.resolve(p).is_ok_and(|to| !held(&to)))
+            .cloned()
+            .collect()
+    }
+
+    /// The paths of every file, empty folder and link in the archive, in
+    /// order.
     fn paths(&self) -> impl Iterator<Item = &str> {
         let mut all: Vec<&str> = self
             .files
             .keys()
             .chain(self.folders.keys())
+            .chain(self.links.keys())
             .map(String::as_str)
             .collect();
         all.sort_unstable();
@@ -2784,24 +2982,31 @@ impl WriterState {
                 "chunking sizes must satisfy 1 <= min <= avg <= max".into(),
             ));
         }
+        // No link the archive holds may lead out of it.
+        check_links(&self.links)?;
         // A delta: only what changed since the tree before this append.
-        let (blobs, contents, files, folders, removed, total) = match &self.base {
+        let (blobs, contents, files, folders, links, removed, total) = match &self.base {
             None => (
                 self.blobs.into_values().collect(),
                 self.contents.into_values().collect(),
                 self.files.into_values().collect(),
                 self.folders.into_values().collect::<Vec<_>>(),
+                self.links.into_values().collect::<Vec<_>>(),
                 None,
                 0,
             ),
             Some(base) => {
-                // A path that is now the other kind is replaced, not removed.
-                let kept =
-                    |p: &&String| self.files.contains_key(*p) || self.folders.contains_key(*p);
+                // A path that is now another kind is replaced, not removed.
+                let kept = |p: &&String| {
+                    self.files.contains_key(*p)
+                        || self.folders.contains_key(*p)
+                        || self.links.contains_key(*p)
+                };
                 let mut removed: Vec<String> = base
                     .files
                     .keys()
                     .chain(base.folders.keys())
+                    .chain(base.links.keys())
                     .filter(|p| !kept(p))
                     .cloned()
                     .collect();
@@ -2827,6 +3032,11 @@ impl WriterState {
                         .filter(|(p, f)| base.folders.get(p) != Some(f))
                         .map(|(_, f)| f)
                         .collect(),
+                    self.links
+                        .into_iter()
+                        .filter(|(p, l)| base.links.get(p) != Some(l))
+                        .map(|(_, l)| l)
+                        .collect(),
                     (!removed.is_empty()).then_some(removed),
                     base.manifests_total,
                 )
@@ -2845,6 +3055,7 @@ impl WriterState {
             empty_folders: (!folders.is_empty()).then_some(folders),
             removed,
             previous_digest: self.previous_digest,
+            links: (!links.is_empty()).then_some(links),
         };
         let manifest_offset = self.pos;
         let rec = match &self.seal {
@@ -2928,8 +3139,15 @@ impl WriterState {
             contents: std::mem::take(&mut reader.manifest.contents),
             files: std::mem::take(&mut reader.manifest.files),
             empty_folders: reader.manifest.empty_folders.take(),
+            links: reader.manifest.links.take(),
             ..reader.manifest.clone()
         };
+        let links: BTreeMap<String, LinkEntry> = m
+            .links
+            .iter()
+            .flatten()
+            .map(|l| (l.path.clone(), l.clone()))
+            .collect();
         let folders: BTreeMap<String, FolderEntry> = m
             .empty_folders
             .iter()
@@ -2949,6 +3167,7 @@ impl WriterState {
                 .map(|f| (f.path.clone(), f.clone()))
                 .collect(),
             folders: folders.clone(),
+            links: links.clone(),
             manifests_total: reader.manifests_total,
         };
         Self {
@@ -2967,6 +3186,7 @@ impl WriterState {
                 .collect(),
             files: m.files.into_iter().map(|f| (f.path.clone(), f)).collect(),
             folders,
+            links,
             failed: false,
             max_manifest: MAX_MANIFEST_RECORD,
             prior: Some(Box::new(reader)),
@@ -3282,6 +3502,39 @@ impl<W: Write + Seek> ContainerWriter<W> {
     #[must_use]
     pub fn is_folder(&self, path: &str) -> bool {
         self.state.is_folder(path)
+    }
+
+    /// Add a symbolic link, kept as its target text. A file, empty folder
+    /// or link already at the path is replaced; an empty folder it lies in
+    /// is no longer one, so its entry goes. Where the link leads is checked
+    /// when the archive is finished, once every link is in.
+    ///
+    /// # Errors
+    /// [`Error::Usage`] when the path or the target is malformed, or the
+    /// path has anything under it or lies under a file or a link.
+    pub fn add_link(&mut self, entry: LinkEntry) -> Result<()> {
+        self.state.add_link(entry)
+    }
+
+    /// Each link that doesn't resolve inside the archive as it stands,
+    /// with its problem, in path order: those [`Self::finish`] would
+    /// refuse.
+    #[must_use]
+    pub fn link_problems(&self) -> Vec<(String, LinkProblem)> {
+        self.state.link_problems()
+    }
+
+    /// The links that resolve inside the archive but to nothing it holds.
+    #[must_use]
+    pub fn dangling_links(&self) -> Vec<String> {
+        self.state.dangling_links()
+    }
+
+    /// Take away every link that doesn't resolve inside the archive, and
+    /// then those that no longer do once they are gone, so that
+    /// [`Self::finish`] can write the rest; gives each with its problem.
+    pub fn drop_bad_links(&mut self) -> Vec<(String, LinkProblem)> {
+        self.state.drop_bad_links()
     }
 
     /// Rename the file at `old`, or the folder `old` with every file under
@@ -5379,6 +5632,155 @@ mod tests {
         assert_eq!(d.replaced, ["a.txt"]);
         assert!(d.added.contains(&"r/p/o".to_owned()), "{d:?}");
         assert!(d.added.contains(&"g".to_owned()), "{d:?}");
+    }
+
+    fn link(path: &str, target: &str) -> LinkEntry {
+        LinkEntry {
+            path: path.into(),
+            target: target.into(),
+            modified: None,
+        }
+    }
+
+    #[test]
+    fn the_writer_keeps_links_as_leaves_that_lead_inside() {
+        let mut w =
+            ContainerWriter::append(Cursor::new(sample(HashAlgorithm::Sha2_256))).expect("append");
+        let bad = |r: Result<()>| r.expect_err("refused").to_string();
+        assert!(bad(w.add_link(link("../l", "a.txt"))).contains("path"));
+        assert!(bad(w.add_link(link("l", "a//b"))).contains("bad link target"));
+        assert!(bad(w.add_link(link("a.txt/l", "b.txt"))).contains("both a file"));
+        w.add_folder(folder("e/f")).expect("e/f");
+        assert!(bad(w.add_link(link("e", "a.txt"))).contains("under the link"));
+        w.add_link(link("d/l", "../a.txt")).expect("d/l");
+        assert!(bad(w.add_link(link("d/l/x", "a.txt"))).contains("under the link"));
+        assert!(bad(w.add_folder(folder("d/l/x"))).contains("under the link"));
+        assert!(bad(w.add_folder(folder("d"))).contains("isn't empty"));
+        let key = w.digester().digest(b"world");
+        let file = |path: &str| FileEntry {
+            path: path.into(),
+            content: key.clone(),
+            modified: None,
+            mode: None,
+        };
+        assert!(bad(w.add_file(file("d/l/x"))).contains("under the link"));
+        assert!(bad(w.add_file(file("d"))).contains("the link \"d/l\" under it"));
+        // A link inside an empty folder takes its entry away, and a link,
+        // a file and an empty folder take each other's place.
+        w.add_link(link("e/f/l", "../../a.txt")).expect("e/f/l");
+        w.add_link(link("b.txt", "a.txt"))
+            .expect("link over a file");
+        w.add_folder(folder("b.txt")).expect("folder over a link");
+        w.add_link(link("b.txt", "a.txt"))
+            .expect("link over a folder");
+        w.add_file(file("b.txt")).expect("file over a link");
+        assert!(!w.keep_folder(folder("e")).expect("e holds a link"));
+        assert!(!w.is_folder("e/f/l"));
+        // Dangling, and leading out.
+        w.add_link(link("none", "nothing/here")).expect("dangling");
+        assert_eq!(w.dangling_links(), ["none"]);
+        w.add_link(link("out", "d/l/../../..")).expect("out");
+        w.add_link(link("via", "out/x")).expect("via");
+        assert_eq!(
+            w.link_problems(),
+            [
+                ("out".to_owned(), LinkProblem::Outside),
+                ("via".to_owned(), LinkProblem::Outside)
+            ]
+        );
+        let paths: Vec<&str> = w.paths().collect();
+        assert!(
+            paths.contains(&"out") && paths.contains(&"d/l"),
+            "{paths:?}"
+        );
+        let dropped = w.drop_bad_links();
+        assert_eq!(dropped.len(), 2, "{dropped:?}");
+        assert!(w.link_problems().is_empty());
+        // A removal or a rename that makes a link lead out is refused,
+        // and changes nothing.
+        w.add_link(link("s", "e/f")).expect("s");
+        w.add_link(link("up", "s/../../x")).expect("up");
+        assert!(w.link_problems().is_empty());
+        assert!(bad(w.remove("s")).contains("outside the archive"));
+        assert!(bad(w.remove_tree("s").map(drop)).contains("outside the archive"));
+        assert!(bad(w.rename("d/l", "l").map(drop)).contains("outside the archive"));
+        w.remove("up").expect("up");
+        w.remove_tree("s").expect("s");
+        assert!(bad(w.rename("e", "d/l/e").map(drop)).contains("under the link"));
+        assert!(bad(w.rename("none", "d").map(drop)).contains("already exists"));
+        assert_eq!(
+            w.rename("d", "g/d").expect("rename"),
+            [("d/l".to_owned(), "g/d/l".to_owned())]
+        );
+        assert_eq!(w.remove_tree("none").expect("none"), ["none"]);
+        let bytes = w.finish().expect("finish").into_inner();
+        let r = ContainerReader::open(Cursor::new(bytes.clone())).expect("open");
+        let links: Vec<(&str, &str)> = r
+            .manifest()
+            .links
+            .iter()
+            .flatten()
+            .map(|l| (l.path.as_str(), l.target.as_str()))
+            .collect();
+        assert_eq!(links, [("e/f/l", "../../a.txt"), ("g/d/l", "../a.txt")]);
+        assert_eq!(r.max_link_hops(), crate::limits::MAX_LINK_HOPS.default);
+        // An append keeps them, and removing one is in its delta.
+        let mut w = ContainerWriter::append(Cursor::new(bytes)).expect("append");
+        w.remove("g/d/l").expect("remove");
+        let bytes = w.finish().expect("finish").into_inner();
+        let r = ContainerReader::open(Cursor::new(bytes)).expect("open");
+        assert_eq!(r.history()[2].removed, ["g/d/l"]);
+        // A writer refuses to finish with a link that leads out.
+        let mut w =
+            ContainerWriter::append(Cursor::new(sample(HashAlgorithm::Sha2_256))).expect("append");
+        w.add_link(link("l", "..")).expect("l");
+        assert!(w.finish().expect_err("out").to_string().contains("outside"));
+    }
+
+    #[test]
+    fn the_reader_checks_links() {
+        let mut w =
+            ContainerWriter::append(Cursor::new(sample(HashAlgorithm::Sha2_256))).expect("append");
+        w.add_link(link("l", "a.txt")).expect("l");
+        let bytes = w.finish().expect("finish").into_inner();
+        let edit = |f: fn(&mut Manifest)| {
+            open_err(rechain(&bytes, move |i, m, _| {
+                if i == 1 {
+                    f(m);
+                }
+            }))
+        };
+        let err = edit(|m| m.links = Some(Vec::new()));
+        assert!(err.contains("links, when present, are not empty"), "{err}");
+        let err = edit(|m| m.links = Some(vec![link("m", "a"), link("l", "a")]));
+        assert!(err.contains("links are not sorted"), "{err}");
+        let err = edit(|m| m.links = Some(vec![link("../l", "a")]));
+        assert!(err.contains("unsafe path"), "{err}");
+        let err = edit(|m| m.links = Some(vec![link("l", "/a")]));
+        assert!(err.contains("bad link target"), "{err}");
+        let err = edit(|m| m.removed = Some(vec!["l".into()]));
+        assert!(err.contains("both adds and removes"), "{err}");
+        let err = edit(|m| {
+            m.links = Some(vec![link("l", "a.txt")]);
+            m.empty_folders = Some(vec![folder("l")]);
+        });
+        assert!(err.contains("an empty folder and a link"), "{err}");
+        let err = edit(|m| m.links = Some(vec![link("a.txt/l", "x")]));
+        assert!(err.contains("both a file"), "{err}");
+        let err = edit(|m| m.links = Some(vec![link("l", "a.txt"), link("l/x", "a.txt")]));
+        assert!(err.contains("under the link"), "{err}");
+        let err = edit(|m| m.links = Some(vec![link("l", "l")]));
+        assert!(err.contains("more than 40 links"), "{err}");
+        // An older link, now under an empty folder and over a file.
+        let err = edit(|m| m.empty_folders = Some(vec![folder("l/e")]));
+        assert!(err.contains("under the link"), "{err}");
+        // A folder entry where a link was replaces it.
+        let mut w = ContainerWriter::append(Cursor::new(bytes)).expect("append");
+        w.add_folder(folder("l")).expect("folder over a link");
+        let bytes = w.finish().expect("finish").into_inner();
+        let r = ContainerReader::open(Cursor::new(bytes)).expect("open");
+        assert_eq!(r.manifest().links, None);
+        assert_eq!(r.history()[2].replaced, ["l"]);
     }
 
     #[test]

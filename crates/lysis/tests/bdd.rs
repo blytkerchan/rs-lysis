@@ -4010,7 +4010,10 @@ fn add_link(world: &mut LibWorld, path: String, target: String) {
 #[when(expr = "I try to add the link {string} to {string}")]
 fn try_add_link(world: &mut LibWorld, path: String, target: String) {
     let w = world.writer.as_mut().expect("no archive open");
-    world.error = w.add_link(link(&path, &target)).err().map(|e| e.to_string());
+    world.error = w
+        .add_link(link(&path, &target))
+        .err()
+        .map(|e| e.to_string());
 }
 
 #[when(expr = "I append the link {string} to {string}")]

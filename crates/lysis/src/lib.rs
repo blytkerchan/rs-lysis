@@ -20,6 +20,7 @@ pub mod files;
 pub mod format;
 pub mod hash;
 pub mod limits;
+pub mod links;
 pub mod steps;
 
 /// The DER crate the format types are built on, so callers (and the fuzz
