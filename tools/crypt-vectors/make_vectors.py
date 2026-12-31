@@ -166,7 +166,7 @@ def epoch_vectors():
             "blob_master": expand(name, prk, b"Lysis blob master key", 32).hex(),
             "manifest_master": expand(name, prk, b"Lysis manifest master key", 32).hex(),
             "index_key": expand(name, prk, b"Lysis index key", HASHES[name][0].digest_size).hex(),
-            "chunker_key": expand(name, prk, b"Lysis chunker key", 32).hex(),
+            "chunker_key": expand(name, prk, b"Lysis chunker key", HASHES[name][0].digest_size).hex(),
         })
     return out
 

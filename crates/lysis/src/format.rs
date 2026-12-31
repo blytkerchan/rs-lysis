@@ -456,6 +456,9 @@ pub struct BlobLocation {
 pub enum ChunkingAlgorithm {
     /// FastCDC, 2020 variant.
     FastCdc2020 = 1,
+    /// FastCDC, 2020 variant, over a gear table derived with HKDF from an
+    /// encrypted epoch's chunker key.
+    FastCdc2020Keyed = 2,
 }
 
 /// Chunking parameters, for appends that must cut chunks the same way.

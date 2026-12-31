@@ -353,6 +353,10 @@ pub struct Sealed {
     pub salt: OctetString,
     /// Plaintext octets per segment.
     pub segment_size: u64,
+    /// The offset of the manifest before this one, in the clear so a
+    /// reader finds it, and its digest, before decrypting; the associated
+    /// data binds both.
+    pub previous_offset: Option<u64>,
     /// The STREAM segments, each with its tag.
     pub ciphertext: OctetString,
 }
@@ -367,6 +371,11 @@ impl EncodeValue for Sealed {
             + self.key_epoch_offset.encoded_len()?
             + self.salt.encoded_len()?
             + non_default(0, self.segment_size, SEGMENT_DEFAULT).encoded_len()?
+            + self
+                .previous_offset
+                .as_ref()
+                .map(|p| explicit(1, p))
+                .encoded_len()?
             + self.ciphertext.encoded_len()?
     }
 
@@ -375,6 +384,10 @@ impl EncodeValue for Sealed {
         self.key_epoch_offset.encode(writer)?;
         self.salt.encode(writer)?;
         non_default(0, self.segment_size, SEGMENT_DEFAULT).encode(writer)?;
+        self.previous_offset
+            .as_ref()
+            .map(|p| explicit(1, p))
+            .encode(writer)?;
         self.ciphertext.encode(writer)
     }
 }
@@ -388,6 +401,7 @@ impl<'a> DecodeValue<'a> for Sealed {
             key_epoch_offset: u64::decode(reader)?,
             salt: OctetString::decode(reader)?,
             segment_size: read_default(reader, 0, SEGMENT_DEFAULT)?,
+            previous_offset: reader.context_specific(der::TagNumber(1), der::TagMode::Explicit)?,
             ciphertext: OctetString::decode(reader)?,
         })
     }
@@ -690,10 +704,18 @@ mod tests {
             key_epoch_offset: 99,
             salt: octets(&[7; 32]),
             segment_size: 8192,
+            previous_offset: None,
             ciphertext: octets(&[8; 20]),
         };
         let der3 = sealed.to_der().expect("der");
         assert_eq!(Sealed::from_der(&der3).expect("decode"), sealed);
+        let after = Sealed {
+            previous_offset: Some(1234),
+            ..sealed.clone()
+        };
+        let der4 = after.to_der().expect("der");
+        assert!(der4.len() > der3.len());
+        assert_eq!(Sealed::from_der(&der4).expect("decode"), after);
         let default = Sealed {
             segment_size: SEGMENT_DEFAULT,
             ..sealed

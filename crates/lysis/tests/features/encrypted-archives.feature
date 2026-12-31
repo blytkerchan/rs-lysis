@@ -91,15 +91,6 @@ Feature: Password-encrypted archives
     When I try to append "b.txt" holding 100 bytes of repeated text with the password "x"
     Then it fails, saying "plain archive"
 
-  Scenario: An encrypted archive can't be appended to yet
-    Given a new archive encrypted with the password "correct horse"
-    When I add "a.txt" holding 100 bytes of repeated text
-    And I finish the new archive
-    When I try to append "b.txt" holding 100 bytes of repeated text with no password
-    Then it fails, saying "appending to an encrypted archive"
-    When I try to append "b.txt" holding 100 bytes of repeated text with the password "correct horse"
-    Then it fails, saying "appending to an encrypted archive"
-
   Scenario: An empty encrypted archive round-trips
     Given a new archive encrypted with the password "correct horse"
     When I finish the new archive

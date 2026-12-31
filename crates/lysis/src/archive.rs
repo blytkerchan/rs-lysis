@@ -101,11 +101,6 @@ impl Options {
         }
         if let Some(Chunking::On(sizes)) = &self.chunking {
             sizes.check()?;
-            if self.encryption.is_some() {
-                return Err(Error::Usage(
-                    "an encrypted archive isn't cut into chunks yet".into(),
-                ));
-            }
         }
         if let Some(e) = &self.encryption {
             e.check()?;
@@ -117,9 +112,6 @@ impl Options {
     /// off.
     #[must_use]
     pub fn chunk_sizes(&self) -> Option<ChunkSizes> {
-        if self.encryption.is_some() {
-            return None;
-        }
         match self.chunking {
             None => Some(ChunkSizes::default()),
             Some(Chunking::Off) => None,
@@ -367,6 +359,8 @@ trait Sink {
     fn entries(&self) -> u64;
     /// The keyed digester of an encrypted archive; `None` for a plain one.
     fn keyed(&self) -> Option<Digester>;
+    /// The gear tables its streams are cut with.
+    fn gear(&self) -> Result<chunk::Gear>;
 }
 
 /// A payload source, as a trait object.
@@ -379,6 +373,9 @@ impl<W: Read + Write + Seek> Sink for ContainerWriter<W> {
     }
     fn keyed(&self) -> Option<Digester> {
         self.is_encrypted().then(|| self.digester())
+    }
+    fn gear(&self) -> Result<chunk::Gear> {
+        Self::gear(self)
     }
     fn check_reuse(&mut self, d: &Digest, content: bool) -> Result<()> {
         Self::check_reuse(self, d, content)
@@ -424,6 +421,9 @@ struct WriterCore {
     /// How content and blob digests are made: keyed in an encrypted
     /// archive, with `opts.hash` otherwise.
     digester: Digester,
+    /// The gear tables streams are cut with: the epoch's own in an
+    /// encrypted archive.
+    gear: chunk::Gear,
 }
 
 impl std::fmt::Debug for WriterCore {
@@ -478,18 +478,6 @@ fn hash_reader(d: &Digester, r: &mut dyn Read) -> Result<(Digest, u64)> {
     let mut w = HashWriter::new(d);
     io::copy(r, &mut w)?;
     Ok((d.wrap(w.hasher.finalize()), w.len))
-}
-
-/// Refuse to encrypt an append to a plain archive, which would leave its
-/// earlier files in the clear.
-fn refuse_encrypting_plain(encrypting: bool) -> Result<()> {
-    if encrypting {
-        return Err(Error::Usage(
-            "an encrypted append to a plain archive would leave its earlier files in the clear"
-                .into(),
-        ));
-    }
-    Ok(())
 }
 
 /// Opens the source of a file being added, once per read.
@@ -555,7 +543,7 @@ impl<F: Read + Write + Seek> ArchiveWriter<F> {
             Some(e) => ContainerWriter::create_encrypted(file, &header, e)?,
             None => ContainerWriter::create(file, &header)?,
         };
-        let core = WriterCore::new(opts, Sink::keyed(&inner));
+        let core = WriterCore::new(opts, Sink::keyed(&inner), Sink::gear(&inner)?);
         Ok(Self {
             inner,
             core,
@@ -568,19 +556,25 @@ impl<F: Read + Write + Seek> ArchiveWriter<F> {
     /// `chunking` unset, the append cuts with the sizes the archive records,
     /// so new chunks line up with old ones; sizes this version's chunker
     /// didn't record, or can't take, are passed over for the defaults. The
-    /// report's `chunk_sizes` says which.
+    /// report's `chunk_sizes` says which. With `opts.encryption`, the append
+    /// opens the archive with those passwords, checking every slot against
+    /// those limits first, and goes on in the archive's epoch: its slots,
+    /// AEAD and segment size stay as they are, so the new passwords' Argon2id
+    /// parameters, the AEAD and the segment size given are not used.
     ///
     /// # Errors
     /// If the options are out of range or the archive can't be read.
     pub fn append(mut file: F, mut opts: Options) -> Result<Self> {
         opts.check()?;
         let start = file.seek(SeekFrom::End(0))?;
-        let encrypting = opts.encryption.is_some();
-        let inner = ContainerWriter::append(file)?;
-        refuse_encrypting_plain(encrypting)?;
-        let used = choose_chunking(&mut opts, inner.chunking());
+        let inner = match &opts.encryption {
+            Some(e) => ContainerWriter::append_decrypting(file, &e.decryption())?,
+            None => ContainerWriter::append(file)?,
+        };
+        let gear = Sink::gear(&inner)?;
+        let used = choose_chunking(&mut opts, inner.chunking(), gear.algorithm());
         let keyed = Sink::keyed(&inner);
-        let mut core = WriterCore::new(opts, keyed);
+        let mut core = WriterCore::new(opts, keyed, gear);
         core.report.chunk_sizes = used;
         Ok(Self { inner, core, start })
     }
@@ -682,7 +676,7 @@ impl<F: Read + Write + Seek> ArchiveWriter<F> {
 }
 
 impl WriterCore {
-    fn new(opts: Options, keyed: Option<Digester>) -> Self {
+    fn new(opts: Options, keyed: Option<Digester>, gear: chunk::Gear) -> Self {
         let digester = keyed.unwrap_or(Digester::Plain(opts.hash));
         Self {
             opts,
@@ -690,6 +684,7 @@ impl WriterCore {
             written: Vec::new(),
             plugins: None,
             digester,
+            gear,
         }
     }
 
@@ -792,9 +787,8 @@ impl WriterCore {
     ) -> Result<Option<Vec<Cut>>> {
         match self.opts.chunk_sizes() {
             Some(sizes) if self.would_cut(whole.1) => {
-                let hash = whole.0.check_plain("a stream's digest")?;
-                let budget = chunk_budget(hash, sink.entries());
-                chunk::cut(src, &sizes, hash, whole, budget)
+                let budget = chunk_budget(self.digester.hash(), sink.entries());
+                chunk::cut(src, &sizes, (&self.digester, &self.gear), whole, budget)
             }
             _ => Ok(None),
         }
@@ -856,7 +850,10 @@ impl WriterCore {
     /// Record the chunk sizes in the manifest, once a content is cut.
     fn set_chunking(&self, sink: &mut dyn Sink) {
         if let Some(sizes) = self.opts.chunk_sizes() {
-            sink.set_chunking(sizes.params());
+            sink.set_chunking(ChunkingParams {
+                algorithm: self.gear.algorithm(),
+                ..sizes.params()
+            });
         }
     }
 
@@ -892,18 +889,20 @@ impl WriterCore {
                 }
                 report.reused += 1;
             } else {
-                pending.push((c, read_chunk(src, c, self.opts.hash)?));
+                pending.push((c, read_chunk(src, c, &self.digester)?));
                 queued.insert(c.key.bytes().to_vec());
                 report.new += 1;
             }
             if pending.len() == at_once || (i + 1 == cuts.len() && !pending.is_empty()) {
                 let settings = &self.opts.codec_settings;
+                let dg = &self.digester;
                 let encoded: Vec<Result<(CodecInfo, Option<Vec<u8>>)>> =
                     std::thread::scope(|scope| {
                         let handles: Vec<_> = pending
                             .iter()
                             .map(|(c, data)| {
-                                scope.spawn(move || encode_chunk(plan, settings, data, &c.key))
+                                scope
+                                    .spawn(move || encode_chunk(plan, settings, data, (&c.key, dg)))
                             })
                             .collect();
                         handles
@@ -1503,6 +1502,7 @@ fn round_trip(e: &mut Encoded, (digest, dg): (&Digest, &Digester), size: u64) ->
 fn choose_chunking(
     opts: &mut Options,
     recorded: Option<&ChunkingParams>,
+    algorithm: crate::format::ChunkingAlgorithm,
 ) -> Option<ChunkSizesUsed> {
     let p = recorded?;
     let sizes = ChunkSizes {
@@ -1511,7 +1511,7 @@ fn choose_chunking(
         avg: p.avg_size,
         max: p.max_size,
     };
-    let same_chunker = p.implementation == chunk::CHUNKER_IMPL;
+    let same_chunker = p.implementation == chunk::CHUNKER_IMPL && p.algorithm == algorithm;
     if opts.chunking.is_none() && same_chunker && sizes.check().is_ok() {
         opts.chunking = Some(Chunking::On(sizes));
         return Some(ChunkSizesUsed::Adopted(sizes));
@@ -1526,11 +1526,11 @@ fn choose_chunking(
 /// A chunk's octets, read from `src` and checked against its key: a file
 /// that changed since it was cut is refused, never stored under the wrong
 /// key.
-fn read_chunk(src: &mut dyn ReadSeek, c: &Cut, hash: HashAlgorithm) -> Result<Vec<u8>> {
+fn read_chunk(src: &mut dyn ReadSeek, c: &Cut, dg: &Digester) -> Result<Vec<u8>> {
     let mut data = buffer(c.len, "a chunk")?;
     src.seek(SeekFrom::Start(c.offset))?;
     io::Read::take(&mut *src, c.len).read_to_end(&mut data)?;
-    if data.len() as u64 != c.len || Digest::of(hash, &data) != c.key {
+    if data.len() as u64 != c.len || dg.digest(&data) != c.key {
         return Err(Error::Io(io::Error::other(
             "the file changed while it was read",
         )));
@@ -1556,7 +1556,7 @@ fn encode_chunk(
     plan: Plan,
     settings: &CodecSettings,
     data: &[u8],
-    key: &Digest,
+    (key, dg): (&Digest, &Digester),
 ) -> Result<(CodecInfo, Option<Vec<u8>>)> {
     let len = data.len() as u64;
     if plan == Plan::Stored {
@@ -1567,7 +1567,7 @@ fn encode_chunk(
     if out.len() >= data.len() {
         return Ok((stored_info(settings, len)?, None));
     }
-    let mut w = HashWriter::new(&Digester::Plain(key.check_plain("a chunk's key")?));
+    let mut w = HashWriter::new(dg);
     codec::decode(&info, len, &mut &out[..], &mut w, &ReaderLimits::default())?;
     if w.len != len || w.hasher.finalize() != key.bytes() {
         return Err(Error::DigestMismatch(format!(
@@ -2245,7 +2245,11 @@ mod tests {
         };
         let recorded = sizes.params();
         let mut opts = Options::default();
-        let used = choose_chunking(&mut opts, Some(&recorded));
+        let used = choose_chunking(
+            &mut opts,
+            Some(&recorded),
+            crate::format::ChunkingAlgorithm::FastCdc2020,
+        );
         assert_eq!(used, Some(ChunkSizesUsed::Adopted(sizes)));
         assert_eq!(opts.chunking, Some(Chunking::On(sizes)));
         // Sizes set in the options win, and differ, or are the same.
@@ -2253,7 +2257,11 @@ mod tests {
             chunking: Some(Chunking::Off),
             ..Options::default()
         };
-        let used = choose_chunking(&mut off, Some(&recorded));
+        let used = choose_chunking(
+            &mut off,
+            Some(&recorded),
+            crate::format::ChunkingAlgorithm::FastCdc2020,
+        );
         assert!(matches!(
             used,
             Some(ChunkSizesUsed::Changed { now: None, .. })
@@ -2263,16 +2271,34 @@ mod tests {
             chunking: Some(Chunking::On(sizes)),
             ..Options::default()
         };
-        assert_eq!(choose_chunking(&mut same, Some(&recorded)), None);
+        assert_eq!(
+            choose_chunking(
+                &mut same,
+                Some(&recorded),
+                crate::format::ChunkingAlgorithm::FastCdc2020
+            ),
+            None
+        );
         // Nothing recorded: nothing to say.
         let mut none = Options::default();
-        assert_eq!(choose_chunking(&mut none, None), None);
+        assert_eq!(
+            choose_chunking(
+                &mut none,
+                None,
+                crate::format::ChunkingAlgorithm::FastCdc2020
+            ),
+            None
+        );
         // Sizes this chunker can't take, or another version's: the defaults.
         let odd = ChunkingParams {
             min_size: 4095,
             ..recorded.clone()
         };
-        let used = choose_chunking(&mut none, Some(&odd));
+        let used = choose_chunking(
+            &mut none,
+            Some(&odd),
+            crate::format::ChunkingAlgorithm::FastCdc2020,
+        );
         assert!(none.chunking.is_none());
         assert_eq!(
             used,
@@ -2289,7 +2315,11 @@ mod tests {
             chunking: Some(Chunking::On(sizes)),
             ..Options::default()
         };
-        let used = choose_chunking(&mut set, Some(&older));
+        let used = choose_chunking(
+            &mut set,
+            Some(&older),
+            crate::format::ChunkingAlgorithm::FastCdc2020,
+        );
         assert!(matches!(used, Some(ChunkSizesUsed::Changed { now: Some(s), .. }) if s == sizes));
     }
 
@@ -2320,6 +2350,9 @@ mod tests {
         }
         fn keyed(&self) -> Option<Digester> {
             None
+        }
+        fn gear(&self) -> Result<chunk::Gear> {
+            Ok(chunk::Gear::plain())
         }
         fn has_blob(&self, d: &Digest) -> bool {
             self.cw.has_blob(d)
@@ -2378,7 +2411,7 @@ mod tests {
             jobs: 1,
             ..Options::default()
         };
-        let mut core = WriterCore::new(opts, None);
+        let mut core = WriterCore::new(opts, None, chunk::Gear::plain());
         let dir = tempfile::tempdir().expect("dir");
         let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
         let noise: Vec<u8> = (0..64 * 1024)
@@ -2420,15 +2453,21 @@ mod tests {
             key: Digest::of(hash, &data[10..30]),
         };
         let mut src = Cursor::new(data.clone());
-        assert_eq!(read_chunk(&mut src, &c, hash).expect("read"), &data[10..30]);
+        assert_eq!(
+            read_chunk(&mut src, &c, &Digester::Plain(hash)).expect("read"),
+            &data[10..30]
+        );
         let other = Cut {
             key: Digest::of(hash, b"something else"),
             ..c.clone()
         };
-        let e = read_chunk(&mut src, &other, hash).expect_err("changed");
+        let e = read_chunk(&mut src, &other, &Digester::Plain(hash)).expect_err("changed");
         assert!(e.to_string().contains("changed while it was read"), "{e}");
         let past = Cut { offset: 90, ..c };
-        assert!(read_chunk(&mut src, &past, hash).is_err(), "cut short");
+        assert!(
+            read_chunk(&mut src, &past, &Digester::Plain(hash)).is_err(),
+            "cut short"
+        );
     }
 
     #[test]
@@ -2441,10 +2480,22 @@ mod tests {
         };
         let t = text(20_000);
         let key = Digest::of(hash, &t);
-        let (info, out) = encode_chunk(zstd, &settings, &t, &key).expect("encode");
+        let (info, out) = encode_chunk(
+            zstd,
+            &settings,
+            &t,
+            (&key, &Digester::Plain(HashAlgorithm::Sha2_256)),
+        )
+        .expect("encode");
         assert_eq!(info.codec, StepId::Builtin(Codec::Zstd as u32));
         assert!(out.expect("encoded").len() < t.len());
-        let (info, out) = encode_chunk(Plan::Stored, &settings, &t, &key).expect("stored");
+        let (info, out) = encode_chunk(
+            Plan::Stored,
+            &settings,
+            &t,
+            (&key, &Digester::Plain(HashAlgorithm::Sha2_256)),
+        )
+        .expect("stored");
         assert_eq!(info.codec, StepId::Builtin(Codec::Stored as u32));
         assert!(out.is_none());
         // Octets zstd can't shrink are stored.
@@ -2457,14 +2508,28 @@ mod tests {
                 (x.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 56) as u8
             })
             .collect();
-        let (info, out) =
-            encode_chunk(zstd, &settings, &noise, &Digest::of(hash, &noise)).expect("noise");
+        let (info, out) = encode_chunk(
+            zstd,
+            &settings,
+            &noise,
+            (
+                &Digest::of(hash, &noise),
+                &Digester::Plain(HashAlgorithm::Sha2_256),
+            ),
+        )
+        .expect("noise");
         assert_eq!(info.codec, StepId::Builtin(Codec::Stored as u32));
         assert!(out.is_none());
         // A key the decoded chunk doesn't match is a failure, never a blob
         // under the wrong key.
         let wrong = Digest::of(hash, b"other");
-        let e = encode_chunk(zstd, &settings, &t, &wrong).expect_err("wrong key");
+        let e = encode_chunk(
+            zstd,
+            &settings,
+            &t,
+            (&wrong, &Digester::Plain(HashAlgorithm::Sha2_256)),
+        )
+        .expect_err("wrong key");
         assert!(matches!(e, Error::DigestMismatch(_)), "{e}");
     }
 
@@ -3075,7 +3140,7 @@ mod tests {
             tool: None,
         };
         let mut cw = ContainerWriter::create(Cursor::new(Vec::new()), &header).expect("create");
-        let mut core = WriterCore::new(Options::default(), None);
+        let mut core = WriterCore::new(Options::default(), None, chunk::Gear::plain());
         let err = core
             .add(&mut cw, "a", &open, FileMeta::default())
             .expect_err("changed")
@@ -3084,7 +3149,7 @@ mod tests {
     }
 
     #[test]
-    fn an_encrypted_archive_isnt_appended_to_yet() {
+    fn an_encrypted_archive_is_appended_to_with_its_password() {
         use crate::crypt::{Argon2Profile, PasswordSpec};
         let enc = Encryption::new(vec![
             PasswordSpec::with_profile(b"pw", Argon2Profile::Owasp12Mib).expect("spec"),
@@ -3095,13 +3160,61 @@ mod tests {
         };
         let w = ArchiveWriter::create(Cursor::new(Vec::new()), opts.clone()).expect("create");
         let (file, _) = w.finish().expect("finish");
-        let err = ArchiveWriter::append(file, opts).expect_err("encrypted append");
-        assert!(matches!(err, Error::Unsupported(_)), "{err}");
-        assert!(refuse_encrypting_plain(false).is_ok());
+        let plain = Options::default();
+        let err = ArchiveWriter::append(file.clone(), plain).expect_err("no password");
+        assert!(err.to_string().contains("give its password"), "{err}");
+        let mut w = ArchiveWriter::append(file, opts).expect("with the password");
+        w.add_reader("a", &mut &b"alpha"[..], FileMeta::default())
+            .expect("add");
+        let (file, _) = w.finish().expect("finish");
+        let mut r =
+            ArchiveReader::open_with(file, ReaderLimits::default(), &Decryption::new(&[b"pw"]))
+                .expect("open");
+        assert_eq!(r.verify().expect("verify").manifests, 2);
     }
 
     #[test]
-    fn an_encrypted_archive_isnt_cut_and_its_digests_are_keyed() {
+    fn every_hash_cuts_and_appends_an_encrypted_archive() {
+        use crate::crypt::{Argon2Profile, PasswordSpec};
+        let data: Vec<u8> = (0..8192u32)
+            .map(|i| (i.wrapping_mul(2_654_435_761) >> 11) as u8)
+            .collect();
+        for hash in HashAlgorithm::ALL {
+            let opts = Options {
+                hash,
+                encryption: Some(Encryption::new(vec![
+                    PasswordSpec::with_profile(b"pw", Argon2Profile::Owasp12Mib).expect("spec"),
+                ])),
+                chunking: Some(Chunking::On(ChunkSizes {
+                    threshold: 2048,
+                    min: 64,
+                    avg: 256,
+                    max: 1024,
+                })),
+                ..Options::default()
+            };
+            let mut w = ArchiveWriter::create(Cursor::new(Vec::new()), opts.clone())
+                .unwrap_or_else(|e| panic!("{hash:?}: {e}"));
+            w.add_reader("a", &mut &data[..], FileMeta::default())
+                .unwrap_or_else(|e| panic!("{hash:?}: {e}"));
+            let (file, _) = w.finish().expect("finish");
+            let mut w =
+                ArchiveWriter::append(file, opts).unwrap_or_else(|e| panic!("{hash:?}: {e}"));
+            w.add_reader("b", &mut &data[1000..], FileMeta::default())
+                .unwrap_or_else(|e| panic!("{hash:?}: {e}"));
+            let (file, _) = w.finish().expect("finish");
+            let mut r =
+                ArchiveReader::open_with(file, ReaderLimits::default(), &Decryption::new(&[b"pw"]))
+                    .unwrap_or_else(|e| panic!("{hash:?}: {e}"));
+            assert_eq!(r.verify().expect("verify").manifests, 2, "{hash:?}");
+            let mut out = Vec::new();
+            r.extract("b", &mut out).expect("extract");
+            assert_eq!(out, data[1000..], "{hash:?}");
+        }
+    }
+
+    #[test]
+    fn an_encrypted_archive_is_cut_and_its_digests_are_keyed() {
         use crate::crypt::{Argon2Profile, PasswordSpec};
         let enc = Encryption::new(vec![
             PasswordSpec::with_profile(b"pw", Argon2Profile::Owasp12Mib).expect("spec"),
@@ -3111,8 +3224,7 @@ mod tests {
             chunking: Some(Chunking::On(ChunkSizes::default())),
             ..Options::default()
         };
-        let err = opts.check().expect_err("chunking").to_string();
-        assert!(err.contains("chunks"), "{err}");
+        opts.check().expect("an encrypted archive is cut too");
         let h = HashAlgorithm::Sha2_256;
         let k = Digester::keyed(h, b"k");
         let plain = Digest::of(h, b"x");
