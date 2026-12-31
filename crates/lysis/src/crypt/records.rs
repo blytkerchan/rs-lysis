@@ -191,6 +191,19 @@ pub struct PasswordSlot {
     pub wrapped_key: OctetString,
 }
 
+/// `SymmetricSlot`: the content key wrapped under a KEK derived from a
+/// master key the caller holds, with an optional label in the clear.
+#[derive(Clone, Debug, Eq, PartialEq, Sequence)]
+pub struct SymmetricSlot {
+    /// 1 to 64 octets the caller chose, so a reader can pick its slot.
+    #[asn1(context_specific = "0", optional = "true")]
+    pub label: Option<OctetString>,
+    /// 32 random octets: the HKDF-Extract salt for the KEK.
+    pub kek_salt: OctetString,
+    /// AES-256 Key Wrap of the content key: 40 octets.
+    pub wrapped_key: OctetString,
+}
+
 /// `KeySlot`: who can open the content key. The module uses EXPLICIT tags,
 /// so each choice is its value wrapped in `[n]`.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -199,6 +212,8 @@ pub enum KeySlot {
     Recipient(Any),
     /// A password slot.
     Password(PasswordSlot),
+    /// A master key slot.
+    Key(SymmetricSlot),
 }
 
 impl Encode for KeySlot {
@@ -206,6 +221,7 @@ impl Encode for KeySlot {
         match self {
             Self::Recipient(a) => explicit(0, a).encoded_len(),
             Self::Password(p) => explicit(1, p).encoded_len(),
+            Self::Key(k) => explicit(2, k).encoded_len(),
         }
     }
 
@@ -213,6 +229,7 @@ impl Encode for KeySlot {
         match self {
             Self::Recipient(a) => explicit(0, a).encode(writer),
             Self::Password(p) => explicit(1, p).encode(writer),
+            Self::Key(k) => explicit(2, k).encode(writer),
         }
     }
 }
@@ -221,10 +238,10 @@ impl<'a> Decode<'a> for KeySlot {
     type Error = der::Error;
 
     fn decode<R: Reader<'a>>(reader: &mut R) -> der::Result<Self> {
-        if choice_number(reader, &[0, 1])? == 0 {
-            Ok(Self::Recipient(decode_explicit(reader)?))
-        } else {
-            Ok(Self::Password(decode_explicit(reader)?))
+        match choice_number(reader, &[0, 1, 2])? {
+            0 => Ok(Self::Recipient(decode_explicit(reader)?)),
+            1 => Ok(Self::Password(decode_explicit(reader)?)),
+            _ => Ok(Self::Key(decode_explicit(reader)?)),
         }
     }
 }
@@ -233,6 +250,12 @@ impl<'a> Decode<'a> for KeySlot {
 pub const MAX_SLOTS: usize = 256;
 /// The most password slots an epoch has.
 pub const MAX_PASSWORD_SLOTS: usize = 16;
+/// The most master key slots an epoch has.
+pub const MAX_KEY_SLOTS: usize = 16;
+/// The shortest and longest master key.
+pub const MASTER_KEY_LEN: std::ops::RangeInclusive<usize> = 32..=64;
+/// The shortest and longest master key slot label.
+pub const LABEL_LEN: std::ops::RangeInclusive<usize> = 1..=64;
 
 /// `KeyEpoch`: one content key and the slots that open it.
 #[derive(Clone, Debug, Eq, PartialEq, Sequence)]
@@ -250,7 +273,8 @@ pub struct KeyEpoch {
     pub ck_salt: OctetString,
     /// The CK commitment: 32 octets.
     pub ck_commitment: OctetString,
-    /// 1 to 256 slots, at most 16 of them password slots.
+    /// 1 to 256 slots, at most 16 of them password slots and 16 of them
+    /// master key slots.
     pub slots: Vec<KeySlot>,
 }
 
@@ -287,6 +311,14 @@ impl KeyEpoch {
             .count();
         if passwords > MAX_PASSWORD_SLOTS {
             return bad("password slots must number at most 16");
+        }
+        let keys = self
+            .slots
+            .iter()
+            .filter(|s| matches!(s, KeySlot::Key(_)))
+            .count();
+        if keys > MAX_KEY_SLOTS {
+            return bad("master key slots must number at most 16");
         }
         Ok(())
     }
@@ -416,22 +448,38 @@ pub struct PasswordKekSlot {
     pub kek_salt: OctetString,
 }
 
+/// The master key part of a `KekContext`'s slot.
+#[derive(Clone, Debug, Eq, PartialEq, Sequence)]
+pub struct KeyKekSlot {
+    /// The slot's label, if it has one.
+    #[asn1(context_specific = "0", optional = "true")]
+    pub label: Option<OctetString>,
+    /// The slot's KEK salt.
+    pub kek_salt: OctetString,
+}
+
 /// The slot part of a `KekContext`. Recipient slots come with the KEM.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum KekSlot {
     /// A password slot, under `[1] EXPLICIT`.
     Password(PasswordKekSlot),
+    /// A master key slot, under `[2] EXPLICIT`.
+    Key(KeyKekSlot),
 }
 
 impl Encode for KekSlot {
     fn encoded_len(&self) -> der::Result<Length> {
-        let Self::Password(p) = self;
-        explicit(1, p).encoded_len()
+        match self {
+            Self::Password(p) => explicit(1, p).encoded_len(),
+            Self::Key(k) => explicit(2, k).encoded_len(),
+        }
     }
 
     fn encode(&self, writer: &mut impl Writer) -> der::Result<()> {
-        let Self::Password(p) = self;
-        explicit(1, p).encode(writer)
+        match self {
+            Self::Password(p) => explicit(1, p).encode(writer),
+            Self::Key(k) => explicit(2, k).encode(writer),
+        }
     }
 }
 
@@ -439,8 +487,11 @@ impl<'a> Decode<'a> for KekSlot {
     type Error = der::Error;
 
     fn decode<R: Reader<'a>>(reader: &mut R) -> der::Result<Self> {
-        choice_number(reader, &[1])?;
-        Ok(Self::Password(decode_explicit(reader)?))
+        if choice_number(reader, &[1, 2])? == 1 {
+            Ok(Self::Password(decode_explicit(reader)?))
+        } else {
+            Ok(Self::Key(decode_explicit(reader)?))
+        }
     }
 }
 
@@ -681,6 +732,57 @@ mod tests {
         assert!(KeySlot::from_der(&wrong).is_err());
         wrong[0] = 0xa2;
         assert!(KeySlot::from_der(&wrong).is_err());
+    }
+
+    fn key_slot(label: Option<&[u8]>) -> KeySlot {
+        KeySlot::Key(SymmetricSlot {
+            label: label.map(octets),
+            kek_salt: octets(&[4; 32]),
+            wrapped_key: octets(&[5; 40]),
+        })
+    }
+
+    #[test]
+    fn master_key_slots_round_trip_and_count() {
+        let e = KeyEpoch {
+            slots: vec![slot(), key_slot(None), key_slot(Some(b"backup"))],
+            ..epoch()
+        };
+        let der = e.to_der().expect("der");
+        assert_eq!(KeyEpoch::from_der(&der).expect("decode"), e);
+        // [2] EXPLICIT, then the SEQUENCE; the label is [0] EXPLICIT.
+        let s = key_slot(Some(b"b")).to_der().expect("der");
+        assert_eq!((s[0], s[2]), (0xa2, 0x30));
+        assert_eq!(&s[4..9], &[0xa0, 3, 0x04, 1, b'b']);
+        let unlabelled = key_slot(None).to_der().expect("der");
+        assert_eq!(unlabelled[4], 0x04, "no label: the salt comes first");
+        // Sixteen key slots beside sixteen password slots, but no more.
+        let full = KeyEpoch {
+            slots: [vec![slot(); 16], vec![key_slot(None); 16]].concat(),
+            ..epoch()
+        };
+        full.check().expect("16 of each");
+        let many = KeyEpoch {
+            slots: vec![key_slot(None); MAX_KEY_SLOTS + 1],
+            ..epoch()
+        };
+        assert!(format_message(many.check()).contains("master key slots must number at most 16"));
+        // The key arm of a KekContext round-trips, with and without a label.
+        for label in [None, Some(octets(b"x"))] {
+            let k = KekContext {
+                header: Any::from(der::asn1::Null),
+                epoch: 3,
+                aead: crate::format::ID_VLINDER_AES256_GCM_SIV,
+                key_wrap: aes256_wrap(),
+                hash: HashAlgorithm::Sha2_256.identifier(),
+                slot: KekSlot::Key(KeyKekSlot {
+                    label,
+                    kek_salt: octets(&[1; 32]),
+                }),
+            };
+            let der = k.to_der().expect("der");
+            assert_eq!(KekContext::from_der(&der).expect("decode"), k);
+        }
     }
 
     #[test]

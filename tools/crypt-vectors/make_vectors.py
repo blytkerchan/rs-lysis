@@ -196,6 +196,40 @@ def password_vectors():
     return out
 
 
+def key_vectors():
+    """Master key slots: the KekContext's key arm, the KEK and the wrap."""
+    out = []
+    header = seq(der_int(0), tlv(0x04, pattern(5, 11)))
+    for i, (name, key_len, label, epoch) in enumerate([
+        ("sha2-256", 32, None, 0),
+        ("sha3-512", 64, b"backup-2027", 7),
+    ]):
+        key, kek_salt, ck = pattern(key_len, i + 20), pattern(32, i + 21), pattern(32, i + 22)
+        arm = ([explicit(0, tlv(0x04, label))] if label else []) + [tlv(0x04, kek_salt)]
+        ctx = seq(
+            header,
+            der_int(epoch),
+            der_oid(OID_AES256_GCM_SIV),
+            seq(der_oid(OID_AES256_WRAP)),
+            seq(der_oid(OID_HASH[name])),
+            explicit(2, seq(*arm)),
+        )
+        kek = expand(name, extract(name, kek_salt, key), b"Lysis key KEK" + ctx, 32)
+        out.append({
+            "hash": name,
+            "header": header.hex(),
+            "epoch": epoch,
+            "master_key": key.hex(),
+            "label": label.hex() if label else None,
+            "kek_salt": kek_salt.hex(),
+            "kek_context": ctx.hex(),
+            "kek": kek.hex(),
+            "ck": ck.hex(),
+            "wrapped_key": aes_key_wrap(kek, ck).hex(),
+        })
+    return out
+
+
 def record_vectors():
     out = []
     for i, (name, label) in enumerate([("sha2-256", b"Lysis blob"), ("sha3-384", b"Lysis manifest")]):
@@ -252,6 +286,7 @@ def main():
         "hkdf": hkdf_vectors(),
         "epoch": epoch_vectors(),
         "password": password_vectors(),
+        "key": key_vectors(),
         "record": record_vectors(),
         "stream": stream_vectors(),
         "contexts": context_vectors(),

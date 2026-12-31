@@ -15,8 +15,8 @@ use lysis::archive::{
 use lysis::codec::{CandidateSize, XzParams, ZstdParams};
 use lysis::container::{ContainerReader, ContainerWriter, TrailerInfo, read_trailer, walk_records};
 use lysis::crypt::{
-    self, Aead, Argon2Profile, ContentKey, Decryption, EpochContext, OpenReader, PasswordBudget,
-    PasswordLimits, PasswordSpec, SealWriter,
+    self, Aead, Argon2Profile, ContentKey, Decryption, EpochContext, KeySpec, OpenReader,
+    PasswordBudget, PasswordLimits, PasswordSpec, SealWriter,
 };
 use lysis::format::{
     ArchiveHeader, Codec, CodecInfo, Content, Digest, FileEntry, Manifest, PrepStep, RecordKind,
@@ -52,6 +52,8 @@ struct LibWorld {
     crypt: CryptWorld,
     /// The password the reader opens the archive with.
     password: Option<String>,
+    /// The master key the reader opens the archive with, and its label.
+    master_key: Option<(String, Option<String>)>,
 }
 
 /// The state of the password slot and sealed record scenarios.
@@ -927,10 +929,23 @@ fn finish_new(world: &mut LibWorld) {
 
 /// What the reader decrypts with: the world's password, if it has one.
 fn decryption(world: &LibWorld) -> Decryption {
-    world
+    let mut d = world
         .password
         .as_deref()
-        .map_or_else(Decryption::default, |p| Decryption::new(&[p.as_bytes()]))
+        .map_or_else(Decryption::default, |p| Decryption::new(&[p.as_bytes()]));
+    if let Some((k, label)) = &world.master_key {
+        d.keys.push(key_spec(k, label.as_deref()));
+    }
+    d
+}
+
+/// The 32-octet test key a name stands for, so a scenario can name keys.
+fn master_key(name: &str) -> Vec<u8> {
+    HashAlgorithm::Sha2_256.digest(format!("Lysis test master key {name}").as_bytes())
+}
+
+fn key_spec(name: &str, label: Option<&str>) -> KeySpec {
+    KeySpec::new(&master_key(name), label.map(str::as_bytes)).expect("key spec")
 }
 
 /// The archive's container, opened with the world's password if it has one.
@@ -3624,4 +3639,183 @@ fn main() {
     if let Err(panic) = runner.join() {
         std::panic::resume_unwind(panic);
     }
+}
+
+// Master keys --------------------------------------------------------------
+
+fn start_with_keys(world: &mut LibWorld, keys: Vec<KeySpec>, passwords: &[&str]) {
+    let opts = Options {
+        encryption: Some(Encryption {
+            keys,
+            ..encryption(passwords)
+        }),
+        ..Options::default()
+    };
+    world.options = Some(opts.clone());
+    world.archive_writer =
+        Some(ArchiveWriter::create(Cursor::new(Vec::new()), opts).expect("create"));
+}
+
+#[given(expr = "a new archive encrypted with the master key {string}")]
+fn new_with_key(world: &mut LibWorld, key: String) {
+    start_with_keys(world, vec![key_spec(&key, None)], &[]);
+}
+
+#[given(expr = "a new archive encrypted with the master key {string} and the password {string}")]
+fn new_with_key_and_password(world: &mut LibWorld, key: String, password: String) {
+    start_with_keys(world, vec![key_spec(&key, None)], &[&password]);
+}
+
+#[given(
+    expr = "a new archive encrypted with the master keys {string} labelled {string} and {string} labelled {string}"
+)]
+fn new_with_labelled_keys(world: &mut LibWorld, a: String, la: String, b: String, lb: String) {
+    start_with_keys(
+        world,
+        vec![key_spec(&a, Some(&la)), key_spec(&b, Some(&lb))],
+        &[],
+    );
+}
+
+#[given(expr = "the reader's master key is {string}")]
+#[when(expr = "the reader's master key is {string}")]
+fn reader_key(world: &mut LibWorld, key: String) {
+    world.password = None;
+    world.master_key = Some((key, None));
+}
+
+#[then(expr = "the archive's octets don't hold the master key {string}")]
+fn not_key(world: &mut LibWorld, key: String) {
+    assert!(!holds(world, &master_key(&key)), "the key is in the clear");
+}
+
+#[then(expr = "the archive's octets hold the text {string}")]
+fn holds_text(world: &mut LibWorld, text: String) {
+    assert!(holds(world, text.as_bytes()), "{text:?} isn't in the clear");
+}
+
+fn open_with_key(world: &LibWorld, key: &str, label: Option<&str>) -> lysis::Result<()> {
+    let d = Decryption {
+        keys: vec![key_spec(key, label)],
+        ..Decryption::default()
+    };
+    ArchiveReader::open_with(
+        Cursor::new(world.archive.clone()),
+        ReaderLimits::default(),
+        &d,
+    )
+    .map(|_| ())
+}
+
+#[then(expr = "opening the archive with the master key {string} fails, saying {string}")]
+fn open_key_fails(world: &mut LibWorld, key: String, want: String) {
+    let e = open_with_key(world, &key, None).expect_err("should fail");
+    contains(&e.to_string(), &want);
+}
+
+#[then(
+    expr = "opening the archive with the master key {string} labelled {string} fails, saying {string}"
+)]
+fn open_labelled_key_fails(world: &mut LibWorld, key: String, label: String, want: String) {
+    let e = open_with_key(world, &key, Some(&label)).expect_err("should fail");
+    contains(&e.to_string(), &want);
+}
+
+#[then(expr = "extracting {string} with the master key {string} gives back what was added")]
+fn extract_with_key(world: &mut LibWorld, path: String, key: String) {
+    world.password = None;
+    world.master_key = Some((key, None));
+    let mut out = Vec::new();
+    reader(world).extract(&path, &mut out).expect("extract");
+    assert_eq!(out, world.added[&path]);
+}
+
+#[then(
+    expr = "extracting {string} with the master key {string} labelled {string} gives back what was added"
+)]
+fn extract_with_labelled_key(world: &mut LibWorld, path: String, key: String, label: String) {
+    world.password = None;
+    world.master_key = Some((key, Some(label)));
+    let mut out = Vec::new();
+    reader(world).extract(&path, &mut out).expect("extract");
+    assert_eq!(out, world.added[&path]);
+}
+
+fn tight_budget(d: Decryption) -> Decryption {
+    Decryption {
+        limits: PasswordLimits {
+            budget_kib_iterations: 1,
+            ..PasswordLimits::default()
+        },
+        ..d
+    }
+}
+
+#[then(
+    expr = "the archive opens with the master key {string} under an Argon2id budget of 1 KiB-iteration"
+)]
+fn key_opens_cheaply(world: &mut LibWorld, key: String) {
+    let d = tight_budget(Decryption {
+        keys: vec![key_spec(&key, None)],
+        ..Decryption::default()
+    });
+    ArchiveReader::open_with(
+        Cursor::new(world.archive.clone()),
+        ReaderLimits::default(),
+        &d,
+    )
+    .expect("opens");
+}
+
+#[then(
+    expr = "opening the archive with the password {string} under an Argon2id budget of 1 KiB-iteration fails, saying {string}"
+)]
+fn password_costs(world: &mut LibWorld, password: String, want: String) {
+    let d = tight_budget(Decryption::new(&[password.as_bytes()]));
+    let e = ArchiveReader::open_with(
+        Cursor::new(world.archive.clone()),
+        ReaderLimits::default(),
+        &d,
+    )
+    .map(|_| ())
+    .expect_err("over budget");
+    contains(&e.to_string(), &want);
+}
+
+#[when(
+    expr = "I try to append {string} holding {int} bytes of repeated text with the master key {string}"
+)]
+fn append_with_key(world: &mut LibWorld, path: String, n: usize, key: String) {
+    let enc = Encryption {
+        keys: vec![key_spec(&key, None)],
+        ..encryption(&[])
+    };
+    try_append(world, &path, n, Some(enc));
+    assert!(world.error.is_none(), "{:?}", world.error);
+}
+
+#[then(expr = "a master key of {int} octets is refused, saying {string}")]
+fn key_length_refused(_world: &mut LibWorld, n: usize, want: String) {
+    let e = KeySpec::new(&vec![7; n], None).expect_err("refused");
+    contains(&e.to_string(), &want);
+}
+
+#[then(expr = "a master key labelled with {int} octets is refused, saying {string}")]
+fn label_refused(_world: &mut LibWorld, n: usize, want: String) {
+    let e = KeySpec::new(&[7; 32], Some(&vec![b'x'; n])).expect_err("refused");
+    contains(&e.to_string(), &want);
+}
+
+#[then(expr = "an archive encrypted with {int} master keys is refused, saying {string}")]
+fn too_many_keys(_world: &mut LibWorld, n: usize, want: String) {
+    let keys = (0..n).map(|i| key_spec(&i.to_string(), None)).collect();
+    let opts = Options {
+        encryption: Some(Encryption {
+            keys,
+            ..encryption(&[])
+        }),
+        ..Options::default()
+    };
+    let e = ArchiveWriter::create(Cursor::new(Vec::new()), opts).expect_err("refused");
+    contains(&e.to_string(), &want);
 }

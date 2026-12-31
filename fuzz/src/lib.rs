@@ -78,6 +78,9 @@ fn fuzz_header() -> &'static [u8] {
     })
 }
 
+/// The master key the seeds with key slots were made with.
+const FUZZ_MASTER_KEY: &[u8] = b"Lysis fuzz master key, 32 octets";
+
 /// Limits small enough that no input makes a run slow.
 fn password_limits() -> lysis::crypt::PasswordLimits {
     lysis::crypt::PasswordLimits {
@@ -172,9 +175,35 @@ pub fn password_slots(data: &[u8]) {
     use lysis::crypt::{Aead, OpenReader, RecordKey, SealWriter};
     if let Ok(e) = KeyEpoch::from_der(data) {
         assert_eq!(e.to_der().expect("re-encode epoch"), data, "key epoch");
+        // The seeds' master key alone: key slots cost no Argon2id, so
+        // nothing is charged, whatever the password slots claim.
+        let key = lysis::crypt::KeySpec::new(FUZZ_MASTER_KEY, None).expect("a 32-octet key");
         let mut budget = lysis::crypt::PasswordBudget::new(password_limits());
-        let opened = lysis::crypt::open_epoch(fuzz_header(), &e, b"pw", &mut budget);
-        if opened.is_ok() {
+        let by_key = lysis::crypt::open_epoch_keyed(
+            fuzz_header(),
+            &e,
+            (&[], std::slice::from_ref(&key)),
+            None,
+            &mut budget,
+        );
+        assert_eq!(budget.spent(), 0, "a key alone charges nothing");
+        let by_key = matches!(by_key, Ok(Some(_)));
+        // The key with a password: the key goes first, as a reader's keys do.
+        let mut budget = lysis::crypt::PasswordBudget::new(password_limits());
+        let opened = lysis::crypt::open_epoch_keyed(
+            fuzz_header(),
+            &e,
+            (&[b"pw"], std::slice::from_ref(&key)),
+            None,
+            &mut budget,
+        );
+        if by_key {
+            assert!(
+                matches!(opened, Ok(Some(_))),
+                "the key opens it with a password too"
+            );
+            assert_eq!(budget.spent(), 0, "the key opened it before any charge");
+        } else if opened.is_ok() {
             // Every Argon2id slot was charged, whichever opened, counted here
             // from the slots themselves.
             let cost: u64 = e
@@ -184,7 +213,7 @@ pub fn password_slots(data: &[u8]) {
                     lysis::format::KeySlot::Password(p) => {
                         lysis::format::Argon2idParams::from_identifier(&p.kdf).ok()
                     }
-                    lysis::format::KeySlot::Recipient(_) => None,
+                    lysis::format::KeySlot::Recipient(_) | lysis::format::KeySlot::Key(_) => None,
                 })
                 .map(|p| p.memory_kib * p.iterations)
                 .sum();
@@ -534,6 +563,7 @@ fn extract_with(data: &[u8], dec: &lysis::crypt::Decryption) {
 /// each try to a few KiB of Argon2id, whatever the input's slots claim.
 fn fuzz_decryption() -> lysis::crypt::Decryption {
     let mut d = lysis::crypt::Decryption::new(&[b"fuzz"]);
+    d.keys = vec![lysis::crypt::KeySpec::new(FUZZ_MASTER_KEY, None).expect("a 32-octet key")];
     d.limits = lysis::crypt::PasswordLimits {
         max_memory_kib: 64,
         max_iterations: 2,
@@ -1015,7 +1045,7 @@ mod tests {
 
     /// The encrypted seeds: written by `write_encrypted_seeds`, with the
     /// smallest Argon2id costs so a fuzz run tries many inputs.
-    const ENCRYPTED_SEEDS: [&str; 3] = ["two-files", "empty", "chunked-append"];
+    const ENCRYPTED_SEEDS: [&str; 4] = ["two-files", "empty", "chunked-append", "master-key"];
 
     fn tiny_spec(password: &[u8]) -> lysis::crypt::PasswordSpec {
         let mut p = lysis::format::Argon2idParams::new(lysis::crypt::random_salt().expect("salt"));
@@ -1110,6 +1140,38 @@ mod tests {
         }
     }
 
+    /// Write the encrypted seed with master key slots: `cargo test -p
+    /// lysis-fuzz -- --ignored write_master_key_seed`.
+    #[test]
+    #[ignore = "rewrites the checked-in seed"]
+    fn write_master_key_seed() {
+        let keys = vec![
+            lysis::crypt::KeySpec::new(&[0x42; 48], Some(b"backup-2026")).expect("key"),
+            lysis::crypt::KeySpec::new(FUZZ_MASTER_KEY, Some(b"fuzz")).expect("key"),
+        ];
+        let opts = lysis::archive::Options {
+            encryption: Some(lysis::crypt::Encryption {
+                keys,
+                ..lysis::crypt::Encryption::new(vec![tiny_spec(b"other")])
+            }),
+            ..lysis::archive::Options::default()
+        };
+        let mut w =
+            lysis::archive::ArchiveWriter::create(Cursor::new(Vec::new()), opts).expect("create");
+        w.add_reader(
+            "notes.txt",
+            &mut &b"hello hello hello hello"[..],
+            lysis::archive::FileMeta::default(),
+        )
+        .expect("add");
+        let (out, _) = w.finish().expect("finish");
+        let path = format!(
+            "{}/seeds/encrypted/master-key.lys",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        std::fs::write(path, out.into_inner()).expect("write seed");
+    }
+
     /// The encrypted seeds open with the fuzz password and extract, so the
     /// fuzzer starts past the key epoch and the sealed manifest.
     #[test]
@@ -1200,7 +1262,7 @@ mod tests {
             &ck,
             &[
                 PasswordSpec::new(b"other", params.clone()),
-                PasswordSpec::new(b"pw", params),
+                PasswordSpec::new(b"pw", params.clone()),
             ],
             &lysis::crypt::PasswordLimits::default(),
         )
@@ -1211,9 +1273,21 @@ mod tests {
             SealWriter::new(&mut sealed, Aead::Aes256GcmSiv, &key, b"aad", 4096).expect("w");
         std::io::Write::write_all(&mut w, &[0x5a; 5000]).expect("seal");
         w.finish().expect("finish");
+        let keyed = lysis::crypt::make_epoch_with(
+            &ctx,
+            &ck,
+            &[PasswordSpec::new(b"other", params)],
+            &[
+                lysis::crypt::KeySpec::new(&[0x42; 64], Some(b"backup")).expect("key"),
+                lysis::crypt::KeySpec::new(FUZZ_MASTER_KEY, None).expect("key"),
+            ],
+            &lysis::crypt::PasswordLimits::default(),
+        )
+        .expect("epoch");
         vec![
             ("one-slot", one.to_der().expect("der")),
             ("two-slots", two.to_der().expect("der")),
+            ("key-slots", keyed.to_der().expect("der")),
             ("sealed-5000", sealed),
         ]
     }
@@ -1235,13 +1309,15 @@ mod tests {
     #[test]
     fn the_epoch_seeds_open() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("seeds/epochs");
-        for name in ["one-slot", "two-slots"] {
+        let key = lysis::crypt::KeySpec::new(FUZZ_MASTER_KEY, None).expect("key");
+        for name in ["one-slot", "two-slots", "key-slots"] {
             let der = std::fs::read(dir.join(name)).expect("seed");
             let e = KeyEpoch::from_der(&der).expect("an epoch");
-            let opened = lysis::crypt::open_epoch(
+            let opened = lysis::crypt::open_epoch_keyed(
                 fuzz_header(),
                 &e,
-                b"pw",
+                (&[b"pw"], std::slice::from_ref(&key)),
+                None,
                 &mut lysis::crypt::PasswordBudget::new(password_limits()),
             );
             assert!(matches!(opened, Ok(Some(_))), "{name}: {opened:?}");

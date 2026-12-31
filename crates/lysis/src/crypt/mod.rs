@@ -276,7 +276,7 @@ pub fn check_commitment(keys: &EpochKeys, stored: &[u8]) -> Result<()> {
         Ok(())
     } else {
         Err(Error::Format(
-            "a password slot's content key doesn't match the epoch's commitment".into(),
+            "a slot's content key doesn't match the epoch's commitment".into(),
         ))
     }
 }
@@ -324,6 +324,26 @@ impl EpochContext<'_> {
             hash: self.hash.identifier(),
             slot: KekSlot::Password(PasswordKekSlot {
                 kdf: kdf.clone(),
+                kek_salt: OctetString::new(kek_salt)?,
+            }),
+        }
+        .to_der()?)
+    }
+
+    /// The DER `KekContext` of a master key slot with `label` and
+    /// `kek_salt`.
+    ///
+    /// # Errors
+    /// If the header isn't DER.
+    pub fn key_kek_context(&self, label: Option<&[u8]>, kek_salt: &[u8]) -> Result<Vec<u8>> {
+        Ok(KekContext {
+            header: self.header_any()?,
+            epoch: self.epoch,
+            aead: self.aead.oid(),
+            key_wrap: aes256_wrap(),
+            hash: self.hash.identifier(),
+            slot: KekSlot::Key(KeyKekSlot {
+                label: label.map(OctetString::new).transpose()?,
                 kek_salt: OctetString::new(kek_salt)?,
             }),
         }
@@ -395,6 +415,28 @@ pub fn password_kek(
         hash,
         prk.bytes(),
         &[b"Lysis password KEK", kek_context].concat(),
+        KEY_LEN,
+    )
+}
+
+/// The KEK of a master key slot: HKDF-Extract with the slot's random
+/// `kek_salt` and `master` as the input key, then HKDF-Expand with
+/// `"Lysis key KEK"` and the slot's DER `KekContext` as the info, with the
+/// epoch's hash. The key is full entropy, so nothing stretches it.
+///
+/// # Errors
+/// If HKDF refuses, which it doesn't for 32 octets.
+pub fn key_kek(
+    hash: HashAlgorithm,
+    master: &[u8],
+    kek_salt: &[u8; KEY_LEN],
+    kek_context: &[u8],
+) -> Result<Secret> {
+    let prk = hkdf_extract(hash, kek_salt, master);
+    hkdf_expand(
+        hash,
+        prk.bytes(),
+        &[b"Lysis key KEK", kek_context].concat(),
         KEY_LEN,
     )
 }
@@ -691,11 +733,6 @@ impl PasswordSpec {
         &self.params
     }
 
-    /// The password itself.
-    pub(crate) fn password(&self) -> &[u8] {
-        &self.password
-    }
-
     /// The same password and costs with a fresh random salt, so two
     /// epochs never share a slot's salt.
     ///
@@ -726,6 +763,84 @@ impl PartialEq for PasswordSpec {
 
 impl Eq for PasswordSpec {}
 
+/// A master key the caller holds, of 32 to 64 octets, and the label its
+/// slot carries in the clear, if any. It is wiped when dropped, and `Debug`
+/// shows only the label.
+#[derive(Clone)]
+pub struct KeySpec {
+    key: Zeroizing<Vec<u8>>,
+    label: Option<Vec<u8>>,
+}
+
+impl KeySpec {
+    /// `key` with `label`.
+    ///
+    /// # Security
+    /// Nothing stretches a master key, so it must be full entropy: from a
+    /// random generator, or a KDF over a secret that already is. A key
+    /// made from something a person chose or can remember, such as a hash
+    /// of a passphrase, can be guessed offline at the speed of HKDF; give
+    /// such a secret as a password instead, which Argon2id stretches. The
+    /// label is stored in the clear.
+    ///
+    /// # Errors
+    /// `Usage` for a key that isn't 32 to 64 octets, or a label that isn't
+    /// 1 to 64 octets.
+    pub fn new(key: &[u8], label: Option<&[u8]>) -> Result<Self> {
+        if !MASTER_KEY_LEN.contains(&key.len()) {
+            return Err(Error::Usage(format!(
+                "a master key must be {} to {} octets, not {}",
+                MASTER_KEY_LEN.start(),
+                MASTER_KEY_LEN.end(),
+                key.len()
+            )));
+        }
+        if let Some(l) = label.filter(|l| !LABEL_LEN.contains(&l.len())) {
+            return Err(Error::Usage(format!(
+                "a master key's label must be {} to {} octets, not {}",
+                LABEL_LEN.start(),
+                LABEL_LEN.end(),
+                l.len()
+            )));
+        }
+        Ok(Self {
+            key: Zeroizing::new(key.to_vec()),
+            label: label.map(<[u8]>::to_vec),
+        })
+    }
+
+    /// The label its slot carries, if any.
+    #[must_use]
+    pub fn label(&self) -> Option<&[u8]> {
+        self.label.as_deref()
+    }
+
+    /// Whether a reader with this key tries a slot labelled `slot`: every
+    /// slot when the key has no label, else only slots with the same one.
+    fn fits(&self, slot: Option<&OctetString>) -> bool {
+        self.label
+            .as_deref()
+            .is_none_or(|l| slot.is_some_and(|s| s.as_bytes() == l))
+    }
+}
+
+impl fmt::Debug for KeySpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("KeySpec")
+            .field("label", &self.label.as_deref().map(String::from_utf8_lossy))
+            .finish_non_exhaustive()
+    }
+}
+
+impl PartialEq for KeySpec {
+    /// The keys compare in constant time.
+    fn eq(&self, other: &Self) -> bool {
+        self.label == other.label && bool::from(self.key.ct_eq(&other.key))
+    }
+}
+
+impl Eq for KeySpec {}
+
 /// What a writer encrypts a new archive with: a password slot for each of
 /// `passwords`, held to `limits` as a reader with the same limits holds
 /// them, and sealed records in segments of `segment_size` with `aead`.
@@ -734,6 +849,8 @@ pub struct Encryption {
     /// One to sixteen passwords, each with its Argon2id parameters. Their
     /// salts are made afresh for every epoch.
     pub passwords: Vec<PasswordSpec>,
+    /// Up to sixteen master keys, each given a slot with a fresh salt.
+    pub keys: Vec<KeySpec>,
     /// The limits the epoch must fit, so a reader with them opens it.
     pub limits: PasswordLimits,
     /// The AEAD of the sealed records.
@@ -748,18 +865,31 @@ impl Encryption {
     pub fn new(passwords: Vec<PasswordSpec>) -> Self {
         Self {
             passwords,
+            keys: Vec::new(),
             limits: PasswordLimits::default(),
             aead: Aead::Aes256GcmSiv,
             segment_size: SEGMENT_DEFAULT,
         }
     }
 
-    /// What a reader opens an archive this encrypts with: every password,
-    /// under the same limits. A password already refuses a plain archive.
+    /// `keys` and no password, with the default limits, AEAD and segment
+    /// size.
+    #[must_use]
+    pub fn with_keys(keys: Vec<KeySpec>) -> Self {
+        Self {
+            keys,
+            ..Self::new(Vec::new())
+        }
+    }
+
+    /// What a reader opens an archive this encrypts with: every password
+    /// and key, under the same limits. A password or key already refuses a
+    /// plain archive.
     #[must_use]
     pub fn decryption(&self) -> Decryption {
         Decryption {
             passwords: self.passwords.iter().map(|p| p.password.clone()).collect(),
+            keys: self.keys.clone(),
             limits: self.limits,
             required: false,
             slot: None,
@@ -769,15 +899,11 @@ impl Encryption {
     /// Check what can be checked before anything is written.
     ///
     /// # Errors
-    /// `Usage` for no passwords, more than 16 or a segment size the format
-    /// doesn't allow; `Limit` when the slots pass `limits`; what
-    /// [`Argon2idParams::check`] refuses.
+    /// `Usage` for no password or key, more than 16 of either or a segment
+    /// size the format doesn't allow; `Limit` when the slots pass `limits`;
+    /// what [`Argon2idParams::check`] refuses.
     pub fn check(&self) -> Result<()> {
-        if !(1..=MAX_PASSWORD_SLOTS).contains(&self.passwords.len()) {
-            return Err(Error::Usage(format!(
-                "an epoch takes 1 to {MAX_PASSWORD_SLOTS} passwords"
-            )));
-        }
+        check_counts(self.passwords.len(), self.keys.len())?;
         stream::segment_size(self.segment_size, Error::Usage)?;
         let mut budget = PasswordBudget::new(self.limits);
         for p in &self.passwords {
@@ -796,9 +922,12 @@ pub struct Decryption {
     pub passwords: Vec<Zeroizing<Vec<u8>>>,
     /// The limits every slot is checked against before any is tried.
     pub limits: PasswordLimits,
+    /// The master keys to try, before any password: they cost no
+    /// Argon2id.
+    pub keys: Vec<KeySpec>,
     /// Refuse an archive that isn't encrypted, rather than read it.
     pub required: bool,
-    /// Try the passwords on this slot alone, counting from 1 over every
+    /// Try the passwords or keys on this slot alone, counting from 1 over every
     /// slot of the epoch; every slot is still checked first, but only
     /// this one is charged to the budget.
     pub slot: Option<usize>,
@@ -822,6 +951,7 @@ impl fmt::Debug for Decryption {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Decryption")
             .field("passwords", &self.passwords.len())
+            .field("keys", &self.keys)
             .field("limits", &self.limits)
             .field("required", &self.required)
             .field("slot", &self.slot)
@@ -881,11 +1011,44 @@ pub fn make_epoch(
     passwords: &[PasswordSpec],
     limits: &PasswordLimits,
 ) -> Result<KeyEpoch> {
-    if !(1..=MAX_PASSWORD_SLOTS).contains(&passwords.len()) {
+    make_epoch_with(ctx, ck, passwords, &[], limits)
+}
+
+/// How many passwords and master keys an epoch takes: at least one in
+/// all, and at most 16 of each.
+fn check_counts(passwords: usize, keys: usize) -> Result<()> {
+    if passwords + keys == 0 {
+        return Err(Error::Usage(
+            "an epoch takes at least one password or master key".into(),
+        ));
+    }
+    if passwords > MAX_PASSWORD_SLOTS {
         return Err(Error::Usage(format!(
-            "an epoch takes 1 to {MAX_PASSWORD_SLOTS} passwords"
+            "an epoch takes at most {MAX_PASSWORD_SLOTS} passwords"
         )));
     }
+    if keys > MAX_KEY_SLOTS {
+        return Err(Error::Usage(format!(
+            "an epoch takes at most {MAX_KEY_SLOTS} master keys"
+        )));
+    }
+    Ok(())
+}
+
+/// As [`make_epoch`], with a master key slot for each of `keys` after the
+/// password slots.
+///
+/// # Errors
+/// As [`make_epoch`]; `Usage` for no password or key, or more than 16
+/// keys.
+pub fn make_epoch_with(
+    ctx: &EpochContext<'_>,
+    ck: &ContentKey,
+    passwords: &[PasswordSpec],
+    keys: &[KeySpec],
+    limits: &PasswordLimits,
+) -> Result<KeyEpoch> {
+    check_counts(passwords.len(), keys.len())?;
     let mut budget = PasswordBudget::new(*limits);
     for spec in passwords {
         spec.params.check()?;
@@ -893,8 +1056,8 @@ pub fn make_epoch(
     }
     let header = ArchiveHeader::from_der(ctx.header)?;
     let ck_salt = random_salt()?;
-    let keys = epoch_keys(ctx.hash, ck, &ck_salt, &ctx.commitment_context()?)?;
-    let mut slots = Vec::with_capacity(passwords.len());
+    let epoch_keys = epoch_keys(ctx.hash, ck, &ck_salt, &ctx.commitment_context()?)?;
+    let mut slots = Vec::with_capacity(passwords.len() + keys.len());
     for spec in passwords {
         let kek_salt = random_salt()?;
         let kdf = spec.params.identifier();
@@ -906,13 +1069,27 @@ pub fn make_epoch(
             wrapped_key: OctetString::new(wrap_key(&kek, ck)?)?,
         }));
     }
+    for key in keys {
+        let kek_salt = random_salt()?;
+        let kek = key_kek(
+            ctx.hash,
+            &key.key,
+            &kek_salt,
+            &ctx.key_kek_context(key.label(), &kek_salt)?,
+        )?;
+        slots.push(KeySlot::Key(SymmetricSlot {
+            label: key.label().map(OctetString::new).transpose()?,
+            kek_salt: OctetString::new(kek_salt)?,
+            wrapped_key: OctetString::new(wrap_key(&kek, ck)?)?,
+        }));
+    }
     let epoch = KeyEpoch {
         epoch: ctx.epoch,
         aead: ctx.aead.oid(),
         key_wrap: aes256_wrap(),
         hash: (ctx.hash != header.digest_algorithm).then(|| ctx.hash.identifier()),
         ck_salt: OctetString::new(ck_salt)?,
-        ck_commitment: OctetString::new(keys.commitment)?,
+        ck_commitment: OctetString::new(epoch_keys.commitment)?,
         slots,
     };
     epoch.check()?;
@@ -931,11 +1108,7 @@ struct Candidate<'a> {
 /// structure, and the cost of each slot to be tried (all of them, or only
 /// `chosen`, counting from 1), charged to `budget`. A slot whose KDF this
 /// version doesn't support is passed over, as a recipient slot is.
-fn candidates<'a>(
-    epoch: &'a KeyEpoch,
-    budget: &mut PasswordBudget,
-    chosen: Option<usize>,
-) -> Result<Vec<Candidate<'a>>> {
+fn candidates(epoch: &KeyEpoch, chosen: Option<usize>, holds: Holds) -> Result<Candidates<'_>> {
     if let Some(n) = chosen
         && !(1..=epoch.slots.len()).contains(&n)
     {
@@ -946,10 +1119,25 @@ fn candidates<'a>(
         )));
     }
     let mut out = Vec::new();
+    let mut keys = Vec::new();
     let mut unsupported = None;
     for (i, slot) in epoch.slots.iter().enumerate() {
-        let KeySlot::Password(slot) = slot else {
-            continue;
+        let slot = match slot {
+            KeySlot::Password(p) => p,
+            KeySlot::Key(k) => {
+                let kek_salt = check_key_slot(k)?;
+                if chosen.is_none_or(|n| n == i + 1) {
+                    if chosen.is_some() && !holds.keys {
+                        return Err(Error::Usage(format!(
+                            "slot {} is a master key slot, and no key was given",
+                            i + 1
+                        )));
+                    }
+                    keys.push((k, kek_salt));
+                }
+                continue;
+            }
+            KeySlot::Recipient(_) => continue,
         };
         // Lengths first: they don't depend on the KDF, so a slot this
         // version passes over is held to them too.
@@ -972,7 +1160,12 @@ fn candidates<'a>(
         if chosen.is_some_and(|n| n != i + 1) {
             continue;
         }
-        budget.charge(&params)?;
+        if chosen.is_some() && !holds.passwords {
+            return Err(Error::Usage(format!(
+                "slot {} is a password slot, and no password was given",
+                i + 1
+            )));
+        }
         out.push(Candidate {
             index: i + 1,
             slot,
@@ -980,17 +1173,55 @@ fn candidates<'a>(
             kek_salt,
         });
     }
-    if let (Some(n), true) = (chosen, out.is_empty()) {
+    if let (Some(n), true) = (chosen, out.is_empty() && keys.is_empty()) {
         return Err(Error::Usage(format!(
-            "slot {n} isn't a password slot this version can try"
+            "slot {n} isn't a password or master key slot this version can try"
         )));
     }
-    if out.is_empty() {
+    if out.is_empty() && keys.is_empty() {
         return Err(Error::Unsupported(unsupported.unwrap_or_else(|| {
-            "this epoch opens only with a key, which this version can't use yet".into()
+            "this epoch opens only with a recipient's key, which this version can't use yet".into()
         })));
     }
-    Ok(out)
+    Ok(Candidates {
+        passwords: out,
+        keys,
+        unsupported,
+    })
+}
+
+/// What a reader holds: passwords, master keys, or both.
+#[derive(Clone, Copy)]
+struct Holds {
+    passwords: bool,
+    keys: bool,
+}
+
+/// The slots one open may try: the password slots that passed every
+/// check, the master key slots with their KEK salts, and why a password
+/// slot was passed over, if one was.
+struct Candidates<'a> {
+    passwords: Vec<Candidate<'a>>,
+    keys: Vec<(&'a SymmetricSlot, [u8; KEY_LEN])>,
+    unsupported: Option<String>,
+}
+
+/// A master key slot's lengths, and its KEK salt.
+fn check_key_slot(k: &SymmetricSlot) -> Result<[u8; KEY_LEN]> {
+    let bad = |m: &str| Error::Format(format!("a master key slot's {m}"));
+    if k.wrapped_key.as_bytes().len() != WRAPPED_LEN {
+        return Err(bad("wrapped key must be 40 octets"));
+    }
+    if k.label
+        .as_ref()
+        .is_some_and(|l| !LABEL_LEN.contains(&l.as_bytes().len()))
+    {
+        return Err(bad("label must be 1 to 64 octets"));
+    }
+    k.kek_salt
+        .as_bytes()
+        .try_into()
+        .map_err(|_| bad("KEK salt must be 32 octets"))
 }
 
 /// What trying one password slot costs: its number, counting from 1 over
@@ -1005,20 +1236,24 @@ pub struct SlotCost {
 
 /// The cost of each password slot of `epoch` that a reader would try: all
 /// of them, or only `chosen`. Nothing is derived, and no limit applies.
+/// Master key slots cost nothing and aren't listed.
 ///
 /// # Errors
 /// As [`open_epoch`] for the structure of the slots and a `chosen` slot.
 pub fn slot_costs(epoch: &KeyEpoch, chosen: Option<usize>) -> Result<Vec<SlotCost>> {
-    let unlimited = PasswordLimits::from_values([u64::MAX; crate::limits::PASSWORD_COUNT]);
-    Ok(
-        candidates(epoch, &mut PasswordBudget::new(unlimited), chosen)?
-            .into_iter()
-            .map(|c| SlotCost {
-                slot: c.index,
-                params: c.params,
-            })
-            .collect(),
-    )
+    // A master key slot costs nothing, so a chosen one lists no cost.
+    let holds = Holds {
+        passwords: true,
+        keys: true,
+    };
+    Ok(candidates(epoch, chosen, holds)?
+        .passwords
+        .into_iter()
+        .map(|c| SlotCost {
+            slot: c.index,
+            params: c.params,
+        })
+        .collect())
 }
 
 /// Open `epoch`, of the archive whose DER header is `header`, with
@@ -1057,7 +1292,29 @@ pub fn open_epoch_with(
     chosen: Option<usize>,
     budget: &mut PasswordBudget,
 ) -> Result<Option<(ContentKey, EpochKeys)>> {
+    open_epoch_keyed(header, epoch, (passwords, &[]), chosen, budget)
+}
+
+/// As [`open_epoch_with`], trying each of `keys` on the master key slots
+/// first, which costs no Argon2id: a key with a label tries only the slots
+/// with that label, one with none tries every key slot. Password slots are
+/// charged to `budget` only when passwords are given.
+///
+/// # Errors
+/// As [`open_epoch_with`].
+pub fn open_epoch_keyed(
+    header: &[u8],
+    epoch: &KeyEpoch,
+    (passwords, keys): (&[&[u8]], &[KeySpec]),
+    chosen: Option<usize>,
+    budget: &mut PasswordBudget,
+) -> Result<Option<(ContentKey, EpochKeys)>> {
     epoch.check()?;
+    if keys.len() > MAX_KEY_SLOTS {
+        return Err(Error::Usage(format!(
+            "a reader takes at most {MAX_KEY_SLOTS} master keys"
+        )));
+    }
     let header_hash = ArchiveHeader::from_der(header)?.digest_algorithm;
     let hash = match &epoch.hash {
         None => header_hash,
@@ -1077,8 +1334,49 @@ pub fn open_epoch_with(
         aead: Aead::from_oid(&epoch.aead)?,
         hash,
     };
-    let candidates = candidates(epoch, budget, chosen)?;
-    for _ in 1..passwords.len() {
+    let holds = Holds {
+        passwords: !passwords.is_empty(),
+        keys: !keys.is_empty(),
+    };
+    let all = candidates(epoch, chosen, holds)?;
+    // Keys first: they cost no Argon2id, so the password slots' limits and
+    // budget don't stand in their way.
+    for key in keys {
+        for (slot, kek_salt) in all.keys.iter().filter(|(s, _)| key.fits(s.label.as_ref())) {
+            let label = slot.label.as_ref().map(OctetString::as_bytes);
+            let kek = key_kek(
+                hash,
+                &key.key,
+                kek_salt,
+                &ctx.key_kek_context(label, kek_salt)?,
+            )?;
+            if let Some(ck) = unwrap_key(&kek, slot.wrapped_key.as_bytes()) {
+                let keys = epoch_keys_for(&ctx, epoch, &ck)?;
+                check_commitment(&keys, epoch.ck_commitment.as_bytes())?;
+                return Ok(Some((ck, keys)));
+            }
+        }
+    }
+    let candidates = all.passwords;
+    if !passwords.is_empty() && candidates.is_empty() {
+        // Only key slots, or password slots this version passes over.
+        return match (all.unsupported, keys.is_empty()) {
+            (Some(m), _) => Err(Error::Unsupported(m)),
+            (None, true) => Err(Error::Usage(
+                "this archive opens only with a master key".into(),
+            )),
+            (None, false) => Ok(None),
+        };
+    }
+    if passwords.is_empty() && all.keys.is_empty() {
+        return Err(Error::Usage(
+            "this archive opens only with a password".into(),
+        ));
+    }
+    // Every slot to be tried is charged for every password before any
+    // Argon2id runs, so whether a password opens never depends on where its
+    // slot stands or which password comes first.
+    for _ in passwords {
         for c in &candidates {
             budget.charge(&c.params)?;
         }
@@ -1288,9 +1586,12 @@ mod tests {
         let many: Vec<PasswordSpec> = (0..17)
             .map(|_| PasswordSpec::new(b"pw", tiny.clone()))
             .collect();
-        for specs in [&many[..0], &many[..]] {
+        for (specs, says) in [
+            (&many[..0], "at least one password"),
+            (&many[..], "at most 16 passwords"),
+        ] {
             let e = make_epoch(&ctx, &ck, specs, &PasswordLimits::default()).expect_err("count");
-            assert!(e.to_string().contains("1 to 16"), "{e}");
+            assert!(e.to_string().contains(says), "{e}");
         }
     }
 
@@ -1395,7 +1696,336 @@ mod tests {
         // A chosen slot that isn't a password slot this version can try.
         epoch.slots[0] = KeySlot::Recipient(Any::from(der::asn1::Null));
         let e = slot_costs(&epoch, Some(1)).expect_err("recipient");
-        assert!(e.to_string().contains("isn't a password slot"), "{e}");
+        assert!(
+            e.to_string()
+                .contains("isn't a password or master key slot"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn key_specs_hold_their_ranges_and_hide_their_keys() {
+        for n in [31, 65] {
+            let e = KeySpec::new(&vec![1; n], None).expect_err("length");
+            assert!(e.to_string().contains("32 to 64 octets"), "{e}");
+        }
+        for l in [0, 65] {
+            let e = KeySpec::new(&[1; 32], Some(&vec![b'a'; l])).expect_err("label");
+            assert!(e.to_string().contains("1 to 64 octets"), "{e}");
+        }
+        let k = KeySpec::new(&[0xab; 64], Some(b"backup")).expect("key");
+        assert_eq!(k.label(), Some(&b"backup"[..]));
+        let shown = format!("{k:?}");
+        assert!(
+            shown.contains("backup") && !shown.contains("171"),
+            "{shown}"
+        );
+        assert_eq!(k, k.clone());
+        assert_ne!(k, KeySpec::new(&[0xab; 64], None).expect("key"));
+        assert_ne!(k, KeySpec::new(&[0xac; 64], Some(b"backup")).expect("key"));
+        let d = Decryption {
+            keys: vec![k.clone()],
+            ..Decryption::default()
+        };
+        assert!(format!("{d:?}").contains("backup"));
+        let enc = Encryption::with_keys(vec![k.clone()]);
+        enc.check().expect("a key alone");
+        assert_eq!(enc.decryption().keys, vec![k.clone()]);
+        let many = Encryption::with_keys(vec![k; MAX_KEY_SLOTS + 1]);
+        assert!(
+            many.check()
+                .expect_err("17")
+                .to_string()
+                .contains("at most 16 master keys")
+        );
+        let none = Encryption::with_keys(Vec::new());
+        assert!(
+            none.check()
+                .expect_err("none")
+                .to_string()
+                .contains("at least one")
+        );
+    }
+
+    fn key_epoch(passwords: &[PasswordSpec], keys: &[KeySpec]) -> (Vec<u8>, KeyEpoch) {
+        let h = header(HashAlgorithm::Sha2_256);
+        let ctx = EpochContext {
+            header: &h,
+            epoch: 0,
+            aead: Aead::Aes256GcmSiv,
+            hash: HashAlgorithm::Sha2_256,
+        };
+        let ck = ContentKey::from_bytes([9; 32]);
+        let epoch =
+            make_epoch_with(&ctx, &ck, passwords, keys, &PasswordLimits::default()).expect("epoch");
+        (h, epoch)
+    }
+
+    fn opens(h: &[u8], epoch: &KeyEpoch, keys: &[KeySpec], chosen: Option<usize>) -> bool {
+        open_epoch_keyed(
+            h,
+            epoch,
+            (&[], keys),
+            chosen,
+            &mut PasswordBudget::default(),
+        )
+        .expect("open")
+        .is_some()
+    }
+
+    #[test]
+    fn master_keys_open_their_slots_by_label() {
+        let a = KeySpec::new(&[1; 32], Some(b"a")).expect("key");
+        let b = KeySpec::new(&[2; 48], None).expect("key");
+        let (h, epoch) = key_epoch(&[], &[a.clone(), b.clone()]);
+        assert!(opens(&h, &epoch, std::slice::from_ref(&a), None));
+        assert!(opens(&h, &epoch, std::slice::from_ref(&b), None));
+        // The right key under another label, or a label no slot has, is
+        // never tried; a key with no label tries every key slot.
+        let a_other = KeySpec::new(&[1; 32], Some(b"b")).expect("key");
+        assert!(!opens(&h, &epoch, &[a_other], None));
+        let a_bare = KeySpec::new(&[1; 32], None).expect("key");
+        assert!(opens(&h, &epoch, std::slice::from_ref(&a_bare), None));
+        let b_labelled = KeySpec::new(&[2; 48], Some(b"a")).expect("key");
+        assert!(!opens(&h, &epoch, &[b_labelled], None));
+        // A chosen slot tries that slot alone.
+        assert!(opens(&h, &epoch, std::slice::from_ref(&a_bare), Some(1)));
+        assert!(!opens(&h, &epoch, &[a_bare], Some(2)));
+        assert!(opens(&h, &epoch, std::slice::from_ref(&b), Some(2)));
+        // A wrong key opens nothing; key slots cost nothing.
+        let wrong = KeySpec::new(&[3; 32], None).expect("key");
+        let mut budget = PasswordBudget::default();
+        let opened =
+            open_epoch_keyed(&h, &epoch, (&[], &[wrong]), None, &mut budget).expect("open");
+        assert!(opened.is_none());
+        assert_eq!(budget.spent(), 0);
+        // Their costs list no slot to charge.
+        assert!(slot_costs(&epoch, None).expect("costs").is_empty());
+    }
+
+    #[test]
+    fn a_key_skips_password_slots_past_the_limits() {
+        let k = KeySpec::new(&[7; 32], None).expect("key");
+        let (h, epoch) = key_epoch(
+            &[PasswordSpec::new(b"pw", small())],
+            std::slice::from_ref(&k),
+        );
+        let tight = PasswordLimits {
+            budget_kib_iterations: 1024,
+            ..PasswordLimits::default()
+        };
+        let mut budget = PasswordBudget::new(tight);
+        assert!(
+            open_epoch_keyed(
+                &h,
+                &epoch,
+                (&[], std::slice::from_ref(&k)),
+                None,
+                &mut budget
+            )
+            .expect("a key alone")
+            .is_some()
+        );
+        assert_eq!(budget.spent(), 0);
+        // With a password beside it, the key still goes first, before any
+        // password slot is charged.
+        let mut budget = PasswordBudget::new(tight);
+        assert!(
+            open_epoch_keyed(
+                &h,
+                &epoch,
+                (&[b"no"], std::slice::from_ref(&k)),
+                None,
+                &mut budget
+            )
+            .expect("key first")
+            .is_some()
+        );
+        assert_eq!(budget.spent(), 0);
+        // A wrong key with a password: the password slots are charged then.
+        let wrong = KeySpec::new(&[8; 32], None).expect("key");
+        let mut budget = PasswordBudget::new(tight);
+        let e = open_epoch_keyed(
+            &h,
+            &epoch,
+            (&[b"pw"], std::slice::from_ref(&wrong)),
+            None,
+            &mut budget,
+        )
+        .expect_err("over budget");
+        assert!(matches!(e, Error::Limit(_)), "{e}");
+        let mut budget = PasswordBudget::default();
+        assert!(
+            open_epoch_keyed(&h, &epoch, (&[b"pw"], &[wrong]), None, &mut budget)
+                .expect("password")
+                .is_some()
+        );
+        assert_eq!(budget.spent(), 12_288 * 3, "one charge per password slot");
+        // The password still opens it alone.
+        assert!(
+            open_epoch(&h, &epoch, b"pw", &mut PasswordBudget::default())
+                .expect("password")
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn key_slots_are_held_to_their_lengths() {
+        let k = KeySpec::new(&[7; 32], None).expect("key");
+        let (h, epoch) = key_epoch(&[], std::slice::from_ref(&k));
+        type Change = fn(&mut SymmetricSlot);
+        let cases: [(Change, &str); 6] = [
+            (
+                |s| s.wrapped_key = OctetString::new([0; 39]).expect("o"),
+                "wrapped key",
+            ),
+            (
+                |s| s.wrapped_key = OctetString::new([0; 41]).expect("o"),
+                "wrapped key",
+            ),
+            (
+                |s| s.kek_salt = OctetString::new([0; 31]).expect("o"),
+                "KEK salt",
+            ),
+            (
+                |s| s.kek_salt = OctetString::new([0; 33]).expect("o"),
+                "KEK salt",
+            ),
+            (
+                |s| s.label = Some(OctetString::new([]).expect("o")),
+                "label",
+            ),
+            (
+                |s| s.label = Some(OctetString::new([b'a'; 65]).expect("o")),
+                "label",
+            ),
+        ];
+        for (change, want) in cases {
+            let mut e = epoch.clone();
+            let KeySlot::Key(s) = &mut e.slots[0] else {
+                unreachable!("a key slot")
+            };
+            change(s);
+            let err = open_epoch_keyed(
+                &h,
+                &e,
+                (&[], std::slice::from_ref(&k)),
+                None,
+                &mut PasswordBudget::default(),
+            )
+            .expect_err(want);
+            assert!(
+                matches!(err, Error::Format(ref m) if m.contains(want)),
+                "{err}"
+            );
+        }
+        // Beside a recipient slot this version can't use, a key slot still
+        // opens; recipient slots alone are unsupported.
+        let mut mixed = epoch.clone();
+        mixed
+            .slots
+            .insert(0, KeySlot::Recipient(Any::from(der::asn1::Null)));
+        assert!(opens(&h, &mixed, std::slice::from_ref(&k), None));
+        let e = open_epoch_keyed(
+            &h,
+            &mixed,
+            (&[], &[k]),
+            Some(1),
+            &mut PasswordBudget::default(),
+        )
+        .expect_err("recipient chosen");
+        assert!(
+            e.to_string()
+                .contains("isn't a password or master key slot"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn a_reader_hears_which_kind_of_slot_an_archive_takes() {
+        let k = KeySpec::new(&[7; 32], None).expect("key");
+        let (h, keyed) = key_epoch(&[], std::slice::from_ref(&k));
+        let (_, mixed) = key_epoch(
+            &[PasswordSpec::new(b"pw", small())],
+            std::slice::from_ref(&k),
+        );
+        let pw_only = |e: &KeyEpoch, chosen| {
+            open_epoch_keyed(
+                &h,
+                e,
+                (&[b"pw"], &[]),
+                chosen,
+                &mut PasswordBudget::default(),
+            )
+        };
+        let key_only = |e: &KeyEpoch, chosen| {
+            open_epoch_keyed(
+                &h,
+                e,
+                (&[], std::slice::from_ref(&k)),
+                chosen,
+                &mut PasswordBudget::default(),
+            )
+        };
+        let says = |r: Result<Option<(ContentKey, EpochKeys)>>, want: &str| {
+            let e = r.expect_err(want);
+            assert!(e.to_string().contains(want), "{e}");
+        };
+        says(pw_only(&keyed, None), "opens only with a master key");
+        says(
+            pw_only(&mixed, Some(2)),
+            "slot 2 is a master key slot, and no key was given",
+        );
+        says(
+            key_only(&mixed, Some(1)),
+            "slot 1 is a password slot, and no password was given",
+        );
+        let (_, passwords) = key_epoch(&[PasswordSpec::new(b"pw", small())], &[]);
+        says(key_only(&passwords, None), "opens only with a password");
+        // A password slot this version passes over says why, beside a key
+        // slot no key opened.
+        let mut other = mixed.clone();
+        let KeySlot::Password(p) = &mut other.slots[0] else {
+            unreachable!("a password slot")
+        };
+        p.kdf.algorithm = records::ID_PBKDF2;
+        says(pw_only(&other, None), "PBKDF2");
+        let wrong = KeySpec::new(&[8; 32], None).expect("key");
+        says(
+            open_epoch_keyed(
+                &h,
+                &other,
+                (&[b"pw"], &[wrong]),
+                None,
+                &mut PasswordBudget::default(),
+            ),
+            "PBKDF2",
+        );
+        // With only keys, a password slot passed over adds nothing.
+        assert!(
+            open_epoch_keyed(
+                &h,
+                &other,
+                (&[], &[KeySpec::new(&[8; 32], None).expect("key")]),
+                None,
+                &mut PasswordBudget::default()
+            )
+            .expect("keys only")
+            .is_none()
+        );
+        // A reader takes at most 16 keys.
+        says(
+            open_epoch_keyed(
+                &h,
+                &keyed,
+                (&[], &vec![k.clone(); MAX_KEY_SLOTS + 1]),
+                None,
+                &mut PasswordBudget::default(),
+            ),
+            "at most 16 master keys",
+        );
+        // A chosen key slot lists no cost.
+        assert!(slot_costs(&mixed, Some(2)).expect("costs").is_empty());
     }
 
     fn small_with(epoch: &KeyEpoch, i: usize) -> Argon2idParams {
@@ -1456,7 +2086,11 @@ mod tests {
             open_epoch(&h, &epoch, b"pw", &mut PasswordBudget::default()).expect_err("only PBKDF2");
         assert!(e.to_string().contains("PBKDF2"), "{e}");
         let e = slot_costs(&epoch, Some(1)).expect_err("PBKDF2 chosen");
-        assert!(e.to_string().contains("isn't a password slot"), "{e}");
+        assert!(
+            e.to_string()
+                .contains("isn't a password or master key slot"),
+            "{e}"
+        );
     }
 
     #[test]
@@ -1478,7 +2112,7 @@ mod tests {
         .expect("epoch");
         epoch.slots = vec![KeySlot::Recipient(Any::from(der::asn1::Null))];
         let e = open_epoch(&h, &epoch, b"pw", &mut PasswordBudget::default()).expect_err("no slot");
-        assert!(e.to_string().contains("only with a key"), "{e}");
+        assert!(e.to_string().contains("only with a recipient's key"), "{e}");
     }
 
     #[test]
