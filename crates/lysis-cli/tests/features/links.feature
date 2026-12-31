@@ -1,7 +1,7 @@
 @unix
 Feature: Symbolic links on the command line
   As someone backing up a folder tree
-  I want links inside the tree kept as links, and links out of it left out
+  I want links inside the tree kept as links, and links out of it followed
   So that the tree I restore is the tree I saved, and nothing points out of it
 
   Background:
@@ -178,3 +178,34 @@ Feature: Symbolic links on the command line
     Then it succeeds
     When I run lysis with "extract --no-config out.lys -C restored"
     Then "restored/in/out" holds the same bytes as "lib/x.txt"
+
+  Scenario: By default a link out of the tree is stored as a copy of its file
+    Given a folder "src/in" holding "a.txt" that starts with "alpha"
+    And a folder "lib" holding "x.txt" that starts with "far away"
+    And a link "src/in/out" to "../../lib/x.txt"
+    And a link "src/in/l" to "a.txt"
+    When I run lysis with "create --no-config -C src -o out.lys in"
+    Then it succeeds
+    And the error output mentions "copied in/out"
+    When I run lysis with "extract --no-config out.lys -C restored"
+    Then "restored/in/out" is a file, not a link
+    And "restored/in/l" is a link to "a.txt"
+
+  Scenario: --no-follow-links leaves a link out of the tree out
+    Given a folder "src/in" holding "a.txt" that starts with "alpha"
+    And a folder "lib" holding "x.txt" that starts with "far away"
+    And a link "src/in/out" to "../../lib/x.txt"
+    When I run lysis with "create --no-config --no-follow-links -C src -o out.lys in"
+    Then it succeeds
+    And the error output mentions "skipped in/out: it leads out of the archive"
+    When I run lysis with "extract --no-config out.lys -C restored"
+    Then "restored/in/out" doesn't exist
+
+  Scenario: The config file can turn following links off
+    Given a folder "src/in" holding "a.txt" that starts with "alpha"
+    And a folder "lib" holding "x.txt" that starts with "far away"
+    And a link "src/in/out" to "../../lib/x.txt"
+    And a config file holding "outside-links: skip"
+    When I run lysis with "create -C src -o out.lys in" and LYSIS_CONFIG naming the config file
+    Then it succeeds
+    And the error output mentions "skipped in/out"
