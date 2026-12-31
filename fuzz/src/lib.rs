@@ -471,11 +471,17 @@ fn fuzz_limits() -> lysis::limits::ReaderLimits {
 /// file. Whatever `extract` returns `Ok` for must hash to the file's
 /// content digest, and `verify` succeeding means every file extracts.
 pub fn extract(data: &[u8]) {
+    extract_with(data, &lysis::crypt::Decryption::default());
+}
+
+/// As [`extract`], trying `dec`'s passwords on an encrypted archive.
+fn extract_with(data: &[u8], dec: &lysis::crypt::Decryption) {
     let limits = fuzz_limits();
     limits.check().expect("the fuzz limits are valid limits");
-    let Ok(mut r) = lysis::archive::ArchiveReader::open(Cursor::new(data), limits) else {
+    let Ok(mut r) = lysis::archive::ArchiveReader::open_with(Cursor::new(data), limits, dec) else {
         return;
     };
+    let keyed = r.container().digester().cloned();
     // A content's size bounds what restoring it does, so keep claims small
     // enough for a fuzz run's memory.
     if r.container()
@@ -509,16 +515,179 @@ pub fn extract(data: &[u8]) {
         let mut out = Vec::new();
         let ok = r.extract(&e.path, &mut out);
         if let Ok(n) = ok {
-            let hash = e
-                .content
-                .check_plain("content")
-                .expect("the reader checked it");
-            assert_eq!(Digest::of(hash, &out), e.content, "extracted bytes match");
+            let digester = keyed.clone().unwrap_or_else(|| {
+                lysis::hash::Digester::Plain(
+                    e.content
+                        .check_plain("content")
+                        .expect("the reader checked it"),
+                )
+            });
+            assert_eq!(digester.digest(&out), e.content, "extracted bytes match");
             assert_eq!(n, out.len() as u64, "extract returns the size");
         } else {
             assert!(!verified, "verify passed but {:?} doesn't extract", e.path);
         }
     }
+}
+
+/// The password the encrypted seeds were made with, and limits that keep
+/// each try to a few KiB of Argon2id, whatever the input's slots claim.
+fn fuzz_decryption() -> lysis::crypt::Decryption {
+    let mut d = lysis::crypt::Decryption::new(&[b"fuzz"]);
+    d.limits = lysis::crypt::PasswordLimits {
+        max_memory_kib: 64,
+        max_iterations: 2,
+        max_parallelism: 2,
+        budget_kib_iterations: 256,
+    };
+    d
+}
+
+/// Open the input as an encrypted archive with the seeds' password: an
+/// archive that opens keys every digest it lists, every sealed payload that
+/// reads to its end passed its tags, and then it extracts as [`extract`]
+/// says.
+pub fn encrypted_archive(data: &[u8]) {
+    let dec = fuzz_decryption();
+    if let Ok(mut r) = ContainerReader::open_decrypting(Cursor::new(data), &fuzz_limits(), &dec)
+        && let Some(k) = r.digester().cloned()
+    {
+        let m = r.manifest();
+        let id = k.identifier();
+        assert!(
+            m.blobs.iter().all(|b| b.key.algorithm == id)
+                && m.contents.iter().all(|c| c.original_digest.algorithm == id)
+                && m.files.iter().all(|f| f.content.algorithm == id),
+            "an encrypted archive's digests are all keyed"
+        );
+        let keys: Vec<Digest> = m.blobs.iter().map(|b| b.key.clone()).collect();
+        let _ = r.check_chain();
+        for key in keys {
+            if let Ok((info, mut p)) = r.open_payload(&key) {
+                assert!(
+                    info.sealing.is_some(),
+                    "an encrypted archive's blobs are sealed"
+                );
+                let _ = std::io::copy(&mut p, &mut sink());
+                let _ = p.finish();
+            }
+            let _ = r.check_payload(&key);
+        }
+    }
+    extract_with(data, &dec);
+}
+
+/// What sealing a manifest of the `two-files` seed takes: its octets up to
+/// the sealed manifest, the manifest's associated data, its record key, and
+/// the AEAD and segment size.
+struct KeyedBase {
+    prefix: Vec<u8>,
+    aad: Vec<u8>,
+    key: lysis::crypt::RecordKey,
+    salt: [u8; 32],
+    sealed: Sealed,
+    aead: lysis::crypt::Aead,
+}
+
+fn keyed_base() -> &'static KeyedBase {
+    static BASE: OnceLock<KeyedBase> = OnceLock::new();
+    BASE.get_or_init(|| {
+        let bytes = include_bytes!("../seeds/encrypted/two-files.lys");
+        let r = ContainerReader::open_decrypting(
+            Cursor::new(&bytes[..]),
+            &fuzz_limits(),
+            &fuzz_decryption(),
+        )
+        .expect("the seed opens");
+        let hash = r.header().digest_algorithm;
+        let header = r.header().to_der().expect("header");
+        let offset = r.manifest_offset();
+        let record = |at: u64| {
+            let rec = &bytes[usize::try_from(at).expect("small")..];
+            let head = lysis_der::peek_head(rec, 8)
+                .expect("framed")
+                .expect("whole");
+            let all = usize::try_from(head.header_len + head.len).expect("small");
+            (
+                &rec[..all],
+                &rec[usize::try_from(head.header_len).expect("small")..all],
+            )
+        };
+        let (_, svalue) = record(offset);
+        let sealed = Sealed::from_der(svalue).expect("sealed manifest");
+        let (krec, kvalue) = record(sealed.key_epoch_offset);
+        let epoch = KeyEpoch::from_der(kvalue).expect("key epoch");
+        let (_, keys) = lysis::crypt::open_epoch(
+            &header,
+            &epoch,
+            b"fuzz",
+            &mut lysis::crypt::PasswordBudget::new(fuzz_decryption().limits),
+        )
+        .expect("the slot checks")
+        .expect("the password opens it");
+        let aad = lysis::crypt::ManifestAad {
+            record_type: 5,
+            header_digest: r.manifest().header_digest.clone(),
+            key_epoch_offset: sealed.key_epoch_offset,
+            key_epoch_digest: Digest::of(hash, krec),
+            epoch: epoch.epoch,
+            segment_size: sealed.segment_size,
+            offset,
+            previous: None,
+        }
+        .to_der()
+        .expect("aad");
+        let salt: [u8; 32] = sealed.salt.as_bytes().try_into().expect("32 octets");
+        let key = lysis::crypt::record_key(
+            hash,
+            keys.manifest_master.bytes(),
+            &salt,
+            b"Lysis manifest",
+            &aad,
+        )
+        .expect("record key");
+        KeyedBase {
+            prefix: bytes[..usize::try_from(offset).expect("small")].to_vec(),
+            aad,
+            key,
+            salt,
+            aead: lysis::crypt::Aead::from_oid(&epoch.aead).expect("aead"),
+            sealed,
+        }
+    })
+}
+
+/// Seal the input as the manifest of the `two-files` seed, under its real
+/// keys, so the checks behind the AEAD (keyed digests, blob records, the
+/// chain) are reached, then read the archive as [`encrypted_archive`] does.
+pub fn keyed_manifest(data: &[u8]) {
+    encrypted_archive(&keyed_archive(data));
+}
+
+/// The `two-files` seed with `data` sealed as its manifest.
+fn keyed_archive(data: &[u8]) -> Vec<u8> {
+    let b = keyed_base();
+    let mut ct = Vec::new();
+    let mut w =
+        lysis::crypt::SealWriter::new(&mut ct, b.aead, &b.key, &b.aad, b.sealed.segment_size)
+            .expect("writer");
+    std::io::Write::write_all(&mut w, data).expect("seal");
+    w.finish().expect("finish");
+    let sealed = Sealed {
+        ciphertext: lysis::der::asn1::OctetString::new(ct).expect("ciphertext"),
+        salt: lysis::der::asn1::OctetString::new(b.salt.to_vec()).expect("salt"),
+        ..b.sealed.clone()
+    };
+    let record = wrap_record(
+        RecordKind::SealedManifest,
+        &sealed.to_der().expect("sealed"),
+    );
+    let mut archive = b.prefix.clone();
+    let offset = archive.len() as u64;
+    let hash = lysis::HashAlgorithm::Sha2_256;
+    archive.extend(&record);
+    archive.extend(Trailer::record(offset, Digest::of(hash, &record)).expect("trailer"));
+    archive
 }
 
 /// Decode the input as a codec payload: the first byte picks the codec and
@@ -834,6 +1003,109 @@ pub fn preflate_pdf_forward(data: &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The encrypted seeds: written by `write_encrypted_seeds`, with the
+    /// smallest Argon2id costs so a fuzz run tries many inputs.
+    const ENCRYPTED_SEEDS: [&str; 2] = ["two-files", "empty"];
+
+    fn tiny_spec(password: &[u8]) -> lysis::crypt::PasswordSpec {
+        let mut p = lysis::format::Argon2idParams::new(lysis::crypt::random_salt().expect("salt"));
+        p.memory_kib = 8;
+        p.iterations = 1;
+        p.parallelism = 1;
+        lysis::crypt::PasswordSpec::new(password, p)
+    }
+
+    /// Rewrite the encrypted seeds: `cargo test -p lysis-fuzz --
+    /// --ignored write_encrypted_seeds`.
+    #[test]
+    #[ignore = "rewrites the checked-in seeds"]
+    fn write_encrypted_seeds() {
+        for (name, files) in [
+            (
+                "two-files",
+                vec![
+                    ("notes.txt", b"hello hello hello hello".to_vec()),
+                    ("raw.bin", (0..=255u8).collect()),
+                ],
+            ),
+            ("empty", vec![]),
+        ] {
+            let opts = lysis::archive::Options {
+                encryption: Some(lysis::crypt::Encryption::new(vec![tiny_spec(b"fuzz")])),
+                ..lysis::archive::Options::default()
+            };
+            let mut w = lysis::archive::ArchiveWriter::create(Cursor::new(Vec::new()), opts)
+                .expect("create");
+            for (path, data) in files {
+                w.add_reader(path, &mut &data[..], lysis::archive::FileMeta::default())
+                    .expect("add");
+            }
+            let (out, _) = w.finish().expect("finish");
+            let path = format!("{}/seeds/encrypted/{name}.lys", env!("CARGO_MANIFEST_DIR"));
+            let bytes = out.into_inner();
+            std::fs::write(path, &bytes).expect("write seed");
+            if name == "two-files" {
+                let r = ContainerReader::open_decrypting(
+                    Cursor::new(&bytes[..]),
+                    &fuzz_limits(),
+                    &fuzz_decryption(),
+                )
+                .expect("open");
+                let path = format!(
+                    "{}/seeds/keyed-manifests/two-files.der",
+                    env!("CARGO_MANIFEST_DIR")
+                );
+                std::fs::write(path, r.manifest().to_der().expect("manifest")).expect("write seed");
+            }
+        }
+    }
+
+    /// The encrypted seeds open with the fuzz password and extract, so the
+    /// fuzzer starts past the key epoch and the sealed manifest.
+    #[test]
+    fn the_encrypted_seeds_open_with_the_fuzz_password() {
+        for seed in ENCRYPTED_SEEDS {
+            let path = format!("{}/seeds/encrypted/{seed}.lys", env!("CARGO_MANIFEST_DIR"));
+            let bytes = std::fs::read(path).expect("seed");
+            let mut r = lysis::archive::ArchiveReader::open_with(
+                Cursor::new(&bytes[..]),
+                fuzz_limits(),
+                &fuzz_decryption(),
+            )
+            .expect("open");
+            assert!(r.is_encrypted());
+            r.verify().expect("verify");
+            encrypted_archive(&bytes);
+        }
+        // The seed's own manifest, sealed again, opens and extracts.
+        let bytes = include_bytes!("../seeds/encrypted/two-files.lys");
+        let r = ContainerReader::open_decrypting(
+            Cursor::new(&bytes[..]),
+            &fuzz_limits(),
+            &fuzz_decryption(),
+        )
+        .expect("open");
+        let plain = r.manifest().to_der().expect("manifest");
+        let path = format!(
+            "{}/seeds/keyed-manifests/two-files.der",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        assert_eq!(
+            std::fs::read(path).expect("seed"),
+            plain,
+            "the keyed-manifest seed is current"
+        );
+        let resealed = keyed_archive(&plain);
+        let mut r = lysis::archive::ArchiveReader::open_with(
+            Cursor::new(&resealed[..]),
+            fuzz_limits(),
+            &fuzz_decryption(),
+        )
+        .expect("the resealed seed opens");
+        r.verify().expect("and verifies");
+        keyed_manifest(&plain);
+    }
 
     fn plugin_manifest_seeds() -> [(&'static str, Vec<u8>); 3] {
         let m = lysis_testkit::manifest(

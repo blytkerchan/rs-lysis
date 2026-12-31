@@ -251,6 +251,10 @@ jobs:
             seeds: seeds/chains
           - target: extract
             seeds: seeds/archives
+          - target: encrypted_archive
+            seeds: seeds/encrypted
+          - target: keyed_manifest
+            seeds: seeds/keyed-manifests
           - target: decode
             seeds: seeds/payloads
           - target: paths
