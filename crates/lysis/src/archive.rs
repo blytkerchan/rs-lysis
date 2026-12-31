@@ -330,6 +330,22 @@ impl<F: std::fmt::Debug> std::error::Error for FinishError<F> {
     }
 }
 
+/// What a new archive is read back with: every password and key has a
+/// slot in it, so one is enough, and a key goes first since it costs no
+/// Argon2id.
+fn new_archive_read_back(encryption: Option<&Encryption>) -> Decryption {
+    encryption.map_or_else(Decryption::default, |e| {
+        let mut d = e.decryption();
+        if d.keys.is_empty() {
+            d.passwords.truncate(1);
+        } else {
+            d.keys.truncate(1);
+            d.passwords.clear();
+        }
+        d
+    })
+}
+
 /// Writes a new archive, or appends to one.
 #[derive(Debug)]
 pub struct ArchiveWriter<F: Read + Write + Seek> {
@@ -546,18 +562,7 @@ impl<F: Read + Write + Seek> ArchiveWriter<F> {
             None => ContainerWriter::create(file, &header)?,
         };
         let core = WriterCore::new(opts, Sink::keyed(&inner), Sink::gear(&inner)?);
-        // Every password and key has a slot in a new archive, so one is
-        // enough to read it back: a key costs no Argon2id, so it goes first.
-        let read_back = encryption.map_or_else(Decryption::default, |e| {
-            let mut d = e.decryption();
-            if d.keys.is_empty() {
-                d.passwords.truncate(1);
-            } else {
-                d.keys.truncate(1);
-                d.passwords.clear();
-            }
-            d
-        });
+        let read_back = new_archive_read_back(encryption.as_ref());
         Ok(Self {
             inner,
             core,
