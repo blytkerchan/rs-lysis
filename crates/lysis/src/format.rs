@@ -455,6 +455,19 @@ pub struct FolderEntry {
     pub mode: Option<u32>,
 }
 
+/// A symbolic link, stored as its target text and never followed. Its
+/// target must resolve inside the archive; nothing may lie under it.
+#[derive(Clone, Debug, Eq, PartialEq, Sequence)]
+pub struct LinkEntry {
+    /// Relative, '/'-separated, normalised path, by the file path rules.
+    pub path: String,
+    /// The target as the link holds it: relative, '/'-separated, NFC.
+    pub target: String,
+    /// Modification time of the link itself.
+    #[asn1(optional = "true")]
+    pub modified: Option<GeneralizedTime>,
+}
+
 /// Where a blob record sits in the file.
 #[derive(Clone, Debug, Eq, PartialEq, Sequence)]
 pub struct BlobLocation {
@@ -529,9 +542,9 @@ pub struct Manifest {
     /// duplicates.
     #[asn1(context_specific = "5", optional = "true")]
     pub empty_folders: Option<Vec<FolderEntry>>,
-    /// The paths of files and empty folders this delta takes away from the
-    /// tree before it, sorted and unique; each must be there, and none may
-    /// also be added here.
+    /// The paths of files, empty folders and links this delta takes away
+    /// from the tree before it, sorted and unique; each must be there, and
+    /// none may also be added here.
     #[asn1(context_specific = "6", optional = "true")]
     pub removed: Option<Vec<String>>,
     /// The digest of the previous manifest record (its tag, length and
@@ -540,6 +553,10 @@ pub struct Manifest {
     /// manifest, and so to the trailer.
     #[asn1(context_specific = "7", optional = "true")]
     pub previous_digest: Option<Digest>,
+    /// The symbolic links this delta adds or replaces, sorted by path, with
+    /// no duplicates.
+    #[asn1(context_specific = "8", optional = "true")]
+    pub links: Option<Vec<LinkEntry>>,
 }
 
 /// The last record: where the newest manifest is. A reader finds it from the
@@ -878,6 +895,11 @@ mod tests {
             }]),
             removed: Some(vec!["gone.txt".into()]),
             previous_digest: Some(Digest::of(hash, b"previous manifest")),
+            links: Some(vec![LinkEntry {
+                path: "l".into(),
+                target: "e".into(),
+                modified: None,
+            }]),
         };
         let der = m.to_der().expect("encodes");
         assert_eq!(Manifest::from_der(&der).expect("decodes"), m);

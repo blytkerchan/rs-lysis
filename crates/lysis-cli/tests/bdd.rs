@@ -252,6 +252,50 @@ fn a_folder_with_empty(world: &mut CliWorld, folder: String, empty: String) {
     fs::create_dir_all(world.dir().join(folder).join(empty)).expect("mkdir");
 }
 
+#[cfg(unix)]
+#[given(expr = "a link {string} to {string}")]
+#[when(expr = "a link {string} to {string}")]
+fn a_link(world: &mut CliWorld, path: String, target: String) {
+    let p = world.dir().join(path);
+    fs::create_dir_all(p.parent().expect("parent")).expect("mkdir");
+    std::os::unix::fs::symlink(target, p).expect("link");
+}
+
+#[cfg(unix)]
+#[then(expr = "{string} is a link to {string}")]
+fn is_link_to(world: &mut CliWorld, path: String, target: String) {
+    let p = world.dir().join(path);
+    let meta = fs::symlink_metadata(&p).expect("there");
+    assert!(
+        meta.file_type().is_symlink(),
+        "{} isn't a link",
+        p.display()
+    );
+    assert_eq!(
+        fs::read_link(&p).expect("read"),
+        std::path::Path::new(&target)
+    );
+}
+
+#[cfg(unix)]
+#[given(expr = "a pipe {string}")]
+fn a_pipe(world: &mut CliWorld, path: String) {
+    let p = world.dir().join(path);
+    fs::create_dir_all(p.parent().expect("parent")).expect("mkdir");
+    let made = std::process::Command::new("mkfifo")
+        .arg(&p)
+        .status()
+        .expect("mkfifo");
+    assert!(made.success(), "mkfifo {}", p.display());
+}
+
+#[then(expr = "{string} is a file, not a link")]
+fn is_plain_file(world: &mut CliWorld, path: String) {
+    let p = world.dir().join(path);
+    let meta = fs::symlink_metadata(&p).expect("there");
+    assert!(meta.is_file(), "{} isn't a plain file", p.display());
+}
+
 #[then(expr = "{string} is an empty folder")]
 fn is_empty_folder(world: &mut CliWorld, path: String) {
     let p = world.dir().join(path);
@@ -267,7 +311,8 @@ fn is_empty_folder(world: &mut CliWorld, path: String) {
 #[when(expr = "{string} is deleted")]
 fn deleted(world: &mut CliWorld, path: String) {
     let p = world.dir().join(path);
-    if p.is_dir() {
+    // A link is deleted, never what it points at.
+    if fs::symlink_metadata(&p).is_ok_and(|m| m.is_dir()) {
         fs::remove_dir_all(p).expect("delete");
     } else {
         fs::remove_file(p).expect("delete");
@@ -356,7 +401,11 @@ fn same_bytes(world: &mut CliWorld, a: String, b: String) {
 
 #[then(expr = "{string} doesn't exist")]
 fn does_not_exist(world: &mut CliWorld, name: String) {
-    assert!(!world.dir().join(&name).exists(), "{name} exists");
+    // Not even as a link.
+    assert!(
+        fs::symlink_metadata(world.dir().join(&name)).is_err(),
+        "{name} exists"
+    );
 }
 
 /// The test plugin, which `cargo test --workspace` builds beside lysis.

@@ -1290,6 +1290,89 @@ mod tests {
         }
     }
 
+    /// An archive of three manifests with links: a create with links to a
+    /// file, to the root, through another link, to nothing and in a chain;
+    /// an append that renames a link's folder and leaves one dangling; and
+    /// one that puts a file where a link was.
+    fn link_archive(opts: &lysis::archive::Options) -> Vec<u8> {
+        use lysis::archive::{ArchiveWriter, FileMeta};
+        let meta = FileMeta::default;
+        let mut w = ArchiveWriter::create(Cursor::new(Vec::new()), opts.clone()).expect("create");
+        w.add_reader("a.txt", &mut &b"alpha alpha alpha"[..], meta())
+            .expect("add");
+        w.add_reader("d/e/f.txt", &mut &b"f"[..], meta())
+            .expect("add");
+        for (path, target) in [
+            ("l", "a.txt"),
+            ("d/up", ".."),
+            ("via", "d/up/a.txt"),
+            ("dang", "nothing/here"),
+            ("c0", "c1/f.txt"),
+            ("c1", "./d/e"),
+        ] {
+            w.add_link(path, target, meta()).expect("link");
+        }
+        let (out, _) = w.finish().expect("finish");
+        let mut w = ArchiveWriter::append(out, opts.clone()).expect("append");
+        w.rename("d", "g").expect("rename");
+        let (out, _) = w.finish().expect("finish");
+        let mut w = ArchiveWriter::append(out, opts.clone()).expect("append");
+        w.add_reader("l", &mut &b"now a file"[..], meta())
+            .expect("file over a link");
+        let (out, _) = w.finish().expect("finish");
+        out.into_inner()
+    }
+
+    fn link_seeds() -> [(&'static str, Vec<u8>); 2] {
+        let plain = lysis::archive::Options::default();
+        let sealed = lysis::archive::Options {
+            encryption: Some(lysis::crypt::Encryption::new(vec![tiny_spec(b"fuzz")])),
+            ..lysis::archive::Options::default()
+        };
+        [
+            ("archives/links.lys", link_archive(&plain)),
+            ("encrypted/links.lys", link_archive(&sealed)),
+        ]
+    }
+
+    /// Write the seeds with links: `cargo test -p lysis-fuzz -- --ignored
+    /// write_link_seeds`.
+    #[test]
+    #[ignore = "rewrites the checked-in seeds"]
+    fn write_link_seeds() {
+        for (name, bytes) in link_seeds() {
+            let path = format!("{}/seeds/{name}", env!("CARGO_MANIFEST_DIR"));
+            std::fs::write(path, bytes).expect("write seed");
+        }
+    }
+
+    #[test]
+    fn the_link_seeds_hold_links() {
+        for (name, _) in link_seeds() {
+            let path = format!("{}/seeds/{name}", env!("CARGO_MANIFEST_DIR"));
+            let bytes = std::fs::read(path).expect("seed");
+            let dec = if name.starts_with("encrypted") {
+                fuzz_decryption()
+            } else {
+                lysis::crypt::Decryption::default()
+            };
+            let r = ContainerReader::open_decrypting(Cursor::new(&bytes[..]), &fuzz_limits(), &dec)
+                .expect("open");
+            assert_eq!(r.history().len(), 3, "{name}");
+            let links: Vec<_> = r
+                .manifest()
+                .links
+                .iter()
+                .flatten()
+                .map(|l| l.path.as_str())
+                .collect();
+            assert_eq!(links, ["c0", "c1", "dang", "g/up", "via"], "{name}");
+            open_archive(&bytes);
+            encrypted_archive(&bytes);
+            extract(&bytes);
+        }
+    }
+
     /// Write the encrypted seed with master key slots: `cargo test -p
     /// lysis-fuzz -- --ignored write_master_key_seed`.
     #[test]

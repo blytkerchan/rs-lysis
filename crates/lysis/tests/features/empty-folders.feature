@@ -64,4 +64,4 @@ Feature: Empty folders
     Given an archive holding the file "a.txt" and the empty folder "e/f"
     When I append the file "b.txt" containing "b"
     And the newest manifest also lists "e" with the content of "b.txt"
-    Then opening the archive fails, saying "isn't empty"
+    Then opening the archive fails, saying 'both a file "e" and "e/f" under it'

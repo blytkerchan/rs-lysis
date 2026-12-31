@@ -20,7 +20,7 @@ pub use crate::crypt::Encryption;
 use crate::error::{Error, Result, format_err};
 use crate::format::{
     ArchiveHeader, ChunkingParams, Codec, CodecInfo, Content, Digest, FileEntry, FolderEntry,
-    Manifest, PrepStep, StepId, TransformUse, VERSION_V1,
+    LinkEntry, Manifest, PrepStep, StepId, TransformUse, VERSION_V1,
 };
 use crate::hash::{Digester, HashAlgorithm, Hasher};
 use crate::limits::{self, ReaderLimits};
@@ -49,6 +49,11 @@ pub struct Options {
     /// this isn't offered to one. At most the reader's default
     /// `max-plugin-stream`, so a default reader can read what is written.
     pub max_plugin_stream: u64,
+    /// The most links a link may go through on the way to its target: a
+    /// link that goes through more is refused, or dropped by
+    /// [`ArchiveWriter::drop_bad_links`]. At most the reader's default
+    /// `max-link-hops`, so a default reader can open what is written.
+    pub max_link_hops: u64,
     /// Whether streams are cut into content-defined chunks, and how:
     /// `None` is the default sizes, [`ChunkSizes::default`]. An encrypted
     /// archive isn't cut yet.
@@ -69,6 +74,7 @@ impl Default for Options {
             jobs: std::thread::available_parallelism().map_or(1, std::num::NonZero::get),
             temp_dir: None,
             max_plugin_stream: limits::MAX_PLUGIN_STREAM.default,
+            max_link_hops: limits::MAX_LINK_HOPS.default,
             chunking: None,
             encryption: None,
         }
@@ -98,6 +104,13 @@ impl Options {
             return Err(Error::Usage(
                 "max-plugin-stream must be 1 KiB to the reader's default of 1 GiB".into(),
             ));
+        }
+        let spec = limits::MAX_LINK_HOPS;
+        if !(spec.floor..=spec.default).contains(&self.max_link_hops) {
+            return Err(Error::Usage(format!(
+                "max-link-hops must be {} to the reader's default of {}",
+                spec.floor, spec.default
+            )));
         }
         if let Some(Chunking::On(sizes)) = &self.chunking {
             sizes.check()?;
@@ -572,6 +585,8 @@ impl<F: Read + Write + Seek> ArchiveWriter<F> {
             Some(e) => ContainerWriter::create_encrypted(file, &header, e)?,
             None => ContainerWriter::create(file, &header)?,
         };
+        let mut inner = inner;
+        inner.set_max_link_hops(opts.max_link_hops);
         let core = WriterCore::new(opts, Sink::keyed(&inner), Sink::gear(&inner)?);
         let read_back = new_archive_read_back(encryption.as_ref());
         Ok(Self {
@@ -627,7 +642,8 @@ impl<F: Read + Write + Seek> ArchiveWriter<F> {
         check_decrypting_options(&opts)?;
         let start = file.seek(SeekFrom::End(0))?;
         let read_back = dec;
-        let inner = ContainerWriter::append_decrypting(file, &read_back)?;
+        let mut inner = ContainerWriter::append_decrypting(file, &read_back)?;
+        inner.set_max_link_hops(opts.max_link_hops);
         let gear = Sink::gear(&inner)?;
         let used = choose_chunking(&mut opts, inner.chunking(), gear.algorithm());
         let keyed = Sink::keyed(&inner);
@@ -724,6 +740,41 @@ impl<F: Read + Write + Seek> ArchiveWriter<F> {
     #[must_use]
     pub fn is_folder(&self, path: &str) -> bool {
         self.inner.is_folder(path)
+    }
+
+    /// Add a symbolic link with the target text `target`, as
+    /// [`ContainerWriter::add_link`] does.
+    ///
+    /// # Errors
+    /// As [`ContainerWriter::add_link`], and when the time can't be
+    /// recorded.
+    pub fn add_link(&mut self, path: &str, target: &str, meta: FileMeta) -> Result<()> {
+        let folder = folder_entry(path, meta)?;
+        self.inner.add_link(LinkEntry {
+            path: folder.path,
+            target: target.to_owned(),
+            modified: folder.modified,
+        })
+    }
+
+    /// The links that don't resolve inside the archive, as
+    /// [`ContainerWriter::link_problems`].
+    #[must_use]
+    pub fn link_problems(&self) -> Vec<(String, crate::links::LinkProblem)> {
+        self.inner.link_problems()
+    }
+
+    /// The links that lead to nothing the archive holds, as
+    /// [`ContainerWriter::dangling_links`].
+    #[must_use]
+    pub fn dangling_links(&self) -> Vec<String> {
+        self.inner.dangling_links()
+    }
+
+    /// Take away the links that don't resolve inside the archive, as
+    /// [`ContainerWriter::drop_bad_links`].
+    pub fn drop_bad_links(&mut self) -> Vec<(String, crate::links::LinkProblem)> {
+        self.inner.drop_bad_links()
     }
 
     /// Offer each new file to `plugins`' prep steps from now on, and read
@@ -2203,6 +2254,12 @@ impl<R: Read + Seek> ArchiveReader<R> {
             .empty_folders
             .as_deref()
             .unwrap_or_default()
+    }
+
+    /// Every symbolic link, sorted by path.
+    #[must_use]
+    pub fn links(&self) -> &[LinkEntry] {
+        self.inner.manifest().links.as_deref().unwrap_or_default()
     }
 
     /// The content a file entry names, or `None` for an entry from

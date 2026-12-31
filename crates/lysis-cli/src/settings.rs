@@ -146,6 +146,19 @@ pub struct SettingArgs {
     /// The largest xz dictionary.
     #[arg(long, value_name = "SIZE", value_parser = parse_size)]
     pub xz_dict_max: Option<u64>,
+    /// Keep symbolic links that lead inside the archive (`store`), or
+    /// leave them out (`skip`).
+    #[arg(long, value_name = "store|skip", value_parser = parse_inside_links)]
+    pub inside_links: Option<bool>,
+    /// Store a copy of the file that a symbolic link out of the archive
+    /// points to in its place (`copy`, the default), leave the link out and
+    /// name it (`skip`), or stop with an error (`error`).
+    #[arg(long, value_name = "copy|skip|error", value_parser = parse_outside_links)]
+    pub outside_links: Option<OutsideLinks>,
+    /// Don't follow a symbolic link out of the archive: the same as
+    /// `--outside-links skip`.
+    #[arg(long, conflicts_with = "outside_links")]
+    pub no_follow_links: bool,
     /// How many candidates run at once.
     #[arg(long, value_name = "N")]
     pub jobs: Option<usize>,
@@ -198,6 +211,9 @@ pub struct SettingArgs {
     /// Reader limit: most manifests in the chain, one per append.
     #[arg(long, value_name = "N", value_parser = parse_count)]
     pub max_manifests: Option<u64>,
+    /// Reader limit: most symbolic links on the way to one link's target.
+    #[arg(long, value_name = "N", value_parser = parse_count)]
+    pub max_link_hops: Option<u64>,
     /// Use no plugins, even installed ones.
     #[arg(long)]
     pub no_plugins: bool,
@@ -258,6 +274,7 @@ impl SettingArgs {
             self.max_plugin_stream,
             self.max_key_epoch,
             self.max_manifests,
+            self.max_link_hops,
         ]
     }
 
@@ -312,6 +329,52 @@ file_value!(CountValue, u64, parse_count);
 file_value!(PercentValue, u32, parse_percent);
 file_value!(PresetValue, XzPreset, parse_preset);
 file_value!(HashValue, HashAlgorithm, parse_hash);
+file_value!(InsideLinksValue, bool, parse_inside_links);
+file_value!(OutsideLinksValue, OutsideLinks, parse_outside_links);
+
+/// What `create` and `append` do with a symbolic link that leads out of the
+/// archive: `outside-links`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OutsideLinks {
+    /// Leave it out, and name it.
+    Skip,
+    /// Stop the run.
+    Error,
+    /// Store a copy of the file it points to at its path.
+    Copy,
+}
+
+impl OutsideLinks {
+    /// The setting's name in the config file.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Skip => "skip",
+            Self::Error => "error",
+            Self::Copy => "copy",
+        }
+    }
+}
+
+/// `store` keeps links inside the archive, `skip` leaves them out.
+fn parse_inside_links(s: &str) -> Result<bool, String> {
+    match s.trim() {
+        "store" => Ok(true),
+        "skip" => Ok(false),
+        _ => Err(format!("{s:?} isn't store or skip")),
+    }
+}
+
+/// `error` refuses a link out of the archive, `skip` leaves it out, `copy`
+/// stores the file it points to.
+fn parse_outside_links(s: &str) -> Result<OutsideLinks, String> {
+    match s.trim() {
+        "error" => Ok(OutsideLinks::Error),
+        "skip" => Ok(OutsideLinks::Skip),
+        "copy" => Ok(OutsideLinks::Copy),
+        _ => Err(format!("{s:?} isn't skip, error or copy")),
+    }
+}
 file_value!(CodecValue, Codec, parse_codec);
 file_value!(DurationValue, Duration, parse_duration);
 file_value!(SandboxOffValue, SandboxOff, |s: &str| s
@@ -358,6 +421,8 @@ struct FileSettings {
     zstd_window_log_max: Option<u32>,
     xz_preset: Option<PresetValue>,
     xz_dict_max: Option<SizeValue>,
+    inside_links: Option<InsideLinksValue>,
+    outside_links: Option<OutsideLinksValue>,
     jobs: Option<usize>,
     temp_dir: Option<PathBuf>,
     chunking: Option<ChunkingFile>,
@@ -371,6 +436,7 @@ struct FileSettings {
     max_plugin_stream: Option<SizeValue>,
     max_key_epoch: Option<SizeValue>,
     max_manifests: Option<CountValue>,
+    max_link_hops: Option<CountValue>,
     plugin_dir: Option<PathBuf>,
     plugin_max_memory: Option<SizeValue>,
     plugin_max_memory_ceiling: Option<SizeValue>,
@@ -461,6 +527,7 @@ impl FileSettings {
             self.max_plugin_stream.as_ref().map(|v| v.0),
             self.max_key_epoch.as_ref().map(|v| v.0),
             self.max_manifests.as_ref().map(|v| v.0),
+            self.max_link_hops.as_ref().map(|v| v.0),
         ]
     }
 }
@@ -545,6 +612,10 @@ pub struct Settings {
     pub xz_preset: Setting<XzPreset>,
     /// `xz-dict-max`.
     pub xz_dict_max: Setting<u64>,
+    /// `inside-links`: whether links inside the archive are kept.
+    pub inside_links: Setting<bool>,
+    /// `outside-links`: what becomes of a link out of the archive.
+    pub outside_links: Setting<OutsideLinks>,
     /// `jobs`.
     pub jobs: Setting<usize>,
     /// `temp-dir`.
@@ -573,6 +644,8 @@ impl Default for Settings {
             zstd_window_log_max: Setting::default(c.zstd_window_log_max),
             xz_preset: Setting::default(c.xz_preset),
             xz_dict_max: Setting::default(u64::from(c.xz_dict_max)),
+            inside_links: Setting::default(true),
+            outside_links: Setting::default(OutsideLinks::Copy),
             jobs: Setting::default(o.jobs),
             temp_dir: Setting::default(None),
             chunking: ChunkSettings::default(),
@@ -638,6 +711,8 @@ impl Settings {
         self.zstd_window_log_max.set(f.zstd_window_log_max, &src);
         self.xz_preset.set(f.xz_preset.map(|v| v.0), &src);
         self.xz_dict_max.set(f.xz_dict_max.map(|v| v.0), &src);
+        self.inside_links.set(f.inside_links.map(|v| v.0), &src);
+        self.outside_links.set(f.outside_links.map(|v| v.0), &src);
         self.jobs.set(f.jobs, &src);
         self.temp_dir.set(f.temp_dir.map(Some), &src);
         let c = f.chunking.unwrap_or_default();
@@ -663,6 +738,9 @@ impl Settings {
         self.zstd_window_log_max.set(a.zstd_window_log_max, &src);
         self.xz_preset.set(a.xz_preset, &src);
         self.xz_dict_max.set(a.xz_dict_max, &src);
+        self.inside_links.set(a.inside_links, &src);
+        let no_follow = a.no_follow_links.then_some(OutsideLinks::Skip);
+        self.outside_links.set(a.outside_links.or(no_follow), &src);
         self.jobs.set(a.jobs, &src);
         self.temp_dir.set(a.temp_dir.clone().map(Some), &src);
         let sized = [a.chunk_threshold, a.chunk_min, a.chunk_avg, a.chunk_max]
@@ -705,6 +783,10 @@ impl Settings {
                 .limits()
                 .max_plugin_stream
                 .min(limits::MAX_PLUGIN_STREAM.default),
+            max_link_hops: self
+                .limits()
+                .max_link_hops
+                .min(limits::MAX_LINK_HOPS.default),
             chunking: self.chunking.options(),
             encryption: None,
         }
@@ -756,6 +838,21 @@ impl Settings {
                 "xz-dict-max",
                 show_size(self.xz_dict_max.value),
                 &self.xz_dict_max.source,
+            ),
+            line(
+                "inside-links",
+                (if self.inside_links.value {
+                    "store"
+                } else {
+                    "skip"
+                })
+                .into(),
+                &self.inside_links.source,
+            ),
+            line(
+                "outside-links",
+                self.outside_links.value.name().into(),
+                &self.outside_links.source,
             ),
             line("jobs", self.jobs.value.to_string(), &self.jobs.source),
             line(
@@ -861,6 +958,7 @@ fn show_limit(spec: &LimitSpec, v: u64) -> String {
         limits::MAX_ZSTD_WINDOW_LOG,
         limits::MAX_PLUGIN_STEPS,
         limits::MAX_MANIFESTS,
+        limits::MAX_LINK_HOPS,
         limits::ARGON2_MAX_ITERATIONS,
         limits::ARGON2_MAX_PARALLELISM,
     ]
