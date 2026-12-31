@@ -247,6 +247,7 @@ fn append_changes(
 }
 
 #[given(expr = "a folder {string} holding the empty folder {string}")]
+#[when(expr = "a folder {string} holding the empty folder {string}")]
 fn a_folder_with_empty(world: &mut CliWorld, folder: String, empty: String) {
     fs::create_dir_all(world.dir().join(folder).join(empty)).expect("mkdir");
 }
@@ -265,7 +266,12 @@ fn is_empty_folder(world: &mut CliWorld, path: String) {
 
 #[when(expr = "{string} is deleted")]
 fn deleted(world: &mut CliWorld, path: String) {
-    fs::remove_file(world.dir().join(path)).expect("delete");
+    let p = world.dir().join(path);
+    if p.is_dir() {
+        fs::remove_dir_all(p).expect("delete");
+    } else {
+        fs::remove_file(p).expect("delete");
+    }
 }
 
 #[then(expr = "the output has {int} line(s)")]

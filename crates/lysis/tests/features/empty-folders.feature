@@ -59,3 +59,9 @@ Feature: Empty folders
     When I append the file "b.txt" containing "b"
     And the newest manifest also lists the empty folders "g" and then "f"
     Then opening the archive fails, saying "empty folders are not sorted"
+
+  Scenario: A file laid over an empty folder entry from an older append is refused
+    Given an archive holding the file "a.txt" and the empty folder "e/f"
+    When I append the file "b.txt" containing "b"
+    And the newest manifest also lists "e" with the content of "b.txt"
+    Then opening the archive fails, saying "isn't empty"

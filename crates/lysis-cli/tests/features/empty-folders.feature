@@ -43,3 +43,28 @@ Feature: Empty folders on the command line
     And a folder "restored/in" holding "e" that starts with "a file"
     And I run lysis with "extract --no-config out.lys -C restored"
     Then it fails with exit code 1
+
+  Scenario: Removing a folder and a path inside it, with --keep-folder, keeps neither
+    When I run lysis with "create --no-config -o out.lys in"
+    And I run lysis with "remove --no-config --keep-folder out.lys in/sub/b.bin in/sub"
+    Then it succeeds
+    When I run lysis with "extract --no-config out.lys -C restored"
+    Then "restored/in/sub" doesn't exist
+
+  Scenario: A folder that became a file on disk is replaced by --mirror
+    When I run lysis with "create --no-config -o out.lys in"
+    And "in/sub" is deleted
+    And a folder "in" holding "sub" that starts with "now a file"
+    And I run lysis with "append --no-config --mirror out.lys in"
+    Then it succeeds
+    When I run lysis with "extract --no-config out.lys -C restored"
+    Then "restored/in/sub" holds the same bytes as "in/sub"
+
+  Scenario: A file that became a folder on disk is replaced by --mirror
+    When I run lysis with "create --no-config -o out.lys in"
+    And "in/a.txt" is deleted
+    And a folder "in" holding the empty folder "a.txt/inside"
+    And I run lysis with "append --no-config --mirror out.lys in"
+    Then it succeeds
+    When I run lysis with "extract --no-config out.lys -C restored"
+    Then "restored/in/a.txt/inside" is an empty folder
