@@ -4366,7 +4366,7 @@ fn principal(id: u64, name: &str) -> lysis::format::Principal {
     }
 }
 
-/// Everything the writer can record, for "with times, owners and a mode".
+/// Everything the writer can record, for "with times, owners, a mode, extended attributes and a security descriptor".
 fn full_meta() -> FileMeta {
     FileMeta {
         modified: Some(at("2025-06-01T12:00:00.1234567Z").to_system_time()),
@@ -4407,7 +4407,9 @@ fn new_recording(world: &mut LibWorld, list: String) {
         Some(ArchiveWriter::create(Cursor::new(Vec::new()), options).expect("create"));
 }
 
-#[when(expr = "I add the file {string} with times, owners and a mode")]
+#[when(
+    expr = "I add the file {string} with times, owners, a mode, extended attributes and a security descriptor"
+)]
 fn add_with_meta(world: &mut LibWorld, path: String) {
     world
         .archive_writer
