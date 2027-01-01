@@ -29,7 +29,7 @@ out any file that didn't change.
   Scenario: Link group 0 is refused
     Given an archive holding "a.txt" containing "one"
     When the newest manifest puts "a.txt" in the link group 0
-    Then opening the archive fails, saying "link group"
+    Then opening the archive fails, saying "is 0"
 
   Scenario: An append that finds a group as the archive holds it leaves it out
     Given a folder on disk holding "d/a.txt" and its hard link "d/b.txt"

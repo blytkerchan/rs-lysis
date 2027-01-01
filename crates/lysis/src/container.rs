@@ -605,6 +605,26 @@ fn same_file(base: &FileEntry, new: &FileEntry) -> bool {
         && lasting(base.meta.as_ref()) == lasting(new.meta.as_ref())
 }
 
+/// Every link group among `files`, with its paths, in their order.
+fn groups_of(files: &BTreeMap<String, FileEntry>) -> BTreeMap<u64, Vec<String>> {
+    let mut groups: BTreeMap<u64, Vec<String>> = BTreeMap::new();
+    for f in files.values() {
+        if let Some(g) = f.link_group {
+            groups.entry(g).or_default().push(f.path.clone());
+        }
+    }
+    groups
+}
+
+/// The first link group number after `max`, the largest in use, if any.
+///
+/// # Errors
+/// `Usage` when `max` is the largest number there is.
+pub fn next_group_after(max: Option<u64>) -> Result<u64> {
+    max.map_or(Some(1), |g| g.checked_add(1))
+        .ok_or_else(|| Error::Usage("the archive uses every link group number".into()))
+}
+
 /// Refuse a link group whose files aren't one file: every file of a
 /// group must name the same content, with the same lasting metadata.
 fn check_link_groups(files: &[&FileEntry]) -> Result<()> {
@@ -3347,6 +3367,9 @@ impl WriterState {
 
     fn finish(self, out: &mut dyn Write) -> Result<()> {
         self.usable()?;
+        // The writer never leaves what its reader would refuse.
+        check_link_groups(&self.files.values().collect::<Vec<_>>())
+            .map_err(|e| Error::Usage(e.to_string()))?;
         if self.chunking.as_ref().is_some_and(|c| !c.sizes_ok()) {
             return Err(Error::Usage(
                 "chunking sizes must satisfy 1 <= min <= avg <= max".into(),
@@ -3926,29 +3949,24 @@ impl<W: Write + Seek> ContainerWriter<W> {
 
     /// One more than the largest link group number the archive, as this
     /// writer has it, uses: the first a new group may take.
-    #[must_use]
-    pub fn next_link_group(&self) -> u64 {
-        self.state
-            .files
-            .values()
-            .filter_map(|f| f.link_group)
-            .max()
-            .map_or(1, |g| g.saturating_add(1))
+    ///
+    /// # Errors
+    /// `Usage` when the archive already uses the largest number there is.
+    pub fn next_link_group(&self) -> Result<u64> {
+        next_group_after(self.state.files.values().filter_map(|f| f.link_group).max())
     }
 
-    /// The link group of the file at `path`, with every path in it,
-    /// sorted, when it has one.
+    /// The link group of the file at `path`, when it has one.
     #[must_use]
-    pub fn link_group_at(&self, path: &str) -> Option<(u64, Vec<String>)> {
-        let group = self.state.files.get(path)?.link_group?;
-        let names = self
-            .state
-            .files
-            .values()
-            .filter(|f| f.link_group == Some(group))
-            .map(|f| f.path.clone())
-            .collect();
-        Some((group, names))
+    pub fn link_group_of(&self, path: &str) -> Option<u64> {
+        self.state.files.get(path)?.link_group
+    }
+
+    /// Every link group the archive, as this writer has it, holds, with
+    /// the paths in it, sorted.
+    #[must_use]
+    pub fn link_groups(&self) -> BTreeMap<u64, Vec<String>> {
+        groups_of(&self.state.files)
     }
 
     /// Set the most links a link may go through on the way to its target:
@@ -4203,6 +4221,27 @@ mod tests {
     }
 
     /// Store `data` as one stored blob plus a content and a file entry.
+    #[test]
+    fn the_writer_refuses_a_link_group_its_reader_would() {
+        let mut w =
+            ContainerWriter::create(Cursor::new(Vec::new()), &header(HashAlgorithm::Sha2_256))
+                .expect("create");
+        add_stored(&mut w, "a", b"one");
+        add_stored(&mut w, "b", b"two");
+        assert_eq!(w.next_link_group().expect("first"), 1);
+        for p in ["a", "b"] {
+            let mut f = w.state.files[p].clone();
+            f.link_group = Some(4);
+            w.add_file(f).expect("file");
+        }
+        assert_eq!(w.link_group_of("a"), Some(4));
+        assert_eq!(w.link_group_of("c"), None);
+        assert_eq!(w.link_groups()[&4], ["a", "b"]);
+        assert_eq!(w.next_link_group().expect("next"), 5);
+        let e = w.finish().expect_err("refused").to_string();
+        assert!(e.contains("different contents"), "{e}");
+    }
+
     fn add_stored(w: &mut ContainerWriter<Cursor<Vec<u8>>>, path: &str, data: &[u8]) {
         let key = w.digester().digest(data);
         if !w.has_blob(&key) {

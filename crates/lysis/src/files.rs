@@ -160,7 +160,7 @@ fn walk(
     meta: &fs::Metadata,
     folder: Option<FileMeta>,
     found: &mut Collected,
-    links: &mut BTreeMap<(u64, u64), u64>,
+    links: &mut BTreeMap<(u64, u128), u64>,
 ) -> Result<()> {
     let kind = meta.file_type();
     if kind.is_dir() {
@@ -314,17 +314,22 @@ const fn open_no_follow(_path: &Path) -> Option<fs::File> {
 /// one name: on Unix its device and inode, read from the open file, and
 /// the link count from `meta`.
 #[cfg(unix)]
-fn link_key(_path: &Path, meta: &fs::Metadata, read: &FileMeta) -> Option<(u64, u64)> {
+fn link_key(_path: &Path, meta: &fs::Metadata, read: &FileMeta) -> Option<(u64, u128)> {
     use std::os::unix::fs::MetadataExt;
-    read.identity.filter(|_| meta.nlink() > 1)
+    read.identity
+        .filter(|_| meta.nlink() > 1)
+        .map(|(dev, ino)| (dev, u128::from(ino)))
 }
 
 /// Which file on disk the regular file at `path` is, when it has more than
-/// one name: its volume serial number and file index, opened as a reparse
-/// point.
+/// one name: its volume serial number and 128-bit file id, opened as a
+/// reparse point.
 #[cfg(windows)]
-fn link_key(path: &Path, _meta: &fs::Metadata, _read: &FileMeta) -> Option<(u64, u64)> {
-    lysis_winacl::link_id_of(path).ok().flatten()
+fn link_key(path: &Path, _meta: &fs::Metadata, _read: &FileMeta) -> Option<(u64, u128)> {
+    lysis_winacl::link_id_of(path)
+        .ok()
+        .filter(|(_, names)| *names > 1)
+        .map(|(key, _)| key)
 }
 
 /// The device and inode `meta` describes, on Unix.
@@ -1069,13 +1074,16 @@ fn stage_and_commit(
         place.folder(&p.split('/').collect::<Vec<_>>())?;
         report.folders += 1;
     }
+    let mut security = Vec::new();
     for (slot, name, later) in staged {
         place.commit(slot, name, opts.overwrite)?;
-        // Once it is in place, so its list can't stop the move.
-        if let Some((file, sd)) = later {
-            crate::restore::apply_security(&file, &sd, tally);
-        }
+        security.extend(later);
         report.files += 1;
+    }
+    // Once every name is in place, so a list can't stop a move, a hard
+    // link's included.
+    for (file, sd) in security {
+        crate::restore::apply_security(&file, &sd, tally);
     }
     Ok(report)
 }
@@ -1271,7 +1279,10 @@ mod imp {
                 let name = temp_name();
                 match openat(&at, name.as_str(), flags, Mode::from_raw_mode(0o600)) {
                     Ok(fd) => {
-                        let st = rustix::fs::fstat(&fd).map_err(io)?;
+                        let st = rustix::fs::fstat(&fd).map_err(|e| {
+                            let _ = unlinkat(&at, name.as_str(), AtFlags::empty());
+                            io(e)
+                        })?;
                         self.staged
                             .push(Some((dirs.iter().map(|s| (*s).to_owned()).collect(), name)));
                         self.staged_ids.push((st.st_dev, st.st_ino));
@@ -1325,8 +1336,8 @@ mod imp {
                     Err(_) => return Ok(None),
                 }
                 // The name linked to must still be this extract's own file.
-                let st = statat(&at, name.as_str(), AtFlags::SYMLINK_NOFOLLOW).map_err(io)?;
-                if (st.st_dev, st.st_ino) != id {
+                let st = statat(&at, name.as_str(), AtFlags::SYMLINK_NOFOLLOW);
+                if !st.is_ok_and(|st| (st.st_dev, st.st_ino) == id) {
                     let _ = unlinkat(&at, name.as_str(), AtFlags::empty());
                     return Err(Error::Usage(format!(
                         "{} changed while it was extracted",
@@ -1511,6 +1522,9 @@ mod imp {
     pub struct Place {
         root: PathBuf,
         staged: Vec<Option<(Vec<String>, TempPath)>>,
+        /// Each staged temp file's volume and file id, as made, so a hard
+        /// link is only ever made to this extract's own file.
+        staged_ids: Vec<(u64, u128)>,
         made: Vec<PathBuf>,
         /// Each folder this made, with its volume and file id as made, so
         /// one swapped in later is never taken for it.
@@ -1522,6 +1536,7 @@ mod imp {
             Ok(Self {
                 root: dir.to_owned(),
                 staged: Vec::new(),
+                staged_ids: Vec::new(),
                 made: Vec::new(),
                 made_ids: std::collections::HashMap::new(),
             })
@@ -1562,8 +1577,10 @@ mod imp {
                 .prefix(&temp_name())
                 .tempfile_in(&at)?;
             let (file, path) = tmp.into_parts();
+            let (id, _) = lysis_winacl::link_id(&file)?;
             self.staged
                 .push(Some((dirs.iter().map(|s| (*s).to_owned()).collect(), path)));
+            self.staged_ids.push(id);
             Ok((file, self.staged.len() - 1))
         }
 
@@ -1599,22 +1616,27 @@ mod imp {
                 return Err(Error::Usage("nothing staged in that slot".into()));
             };
             let first = first.to_path_buf();
+            let id = self.staged_ids[from];
             let owned: Vec<String> = dirs.iter().map(|s| (*s).to_owned()).collect();
             let at = self.walk(&owned, true)?;
             let path = at.join(temp_name());
             if std::fs::hard_link(&first, &path).is_err() {
                 return Ok(None);
             }
-            let path = TempPath::from_path(path);
-            // The name linked to must still be this extract's own file.
-            let same = lysis_winacl::link_id_of(&path)?;
-            if same.is_none() || same != lysis_winacl::link_id_of(&first)? {
+            // The name linked to must still be this extract's own file, as
+            // it was made: not a link or another file swapped in for it.
+            let same = lysis_winacl::link_id_of(&path).is_ok_and(|(got, _)| got == id);
+            if !same {
+                // The first name may be read-only already.
+                clear_read_only(&path);
+                let _ = fs::remove_file(&path);
                 return Err(Error::Usage(format!(
                     "{} changed while it was extracted",
                     first.display()
                 )));
             }
-            self.staged.push(Some((owned, path)));
+            self.staged.push(Some((owned, TempPath::from_path(path))));
+            self.staged_ids.push(id);
             Ok(Some(self.staged.len() - 1))
         }
 

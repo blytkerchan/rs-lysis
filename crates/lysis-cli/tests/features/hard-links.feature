@@ -83,3 +83,28 @@ Feature: Hard links on the command line
     When I run lysis with "config"
     Then it succeeds
     And the output mentions "hard-links: false"
+
+  Scenario: Extracting again with --overwrite keeps the names one file
+    When I run lysis with "create --no-config -o out.lys in"
+    And I run lysis with "extract --no-config out.lys -C restored"
+    And I run lysis with "extract --no-config --overwrite out.lys -C restored"
+    Then it succeeds
+    And "restored/in/a.txt" and "restored/in/sub/c.txt" are one file
+
+  Scenario: An append after a rename links the names it finds on disk
+    When I run lysis with "create --no-config -o out.lys in"
+    And I run lysis with "rename --no-config out.lys in/sub/c.txt in/d.txt"
+    And I run lysis with "append --no-config out.lys in"
+    And I run lysis with "extract --no-config out.lys -C restored"
+    Then it succeeds
+    And "restored/in/d.txt" holds the same bytes as "in/a.txt"
+    And "restored/in/a.txt" and "restored/in/sub/c.txt" are one file
+
+  Scenario: An append with --mirror that finds one name gone keeps the other
+    When I run lysis with "create --no-config -o out.lys in"
+    And "in/sub/c.txt" is deleted
+    And I run lysis with "append --no-config --mirror out.lys in"
+    And I run lysis with "extract --no-config out.lys -C restored"
+    Then it succeeds
+    And "restored/in/a.txt" holds the same bytes as "in/a.txt"
+    And "restored/in/sub/c.txt" doesn't exist
