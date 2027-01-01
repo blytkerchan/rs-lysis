@@ -1345,13 +1345,11 @@ fn append_to(
                 w.add_file(&f.archive_path, &f.path, f.meta.clone())
                     .map_err(|e| lysis::Error::Usage(format!("{}: {e}", f.path.display())))?;
             }
-            // A folder empty on disk that still holds files in the archive
-            // (without --mirror) isn't empty there, so it gets no entry.
-            let mut folders = 0usize;
+            // Every folder found; one whose metadata didn't change isn't
+            // listed in the delta again.
+            let folders = found.folders.len();
             for f in &found.folders {
-                if w.keep_folder(&f.archive_path, f.meta.clone())? {
-                    folders += 1;
-                }
+                w.add_folder(&f.archive_path, f.meta.clone())?;
             }
             let planned = links_to_add(found, rules, Some(archive));
             if *mirror {
@@ -1396,7 +1394,23 @@ fn append_to(
                 }
             }
             let mut kept = 0usize;
-            if *keep {
+            if !*keep {
+                // A folder the removal leaves with nothing in it goes too,
+                // deepest first; --keep-folder keeps it.
+                let parents: std::collections::BTreeSet<&str> = roots
+                    .iter()
+                    .flat_map(|p| p.match_indices('/').map(|(i, _)| &p[..i]))
+                    .collect();
+                let mut parents: Vec<&str> = parents.into_iter().collect();
+                parents.sort_by_key(|p| std::cmp::Reverse(p.len()));
+                for parent in parents {
+                    if w.is_folder(parent) && !w.holds_under(parent) {
+                        w.remove(parent)?;
+                        gone.push(parent.to_owned());
+                    }
+                }
+                gone.sort();
+            } else {
                 // Not a folder that was itself named, or one inside it.
                 let parents: std::collections::BTreeSet<&str> = roots
                     .iter()
@@ -1449,12 +1463,12 @@ fn put_links_note(n: LinkCounts) -> String {
     format!("{}{copies}", links_note(n.links))
 }
 
-/// ", N empty folders" for a summary, or nothing when there are none.
+/// ", N folders" for a summary, or nothing when there are none.
 fn folders_note(n: usize) -> String {
     if n == 0 {
         String::new()
     } else {
-        format!(", {n} empty folder{}", plural(n))
+        format!(", {n} folder{}", plural(n))
     }
 }
 
@@ -1489,11 +1503,32 @@ fn list_entries(
     needs: &mut Vec<TransformUse>,
     out: &mut dyn Write,
 ) -> Done {
-    // Empty folders and links, each line with the path it sorts by.
+    // Folders and links, each line with the path it sorts by. A folder is
+    // empty when no path lies under it.
+    let all: std::collections::BTreeSet<&str> = r
+        .entries()
+        .iter()
+        .map(|e| e.path.as_str())
+        .chain(r.folders().iter().map(|f| f.path.as_str()))
+        .chain(r.links().iter().map(|l| l.path.as_str()))
+        .collect();
+    let empty = |p: &str| {
+        let under = format!("{p}/");
+        !all.range(under.as_str()..)
+            .next()
+            .is_some_and(|q| q.starts_with(&under))
+    };
     let mut others: Vec<(String, String)> = r
         .folders()
         .iter()
-        .map(|f| (f.path.clone(), format!("{}/\t0\tempty folder", f.path)))
+        .map(|f| {
+            let what = if empty(&f.path) {
+                "empty folder"
+            } else {
+                "folder"
+            };
+            (f.path.clone(), format!("{}/\t0\t{what}", f.path))
+        })
         .chain(r.links().iter().map(|l| {
             (
                 l.path.clone(),
@@ -1845,7 +1880,7 @@ mod tests {
         // a trailing slash names the folder.
         let (code, o, e) = lysis(&["remove", "--no-config", &arch, "in/", "in/a.txt", "in"]);
         assert_eq!(code, 0, "{e}");
-        assert!(o.contains("removed 2 paths"), "{o}");
+        assert!(o.contains("removed 3 paths"), "{o}");
         assert!(e.contains("lysis: removed in/empty"), "{e}");
         let (code, _, e) = lysis(&["rename", "--no-config", &arch, "in/", "x"]);
         assert_eq!(code, FAILED, "{e}");
@@ -1898,9 +1933,9 @@ mod tests {
         assert!(o.contains("1 removed"), "{o}");
         assert!(e.contains("it is the archive itself"), "{e}");
         let (o, _) = ok(&["rename", "--no-config", &arch, "in", "out"]);
-        assert!(o.contains("renamed 1 path;"), "{o}");
+        assert!(o.contains("renamed 2 paths;"), "{o}");
         let (o, _) = ok(&["list", "--no-config", &arch]);
-        assert!(o.starts_with("out/a.txt\t"), "{o}");
+        assert!(o.starts_with("out/\t0\tfolder\nout/a.txt\t"), "{o}");
         // A failed append leaves the archive as it was.
         let before = fs::read(&out).expect("read");
         let (code, _, e) = lysis(&["remove", "--no-config", &arch, "out/a.txt", "nothing"]);
@@ -1908,7 +1943,7 @@ mod tests {
         assert!(e.contains("isn't in the archive"), "{e}");
         assert_eq!(fs::read(&out).expect("read"), before);
         let (o, _) = ok(&["remove", "--no-config", &arch, "out/"]);
-        assert!(o.contains("removed 1 path;"), "{o}");
+        assert!(o.contains("removed 2 paths;"), "{o}");
         // --as wants OLD=NEW.
         for bad in ["x", "=y", "x="] {
             let (code, _, e) = lysis(&["extract", "--no-config", &arch, "--as", bad]);
@@ -2146,7 +2181,9 @@ mod tests {
         let (code, _, err) = lysis(&["extract", &p(&out), "-C", &p(d.path()), "nope"]);
         assert_eq!(code, FAILED);
         assert!(err.contains("isn't in the archive"), "{err}");
-        let (code, _, err) = lysis(&["list", "--max-manifest", "1KiB", &p(&out)]);
+        // Every folder now carries its metadata, and on Windows its
+        // descriptor, so the cap leaves room for those.
+        let (code, _, err) = lysis(&["list", "--max-manifest", "64KiB", &p(&out)]);
         assert_eq!(code, 0, "{err}");
         fs::write(&bad, b"not an archive").expect("write");
         let (code, _, _) = lysis(&["list", &p(&bad)]);
@@ -2462,7 +2499,7 @@ mod tests {
     }
 
     #[test]
-    fn empty_folders_in_process() {
+    fn folders_in_process() {
         let d = tempfile::tempdir().expect("d");
         fs::create_dir_all(d.path().join("only/a")).expect("a");
         fs::create_dir_all(d.path().join("only/z")).expect("z");
@@ -2483,7 +2520,7 @@ mod tests {
             &arch,
             "only",
         ]));
-        assert!(o.contains("0 files, 2 empty folders"), "{o}");
+        assert!(o.contains("0 files, 3 folders"), "{o}");
         fs::write(d.path().join("only/m.txt"), b"m").expect("m");
         fs::write(d.path().join("top.txt"), b"t").expect("top");
         let (o, _) = ok(&fast(&[
@@ -2495,14 +2532,17 @@ mod tests {
             "only",
             "top.txt",
         ]));
-        assert!(o.contains("2 files, 2 empty folders"), "{o}");
+        assert!(o.contains("2 files, 3 folders"), "{o}");
         // Folders listed in order among the files, before and after them.
         let (o, _) = ok(&["list", "--no-config", &arch]);
         let names: Vec<&str> = o
             .lines()
             .map(|l| l.split('\t').next().unwrap_or(""))
             .collect();
-        assert_eq!(names, ["only/a/", "only/m.txt", "only/z/", "top.txt"]);
+        assert_eq!(
+            names,
+            ["only/", "only/a/", "only/m.txt", "only/z/", "top.txt"]
+        );
         // A path at the top has no folder to keep.
         let (o, _) = ok(&["remove", "--no-config", "--keep-folder", &arch, "top.txt"]);
         assert!(o.contains("removed 1 path;"), "{o}");
@@ -2515,10 +2555,11 @@ mod tests {
             "only/a",
             "only/z/",
         ]);
-        assert!(o.contains("removed 3 paths, 1 empty folder;"), "{o}");
+        // "only" keeps the entry it has.
+        assert!(o.contains("removed 3 paths;"), "{o}");
         let out = d.path().join("restored");
         let (o, _) = ok(&["extract", "--no-config", &arch, "-C", &p(&out)]);
-        assert!(o.contains("extracted 0 files, 1 empty folder,"), "{o}");
+        assert!(o.contains("extracted 0 files, 1 folder,"), "{o}");
         assert!(out.join("only").is_dir());
         // A root with nothing in it and no name of its own: nothing to do.
         let empty = d.path().join("empty");

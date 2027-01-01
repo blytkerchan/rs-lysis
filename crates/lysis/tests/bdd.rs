@@ -54,6 +54,8 @@ struct LibWorld {
     password: Option<String>,
     /// The master key the reader opens the archive with, and its label.
     master_key: Option<(String, Option<String>)>,
+    /// A folder tree on disk, and the root to collect in it.
+    disk: Option<(tempfile::TempDir, String)>,
 }
 
 /// The state of the password slot and sealed record scenarios.
@@ -3930,9 +3932,23 @@ fn history_entry(world: &mut LibWorld, n: usize, how: String, path: String) {
         "adds" => &d.added,
         "replaces" => &d.replaced,
         "removes" => &d.removed,
+        "doesn't" => {
+            assert!(
+                !d.added.contains(&path)
+                    && !d.replaced.contains(&path)
+                    && !d.removed.contains(&path),
+                "{d:?}"
+            );
+            return;
+        }
         other => panic!("no such change: {other}"),
     };
     assert!(list.contains(&path), "{d:?}");
+}
+
+#[then(expr = "append {int} of the history doesn't mention {string}")]
+fn history_no_entry(world: &mut LibWorld, n: usize, path: String) {
+    history_entry(world, n, "doesn't".into(), path);
 }
 
 /// The paths of "a", "b" and "c": quoted and joined by commas or "and".
@@ -4057,28 +4073,100 @@ fn also_lists_link(world: &mut LibWorld, path: String, target: String) {
     });
 }
 
-#[then(expr = "the archive lists the empty folder {string}")]
-fn lists_folder(world: &mut LibWorld, path: String) {
-    let r = container(world);
-    let got: Vec<&str> = r
+/// The paths of the folders the archive lists.
+fn folder_paths(world: &mut LibWorld) -> Vec<String> {
+    container(world)
         .manifest()
-        .empty_folders
+        .folders
         .iter()
         .flatten()
-        .map(|f| f.path.as_str())
-        .collect();
-    assert_eq!(got, [path.as_str()]);
+        .map(|f| f.path.clone())
+        .collect()
+}
+
+#[then(expr = "the archive lists the folder {string}")]
+fn lists_folder(world: &mut LibWorld, path: String) {
+    assert_eq!(folder_paths(world), [path]);
+}
+
+#[then(expr = "the archive lists the folders {string} and {string}")]
+fn lists_folders(world: &mut LibWorld, a: String, b: String) {
+    assert_eq!(folder_paths(world), [a, b]);
 }
 
 #[then("the archive lists no empty folders")]
 fn lists_no_folders(world: &mut LibWorld) {
-    assert_eq!(container(world).manifest().empty_folders, None);
+    assert_eq!(container(world).manifest().folders, None);
+}
+
+#[cfg(unix)]
+#[given(expr = "a folder on disk holding {string}, whose folder {string} has the mode 0o{int}")]
+fn disk_folder_with_mode(world: &mut LibWorld, file: String, folder: String, mode: String) {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().expect("dir");
+    let at = dir.path().join(&file);
+    std::fs::create_dir_all(at.parent().expect("a folder")).expect("folders");
+    std::fs::write(&at, "data").expect("write");
+    let mode = u32::from_str_radix(&mode, 8).expect("octal");
+    std::fs::set_permissions(
+        dir.path().join(&folder),
+        std::fs::Permissions::from_mode(mode),
+    )
+    .expect("chmod");
+    world.disk = Some((dir, folder));
+}
+
+/// Without Unix modes, the step makes the folder and leaves its mode.
+#[cfg(not(unix))]
+#[given(expr = "a folder on disk holding {string}, whose folder {string} has the mode 0o{int}")]
+fn disk_folder_with_mode(world: &mut LibWorld, file: String, folder: String, _mode: String) {
+    let dir = tempfile::tempdir().expect("dir");
+    let at = dir.path().join(&file);
+    std::fs::create_dir_all(at.parent().expect("a folder")).expect("folders");
+    std::fs::write(&at, "data").expect("write");
+    world.disk = Some((dir, folder));
+}
+
+#[when("I collect and archive it")]
+fn collect_and_archive(world: &mut LibWorld) {
+    let (dir, root) = world.disk.as_ref().expect("a folder on disk");
+    let found = lysis::files::collect_in(dir.path(), &[root.into()]).expect("collect");
+    let mut w = ArchiveWriter::create(Cursor::new(Vec::new()), Options::default()).expect("create");
+    for f in &found.files {
+        w.add_file(&f.archive_path, &f.path, f.meta.clone())
+            .expect("file");
+    }
+    for f in &found.folders {
+        w.add_folder(&f.archive_path, f.meta.clone())
+            .expect("folder");
+    }
+    let (cur, _) = w.finish().expect("finish");
+    world.archive = cur.into_inner();
+}
+
+#[then(expr = "the folder {string} is listed with the mode 0o{int}")]
+fn lists_folder_mode(world: &mut LibWorld, path: String, mode: String) {
+    let m = container(world);
+    let f = m
+        .manifest()
+        .folders
+        .iter()
+        .flatten()
+        .find(|f| f.path == path)
+        .cloned()
+        .expect("listed");
+    let want = if cfg!(unix) {
+        Some(u32::from_str_radix(&mode, 8).expect("octal"))
+    } else {
+        None
+    };
+    assert_eq!(f.mode, want);
 }
 
 #[when(expr = "the newest manifest also lists the empty folder {string}")]
 fn also_lists_folder(world: &mut LibWorld, path: String) {
     rewrite_newest(world, |m| {
-        let v = m.empty_folders.get_or_insert_with(Vec::new);
+        let v = m.folders.get_or_insert_with(Vec::new);
         v.push(FolderEntry {
             meta: None,
             path,
@@ -4092,7 +4180,7 @@ fn also_lists_folder(world: &mut LibWorld, path: String) {
 #[when(expr = "the newest manifest also lists the empty folders {string} and then {string}")]
 fn also_lists_folders(world: &mut LibWorld, a: String, b: String) {
     rewrite_newest(world, |m| {
-        m.empty_folders
+        m.folders
             .get_or_insert_with(Vec::new)
             .extend([a, b].map(|path| FolderEntry {
                 meta: None,
@@ -4426,7 +4514,7 @@ fn listed(
     if let Some(f) = m.files.iter().find(|f| f.path == path) {
         return (f.modified, f.mode, f.meta.clone());
     }
-    if let Some(f) = m.empty_folders.iter().flatten().find(|f| f.path == path) {
+    if let Some(f) = m.folders.iter().flatten().find(|f| f.path == path) {
         return (f.modified, f.mode, f.meta.clone());
     }
     let l = m

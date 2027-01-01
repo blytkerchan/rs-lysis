@@ -461,9 +461,9 @@ fn id_of(
 }
 
 /// Set `want` on the open `file`: its owner first, as a change of owner
-/// clears the set-id bits, then its mode, its extended attributes, its
-/// times, and last its Windows attributes, as read-only would stop the
-/// rest. An owner that can't be set goes in `tally`, and the rest is
+/// clears the set-id bits and file capabilities, then its extended
+/// attributes, its mode, its times, and last its Windows attributes, as
+/// read-only would stop the rest. An owner that can't be set goes in `tally`, and the rest is
 /// still set. The security descriptor isn't set here: see
 /// [`apply_security`].
 ///
@@ -475,6 +475,9 @@ pub(crate) fn apply(file: &fs::File, want: &Wanted, tally: &mut Tally) -> Result
     {
         tally.unset(e.to_string());
     }
+    // Before the mode, which may take away the write access setting an
+    // attribute needs; no attribute is cleared by a change of mode.
+    set_xattrs(file, want, tally)?;
     if let Some(m) = want.mode {
         let kept = setid_kept(m, want.setid_for, owner_of(file)?);
         if kept != m {
@@ -482,7 +485,6 @@ pub(crate) fn apply(file: &fs::File, want: &Wanted, tally: &mut Tally) -> Result
         }
         set_mode(file, kept)?;
     }
-    set_xattrs(file, want, tally)?;
     if let Some(times) = file_times(want) {
         file.set_times(times)?;
     }
@@ -543,7 +545,14 @@ fn set_xattrs(file: &fs::File, want: &Wanted, tally: &mut Tally) -> Result<()> {
 /// can't stop the extract or leave temp files behind. What Windows
 /// refuses goes in `tally`.
 pub(crate) fn apply_security(file: &fs::File, sd: &[u8], tally: &mut Tally) {
-    count_security(set_win_security(file, sd), tally);
+    count_security(set_win_security(file, sd, false), tally);
+}
+
+/// [`apply_security`] for a folder with entries in it: the descriptor is
+/// set exactly as recorded, and nothing spreads to what it holds, whose
+/// own recorded descriptors stay theirs.
+pub(crate) fn apply_folder_security(dir: &fs::File, sd: &[u8], tally: &mut Tally) {
+    count_security(set_win_security(dir, sd, true), tally);
 }
 
 /// Count in `tally` what of a security descriptor went unset.
@@ -559,13 +568,25 @@ fn count_security(result: std::io::Result<Option<std::io::Error>>, tally: &mut T
 }
 
 #[cfg(windows)]
-fn set_win_security(file: &fs::File, sd: &[u8]) -> std::io::Result<Option<std::io::Error>> {
-    lysis_winacl::set_security(file, sd)
+fn set_win_security(
+    file: &fs::File,
+    sd: &[u8],
+    exactly: bool,
+) -> std::io::Result<Option<std::io::Error>> {
+    if exactly {
+        lysis_winacl::set_security_exactly(file, sd)
+    } else {
+        lysis_winacl::set_security(file, sd)
+    }
 }
 
 /// Only Windows has security descriptors to set.
 #[cfg(not(windows))]
-const fn set_win_security(_file: &fs::File, _sd: &[u8]) -> std::io::Result<Option<std::io::Error>> {
+const fn set_win_security(
+    _file: &fs::File,
+    _sd: &[u8],
+    _exactly: bool,
+) -> std::io::Result<Option<std::io::Error>> {
     Ok(None)
 }
 
