@@ -7,8 +7,8 @@ Feature: Compressed manifests
   writer's manifest-zstd-level (19 by default), and an encrypted archive
   seals that frame. The reader decodes it within max-manifest: each
   manifest, and the whole chain's manifests together, may decode to no
-  more than max-manifest, and the frame may use no larger a window than
-  max-manifest needs. Anything after the frame is refused.
+  more than max-manifest. The frame must say how much it holds and take no
+  more room than zstd needs for that, and anything after it is refused.
 
   Scenario: A manifest is stored as a zstd frame smaller than its DER
     Given an archive holding 200 files named like "photos/2026/IMG_0001.jpg"

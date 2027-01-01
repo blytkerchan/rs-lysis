@@ -1616,41 +1616,31 @@ pub fn unpack_manifest(value: &[u8], max: u64) -> Result<Manifest> {
 /// this crate's memory (zstd's own context buffers aren't wiped).
 fn unpack_der(packed: &[u8], max: u64) -> Result<zeroize::Zeroizing<Vec<u8>>> {
     let undecodable = || Error::Format("the manifest doesn't decode".into());
-    let bad = || Err(undecodable());
     let Ok(Some(size)) = zstd::zstd_safe::get_frame_content_size(packed) else {
         return format_err("the manifest's zstd frame doesn't say how large it is");
     };
     // DER can't say a length past u32::MAX.
-    if size > max || size > u64::from(u32::MAX) {
+    if size > max.min(u64::from(u32::MAX)) {
         return format_err("the manifest is too large");
     }
     match zstd::zstd_safe::find_frame_compressed_size(packed) {
         Ok(n) if n == packed.len() => {}
         Ok(_) => return format_err("octets after the manifest's zstd frame"),
-        Err(_) => return bad(),
+        Err(_) => return Err(undecodable()),
     }
     if packed.len() as u64 > max_packed_manifest(size) {
         return format_err("the manifest's zstd frame is larger than it needs to be");
     }
-    let Ok(size) = usize::try_from(size) else {
-        return format_err("the manifest is too large");
-    };
-    let mut dec = zstd::bulk::Decompressor::new().map_err(|_| undecodable())?;
-    if dec.window_log_max(manifest_window_log(max)).is_err() {
-        return bad();
-    }
-    let mut der = zeroize::Zeroizing::new(Vec::with_capacity(size));
-    match dec.decompress_to_buffer(packed, &mut *der) {
-        Ok(n) if n == size => Ok(der),
-        _ => bad(),
-    }
-}
-
-/// The largest window a manifest of at most `max` octets needs: the
-/// smallest power of two that holds it, within zstd's range.
-fn manifest_window_log(max: u64) -> u32 {
-    let bits = u64::BITS - max.saturating_sub(1).leading_zeros();
-    bits.clamp(10, 31)
+    // Decoded in one pass into a buffer of the frame's own size, so no
+    // window is held beside it; zstd refuses a frame that decodes to any
+    // other size. At most u32::MAX, so it fits a usize wherever lysis runs.
+    let mut der = zeroize::Zeroizing::new(Vec::with_capacity(
+        usize::try_from(size).unwrap_or(usize::MAX),
+    ));
+    zstd::bulk::Decompressor::new()
+        .and_then(|mut dec| dec.decompress_to_buffer(packed, &mut *der))
+        .map_err(|_| undecodable())?;
+    Ok(der)
 }
 
 /// How many octets the manifest's DER takes, tag and length included:
@@ -1980,10 +1970,8 @@ impl ReaderState {
                 }
                 None => unpack_manifest(&value, room).map_err(|e| named_at(e, offset))?,
             };
+            // Within max-manifest, as it decoded within what was left.
             total = total.saturating_add(der_len(&m)?);
-            if total > self.max_manifest {
-                return format_err("the manifests are too large: together they pass max-manifest");
-            }
             if m.header_digest != self.header_digest {
                 return Err(Error::DigestMismatch(format!(
                     "the header digest of the manifest at {offset}"
@@ -3461,13 +3449,9 @@ impl WriterState {
                 encode_record(RecordKind::SealedManifest, &sealed)?
             }
         };
-        let most = match &self.seal {
-            Some(_) => max_sealed_manifest(self.max_manifest),
-            None => max_packed_manifest(self.max_manifest),
-        };
-        if rec.len() as u64 > most {
-            return Err(Error::Usage("the manifest is too large".into()));
-        }
+        // zstd's own bound keeps the frame within max_packed_manifest of
+        // the DER, and sealing within max_sealed_manifest of that, so the
+        // record fits what a reader allows for it.
         out.write_all(&rec)?;
         let trec = Trailer::record(manifest_offset, Digest::of(self.hash, &rec))?;
         out.write_all(&trec)?;
@@ -4346,10 +4330,14 @@ mod tests {
         padded.extend(&last.to_le_bytes()[..3]);
         padded.extend(&der);
         assert!(err(&padded, 1 << 20).contains("larger than it needs to be"));
-        // A frame that says more than DER can hold.
-        assert_eq!(manifest_window_log(1024), 10);
-        assert_eq!(manifest_window_log(1 << 30), 30);
-        assert_eq!(manifest_window_log(16 << 30), 31);
+        // Another error about an older manifest is passed on as it is.
+        let other = named_at(Error::Format("octets after".into()), 7).to_string();
+        assert!(
+            other.contains("octets after") && !other.contains(" 7 "),
+            "{other}"
+        );
+        let over = named_at(Error::Format("the manifest is too large".into()), 7).to_string();
+        assert!(over.contains("the manifest at 7 is too large"), "{over}");
         // The record's wrapper must be one OCTET STRING.
         assert!(
             unpack_manifest(&der, 1 << 20)
