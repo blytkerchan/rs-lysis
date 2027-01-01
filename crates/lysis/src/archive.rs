@@ -747,10 +747,11 @@ trait Sink {
     fn add_file(&mut self, f: FileEntry) -> Result<()>;
     /// The first link group number this run may give: one more than any
     /// the archive uses.
-    fn next_link_group(&self) -> u64;
-    /// The link group of the file at `path`, with every path in it, when
-    /// the archive as it stands has one.
-    fn link_group_at(&self, path: &str) -> Option<(u64, Vec<String>)>;
+    fn next_link_group(&self) -> Result<u64>;
+    /// The link group of the file at `path`, when it has one.
+    fn link_group_of(&self, path: &str) -> Option<u64>;
+    /// Every link group the archive holds, with its paths, sorted.
+    fn link_groups(&self) -> BTreeMap<u64, Vec<String>>;
     fn set_chunking(&mut self, p: ChunkingParams);
     fn entries(&self) -> u64;
     /// The keyed digester of an encrypted archive; `None` for a plain one.
@@ -770,11 +771,14 @@ impl<W: Read + Write + Seek> Sink for ContainerWriter<W> {
     fn keyed(&self) -> Option<Digester> {
         self.is_encrypted().then(|| self.digester())
     }
-    fn next_link_group(&self) -> u64 {
+    fn next_link_group(&self) -> Result<u64> {
         Self::next_link_group(self)
     }
-    fn link_group_at(&self, path: &str) -> Option<(u64, Vec<String>)> {
-        Self::link_group_at(self, path)
+    fn link_group_of(&self, path: &str) -> Option<u64> {
+        Self::link_group_of(self, path)
+    }
+    fn link_groups(&self) -> BTreeMap<u64, Vec<String>> {
+        Self::link_groups(self)
     }
     fn gear(&self) -> Result<chunk::Gear> {
         Self::gear(self)
@@ -840,15 +844,19 @@ struct WriterCore {
     /// The gear tables streams are cut with: the epoch's own in an
     /// encrypted archive.
     gear: chunk::Gear,
-    /// For each hard link key collect gave, the link group it became and
-    /// the content of its first name.
-    groups: BTreeMap<u64, (u64, Digest)>,
+    /// For each hard link key collect gave, the entry of its first name,
+    /// with the link group it became: every later name is that entry,
+    /// under its own path.
+    groups: BTreeMap<u64, FileEntry>,
     /// The next link group number to give, once one is.
     next_group: Option<u64>,
     /// For each hard link key, every path collect found for it, sorted:
     /// a group the archive already holds with just these paths keeps its
     /// number.
     link_names: BTreeMap<u64, Vec<String>>,
+    /// The archive's own link groups and their paths, read once, when a
+    /// new group first needs them.
+    archive_groups: Option<BTreeMap<u64, Vec<String>>>,
 }
 
 impl std::fmt::Debug for WriterCore {
@@ -1268,6 +1276,7 @@ impl WriterCore {
             groups: BTreeMap::new(),
             next_group: None,
             link_names: BTreeMap::new(),
+            archive_groups: None,
         }
     }
 
@@ -1281,42 +1290,29 @@ impl WriterCore {
         crate::container::check_path(path).map_err(|e| Error::Usage(e.to_string()))?;
         let meta = self.opts.record.keep(meta);
         let (modified, rest) = recorded(path, &meta, &self.opts, &mut self.report)?;
-        let key = meta.hard_link.filter(|_| self.opts.hard_links);
-        // A later name of a file already added is that file: its content
-        // is the first name's, and the file isn't read again.
-        if let Some((group, digest)) = key.and_then(|k| self.groups.get(&k)).cloned() {
-            sink.add_file(FileEntry {
-                path: path.into(),
-                content: digest,
-                modified,
-                mode: meta.mode,
-                meta: rest,
-                link_group: Some(group),
-            })?;
-            self.report.files.push(FileReport {
-                path: path.into(),
-                size: 0,
-                outcome: Outcome::HardLink,
-            });
-            return Ok(());
-        }
+        let mut key = meta.hard_link.filter(|_| self.opts.hard_links);
         let (digest, size) = hash_reader(&self.digester, &mut open()?)?;
-        let link_group = key.map(|k| {
-            // The same names as a group the archive holds: that group, kept.
-            let kept = sink
-                .link_group_at(path)
-                .filter(|(_, names)| self.link_names.get(&k) == Some(names))
-                .map(|(g, _)| g);
-            let group = kept.unwrap_or_else(|| {
-                let next = *self
-                    .next_group
-                    .get_or_insert_with(|| sink.next_link_group());
-                self.next_group = Some(next + 1);
-                next
-            });
-            self.groups.insert(k, (group, digest.clone()));
-            group
-        });
+        // A later name of a file already added is that file: the first
+        // name's entry, time and metadata too, as the names of one file
+        // share them, even if they moved while collect read the names
+        // apart. It is read only to check it is still that file; one that
+        // isn't is added as a plain file.
+        if let Some(first) = key.and_then(|k| self.groups.get(&k)) {
+            if first.content == digest {
+                sink.add_file(FileEntry {
+                    path: path.into(),
+                    ..first.clone()
+                })?;
+                self.report.files.push(FileReport {
+                    path: path.into(),
+                    size: 0,
+                    outcome: Outcome::HardLink,
+                });
+                return Ok(());
+            }
+            key = None;
+        }
+        let link_group = key.map(|k| self.group_for(sink, k, path)).transpose()?;
         let outcome = if sink.has_content(&digest) {
             sink.check_reuse(&digest, true)?;
             Outcome::Found
@@ -1346,20 +1342,48 @@ impl WriterCore {
                 cuts => self.write_content(sink, path, &digest, size, open, cuts)?,
             }
         };
-        sink.add_file(FileEntry {
+        let entry = FileEntry {
             path: path.into(),
             content: digest,
             modified,
             mode: meta.mode,
             meta: rest,
             link_group,
-        })?;
+        };
+        sink.add_file(entry.clone())?;
+        // Only once it is in the archive may later names be this file.
+        if let Some(k) = key {
+            self.groups.insert(k, entry);
+        }
         self.report.files.push(FileReport {
             path: path.into(),
             size,
             outcome,
         });
         Ok(())
+    }
+
+    /// The link group for the first name, `path`, of hard link key `k`:
+    /// the archive's group when it holds the same names as collect found,
+    /// else a new number.
+    fn group_for(&mut self, sink: &mut dyn Sink, k: u64, path: &str) -> Result<u64> {
+        let groups = self
+            .archive_groups
+            .get_or_insert_with(|| sink.link_groups());
+        let kept = sink.link_group_of(path).filter(|g| {
+            groups
+                .get(g)
+                .is_some_and(|names| self.link_names.get(&k) == Some(names))
+        });
+        if let Some(g) = kept {
+            return Ok(g);
+        }
+        let next = match self.next_group {
+            Some(n) => n,
+            None => sink.next_link_group()?,
+        };
+        self.next_group = Some(crate::container::next_group_after(Some(next))?);
+        Ok(next)
     }
 
     /// Why a reused blob won't be read back when the archive is finished:
@@ -2896,6 +2920,53 @@ mod tests {
     }
 
     #[test]
+    fn a_later_name_is_its_first_names_file_or_a_plain_file() {
+        let when = |s| Some(UNIX_EPOCH + Duration::from_secs(s));
+        let meta = |key, secs, mode| FileMeta {
+            hard_link: Some(key),
+            modified: when(secs),
+            mode: Some(mode),
+            ..FileMeta::default()
+        };
+        let mut w =
+            ArchiveWriter::create(Cursor::new(Vec::new()), Options::default()).expect("create");
+        w.add_reader("a", &mut &b"one"[..], meta(1, 10, 0o644))
+            .expect("a");
+        // Changed while collect read the names apart: the first's.
+        w.add_reader("b", &mut &b"one"[..], meta(1, 20, 0o600))
+            .expect("b");
+        // Other bytes under the same key aren't that file.
+        w.add_reader("c", &mut &b"two"[..], meta(1, 30, 0o600))
+            .expect("c");
+        let (out, report) = w.finish().expect("finish");
+        let outcomes: Vec<_> = report.files.iter().map(|f| f.outcome.clone()).collect();
+        assert_eq!(outcomes[1], Outcome::HardLink);
+        let r = crate::container::ContainerReader::open(out).expect("open");
+        let files = &r.manifest().files;
+        assert_eq!(files[0].link_group, Some(1));
+        assert_eq!(
+            FileEntry {
+                path: "a".into(),
+                ..files[1].clone()
+            },
+            files[0]
+        );
+        assert_eq!(files[2].link_group, None);
+        assert_eq!(files[2].mode, Some(0o600));
+    }
+
+    #[test]
+    fn link_group_numbers_run_out_with_an_error() {
+        assert_eq!(crate::container::next_group_after(None).expect("one"), 1);
+        assert_eq!(
+            crate::container::next_group_after(Some(7)).expect("eight"),
+            8
+        );
+        let e = crate::container::next_group_after(Some(u64::MAX)).expect_err("none left");
+        assert!(e.to_string().contains("every link group number"), "{e}");
+    }
+
+    #[test]
     fn a_buffer_that_cant_be_had_is_refused_not_an_abort() {
         assert_eq!(buffer(16, "a test").expect("small").capacity(), 16);
         let e = buffer(u64::MAX, "a test").expect_err("huge");
@@ -3042,11 +3113,14 @@ mod tests {
         fn has_content(&self, d: &Digest) -> bool {
             self.cw.has_content(d)
         }
-        fn next_link_group(&self) -> u64 {
+        fn next_link_group(&self) -> Result<u64> {
             self.cw.next_link_group()
         }
-        fn link_group_at(&self, path: &str) -> Option<(u64, Vec<String>)> {
-            self.cw.link_group_at(path)
+        fn link_group_of(&self, path: &str) -> Option<u64> {
+            self.cw.link_group_of(path)
+        }
+        fn link_groups(&self) -> BTreeMap<u64, Vec<String>> {
+            self.cw.link_groups()
         }
         fn keyed(&self) -> Option<Digester> {
             None
