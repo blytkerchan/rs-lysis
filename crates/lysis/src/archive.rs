@@ -19,8 +19,8 @@ use crate::crypt::Decryption;
 pub use crate::crypt::Encryption;
 use crate::error::{Error, Result, format_err};
 use crate::format::{
-    ArchiveHeader, ChunkingParams, Codec, CodecInfo, Content, Digest, FileEntry, FolderEntry,
-    LinkEntry, Manifest, PrepStep, StepId, TransformUse, VERSION_V1,
+    ArchiveHeader, ChunkingParams, Codec, CodecInfo, Content, Digest, EntryMetadata, FileEntry,
+    FolderEntry, LinkEntry, Manifest, PrepStep, Principal, StepId, Time, TransformUse, VERSION_V1,
 };
 use crate::hash::{Digester, HashAlgorithm, Hasher};
 use crate::limits::{self, ReaderLimits};
@@ -62,6 +62,9 @@ pub struct Options {
     /// manifest are then sealed, and content digests are keyed. `None`
     /// writes a plain archive.
     pub encryption: Option<Encryption>,
+    /// Which of each entry's times, owners, mode and Windows attributes
+    /// are recorded: `record-metadata`.
+    pub record: Record,
 }
 
 impl Default for Options {
@@ -77,6 +80,7 @@ impl Default for Options {
             max_link_hops: limits::MAX_LINK_HOPS.default,
             chunking: None,
             encryption: None,
+            record: Record::default(),
         }
     }
 }
@@ -142,13 +146,163 @@ fn temp_file(dir: Option<&Path>) -> io::Result<File> {
     }
 }
 
-/// A file's modification time and permission bits, recorded when given.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+/// What is recorded about a file, an empty folder or a link, when given:
+/// its times, its mode, its owner and group, and Windows' attributes.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct FileMeta {
     /// Modification time.
     pub modified: Option<std::time::SystemTime>,
-    /// POSIX permission bits.
+    /// The POSIX mode's low 12 bits: permissions, set-id and sticky.
     pub mode: Option<u32>,
+    /// Last access time.
+    pub accessed: Option<std::time::SystemTime>,
+    /// Creation (birth) time.
+    pub created: Option<std::time::SystemTime>,
+    /// Last status change time.
+    pub changed: Option<std::time::SystemTime>,
+    /// The owner: its id, its name, or both.
+    pub owner: Option<Principal>,
+    /// The group: its id, its name, or both.
+    pub group: Option<Principal>,
+    /// Windows' file attributes that a program can set.
+    pub win_attributes: Option<u32>,
+}
+
+/// The longest owner or group name recorded, in octets.
+pub const MAX_PRINCIPAL_NAME: usize = 256;
+
+/// `meta`'s modification time and the rest of it, as an entry at `path`
+/// records them.
+///
+/// # Errors
+/// [`Error::Usage`] when a time is before 1970 or past the year 9999, or a
+/// name is empty or longer than [`MAX_PRINCIPAL_NAME`] octets.
+pub fn recorded(path: &str, meta: &FileMeta) -> Result<(Option<Time>, Option<EntryMetadata>)> {
+    let time = |t: Option<std::time::SystemTime>, what: &str| {
+        t.map(|t| {
+            Time::from_system_time(t)
+                .map_err(|e| Error::Usage(format!("the {what} time of {path:?}: {e}")))
+        })
+        .transpose()
+    };
+    for p in [&meta.owner, &meta.group].into_iter().flatten() {
+        if let Some(why) = crate::container::principal_problem(p) {
+            return Err(Error::Usage(format!("{path:?}: {why}")));
+        }
+    }
+    let rest = EntryMetadata {
+        accessed: time(meta.accessed, "access")?,
+        created: time(meta.created, "creation")?,
+        changed: time(meta.changed, "change")?,
+        owner: meta.owner.clone(),
+        group: meta.group.clone(),
+        win_attributes: meta.win_attributes,
+    };
+    let rest = (rest != EntryMetadata::default()).then_some(rest);
+    Ok((time(meta.modified, "modification")?, rest))
+}
+
+/// Which of an entry's metadata a writer records: `record-metadata`. Each
+/// is on by default.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct Record {
+    /// The modification, access, creation and change times.
+    pub times: bool,
+    /// The owner's and group's ids.
+    pub owner: bool,
+    /// The owner's and group's names.
+    pub names: bool,
+    /// The mode: permission, set-id and sticky bits.
+    pub mode: bool,
+    /// Windows' read-only, hidden, system and archive attributes.
+    pub win_attributes: bool,
+}
+
+/// A way to reach one of [`Record`]'s settings.
+type RecordField = fn(&mut Record) -> &mut bool;
+
+impl Default for Record {
+    fn default() -> Self {
+        Self {
+            times: true,
+            owner: true,
+            names: true,
+            mode: true,
+            win_attributes: true,
+        }
+    }
+}
+
+impl Record {
+    /// Each setting's name, in order, with a way to reach it.
+    const NAMES: [(&'static str, RecordField); 5] = [
+        ("times", |r| &mut r.times),
+        ("owner", |r| &mut r.owner),
+        ("names", |r| &mut r.names),
+        ("mode", |r| &mut r.mode),
+        ("win-attributes", |r| &mut r.win_attributes),
+    ];
+
+    /// The names of what is recorded, in order, as in the config file.
+    #[must_use]
+    pub fn names(self) -> Vec<&'static str> {
+        let mut copy = self;
+        Self::NAMES
+            .iter()
+            .filter(|(_, field)| *field(&mut copy))
+            .map(|(name, _)| *name)
+            .collect()
+    }
+
+    /// `meta` with what isn't recorded taken out.
+    #[must_use]
+    pub fn keep(self, meta: FileMeta) -> FileMeta {
+        let time = |t| if self.times { t } else { None };
+        let principal = |p: Option<Principal>| {
+            p.map(|p| Principal {
+                id: p.id.filter(|_| self.owner),
+                name: p.name.filter(|_| self.names),
+            })
+            .filter(|p| p.id.is_some() || p.name.is_some())
+        };
+        FileMeta {
+            modified: time(meta.modified),
+            mode: meta.mode.filter(|_| self.mode),
+            accessed: time(meta.accessed),
+            created: time(meta.created),
+            changed: time(meta.changed),
+            owner: principal(meta.owner),
+            group: principal(meta.group),
+            win_attributes: meta.win_attributes.filter(|_| self.win_attributes),
+        }
+    }
+}
+
+impl std::str::FromStr for Record {
+    type Err = String;
+
+    /// A list such as `times,mode`: what it names is recorded, nothing
+    /// else. `none` records nothing.
+    fn from_str(s: &str) -> std::result::Result<Self, String> {
+        let mut r = Self {
+            times: false,
+            owner: false,
+            names: false,
+            mode: false,
+            win_attributes: false,
+        };
+        for word in s.split(',').map(str::trim).filter(|w| *w != "none") {
+            let (_, field) = Self::NAMES
+                .iter()
+                .find(|(name, _)| *name == word)
+                .ok_or_else(|| {
+                    format!("{word:?} isn't times, owner, names, mode, win-attributes or none")
+                })?;
+            *field(&mut r) = true;
+        }
+        Ok(r)
+    }
 }
 
 /// What happened to one file added in this run.
@@ -723,7 +877,8 @@ impl<F: Read + Write + Seek> ArchiveWriter<F> {
     /// # Errors
     /// As [`ContainerWriter::add_folder`].
     pub fn add_folder(&mut self, path: &str, meta: FileMeta) -> Result<()> {
-        self.inner.add_folder(folder_entry(path, meta)?)
+        let meta = self.core.opts.record.keep(meta);
+        self.inner.add_folder(folder_entry(path, &meta)?)
     }
 
     /// Add an empty folder only when nothing the archive lists is at or
@@ -732,7 +887,8 @@ impl<F: Read + Write + Seek> ArchiveWriter<F> {
     /// # Errors
     /// As [`ContainerWriter::keep_folder`].
     pub fn keep_folder(&mut self, path: &str, meta: FileMeta) -> Result<bool> {
-        self.inner.keep_folder(folder_entry(path, meta)?)
+        let meta = self.core.opts.record.keep(meta);
+        self.inner.keep_folder(folder_entry(path, &meta)?)
     }
 
     /// Whether `path` is an empty folder in the archive as this writer has
@@ -749,11 +905,13 @@ impl<F: Read + Write + Seek> ArchiveWriter<F> {
     /// As [`ContainerWriter::add_link`], and when the time can't be
     /// recorded.
     pub fn add_link(&mut self, path: &str, target: &str, meta: FileMeta) -> Result<()> {
-        let folder = folder_entry(path, meta)?;
+        let meta = self.core.opts.record.keep(meta);
+        let (modified, meta) = recorded(path, &meta)?;
         self.inner.add_link(LinkEntry {
-            path: folder.path,
+            path: path.to_owned(),
             target: target.to_owned(),
-            modified: folder.modified,
+            modified,
+            meta,
         })
     }
 
@@ -863,13 +1021,8 @@ impl WriterCore {
         meta: FileMeta,
     ) -> Result<()> {
         crate::container::check_path(path).map_err(|e| Error::Usage(e.to_string()))?;
-        let modified = meta
-            .modified
-            .map(|t| {
-                GeneralizedTime::from_system_time(t)
-                    .map_err(|e| Error::Usage(format!("the modification time of {path:?}: {e}")))
-            })
-            .transpose()?;
+        let meta = self.opts.record.keep(meta);
+        let (modified, rest) = recorded(path, &meta)?;
         let (digest, size) = hash_reader(&self.digester, &mut open()?)?;
         let outcome = if sink.has_content(&digest) {
             sink.check_reuse(&digest, true)?;
@@ -905,6 +1058,7 @@ impl WriterCore {
             content: digest,
             modified,
             mode: meta.mode,
+            meta: rest,
         })?;
         self.report.files.push(FileReport {
             path: path.into(),
@@ -2374,17 +2528,13 @@ impl Write for Tee<'_> {
 }
 
 /// The entry for an empty folder at `path`.
-fn folder_entry(path: &str, meta: FileMeta) -> Result<FolderEntry> {
+fn folder_entry(path: &str, meta: &FileMeta) -> Result<FolderEntry> {
+    let (modified, rest) = recorded(path, meta)?;
     Ok(FolderEntry {
         path: path.to_owned(),
-        modified: meta
-            .modified
-            .map(|t| {
-                GeneralizedTime::from_system_time(t)
-                    .map_err(|e| Error::Usage(format!("the modification time of {path:?}: {e}")))
-            })
-            .transpose()?,
+        modified,
         mode: meta.mode,
+        meta: rest,
     })
 }
 
@@ -2863,6 +3013,7 @@ mod tests {
         let meta = FileMeta {
             modified: Some(UNIX_EPOCH + Duration::from_secs(1_700_000_000)),
             mode: Some(0o640),
+            ..FileMeta::default()
         };
         w.add_file("a.txt", &path, meta).expect("add");
         w.add_reader("empty", &mut io::empty(), FileMeta::default())
@@ -2898,6 +3049,7 @@ mod tests {
         let before_1970 = FileMeta {
             modified: Some(UNIX_EPOCH - Duration::from_secs(1)),
             mode: None,
+            ..FileMeta::default()
         };
         let err = w
             .add_reader("x", &mut &b"x"[..], before_1970)
@@ -3104,6 +3256,7 @@ mod tests {
         let d = content.original_digest.clone();
         cw.add_content(content).expect("content");
         cw.add_file(FileEntry {
+            meta: None,
             path: path.into(),
             content: d,
             modified: None,

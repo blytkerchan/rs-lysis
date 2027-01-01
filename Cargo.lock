@@ -1239,6 +1239,7 @@ dependencies = [
  "liblzma",
  "liblzma-sys",
  "lysis-der",
+ "lysis-winacl",
  "proptest",
  "rustix",
  "serde_json",

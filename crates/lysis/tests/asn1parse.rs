@@ -55,6 +55,7 @@ fn sample(hash: HashAlgorithm) -> Vec<u8> {
         })
         .expect("content");
         w.add_file(FileEntry {
+            meta: None,
             path: path.into(),
             content: key,
             modified: None,

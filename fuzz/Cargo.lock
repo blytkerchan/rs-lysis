@@ -508,6 +508,7 @@ dependencies = [
  "liblzma",
  "liblzma-sys",
  "lysis-der",
+ "lysis-winacl",
  "rustix",
  "sha2",
  "sha3",
@@ -600,6 +601,13 @@ dependencies = [
  "slh-dsa",
  "spki",
  "x509-cert",
+]
+
+[[package]]
+name = "lysis-winacl"
+version = "0.0.0"
+dependencies = [
+ "windows-sys 0.101.0",
 ]
 
 [[package]]

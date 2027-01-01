@@ -13,8 +13,8 @@ use crate::crypt::{
 };
 use crate::error::{Error, Result, format_err};
 use crate::format::{
-    ArchiveHeader, BlobLocation, Codec, CodecInfo, Content, Digest, FileEntry, FolderEntry,
-    ID_LYSIS_ARCHIVE, LinkEntry, Manifest, RecordKind, StepId, Trailer, TransformUse,
+    ArchiveHeader, BlobLocation, Codec, CodecInfo, Content, Digest, EntryMetadata, FileEntry,
+    FolderEntry, ID_LYSIS_ARCHIVE, LinkEntry, Manifest, RecordKind, StepId, Trailer, TransformUse,
     encode_length, encode_record, wrap_record,
 };
 use crate::hash::Digester;
@@ -428,6 +428,7 @@ fn check_manifest(
     for f in &m.files {
         check_path(&f.path)?;
         check_content_digest(&f.content, keyed, "a file entry")?;
+        check_meta(&f.path, f.mode, f.meta.as_ref())?;
     }
     if let Some(folders) = &m.empty_folders {
         if folders.is_empty() {
@@ -440,6 +441,7 @@ fn check_manifest(
         }
         for f in folders {
             check_path(&f.path)?;
+            check_meta(&f.path, f.mode, f.meta.as_ref())?;
         }
     }
     if let Some(links) = &m.links {
@@ -454,6 +456,7 @@ fn check_manifest(
         for l in links {
             check_path(&l.path)?;
             crate::links::check_target(&l.target)?;
+            check_meta(&l.path, None, l.meta.as_ref())?;
         }
     }
     if let Some(removed) = &m.removed {
@@ -558,6 +561,63 @@ fn tree_at<T>(files: &BTreeMap<String, T>, path: &str) -> Vec<String> {
                 .map(|(k, _)| k.clone()),
         )
         .collect()
+}
+
+/// Refuse the mode and metadata of the entry at `path` when the writer
+/// couldn't have written them: a mode past 12 bits, metadata with nothing
+/// in it, Windows attributes a program can't set, or a bad owner or group
+/// name.
+fn check_meta(path: &str, mode: Option<u32>, meta: Option<&EntryMetadata>) -> Result<()> {
+    if mode.is_some_and(|m| m > 0o7777) {
+        return format_err(format!("the mode of {path:?} has more than 12 bits"));
+    }
+    let Some(meta) = meta else {
+        return Ok(());
+    };
+    if *meta == EntryMetadata::default() {
+        return format_err(format!("the metadata of {path:?} is there but empty"));
+    }
+    if meta
+        .win_attributes
+        .is_some_and(|a| a & !crate::files::WIN_ATTRIBUTES != 0)
+    {
+        return format_err(format!(
+            "the Windows attributes of {path:?} aren't ones a program can set"
+        ));
+    }
+    match [&meta.owner, &meta.group]
+        .into_iter()
+        .flatten()
+        .find_map(principal_problem)
+    {
+        Some(why) => format_err(format!("{path:?}: {why}")),
+        None => Ok(()),
+    }
+}
+
+/// What is wrong with an owner or group, in words: neither an id nor a
+/// name, or a name that is empty,
+/// longer than [`crate::archive::MAX_PRINCIPAL_NAME`] octets or holds a
+/// control character.
+pub(crate) fn principal_problem(p: &crate::format::Principal) -> Option<String> {
+    if p.id.is_none() && p.name.is_none() {
+        return Some("an owner or group has neither an id nor a name".into());
+    }
+    let name = p.name.as_deref()?;
+    if name.is_empty() {
+        Some("an owner or group name is empty".into())
+    } else if name.len() > crate::archive::MAX_PRINCIPAL_NAME {
+        Some(format!(
+            "an owner or group name is longer than {} octets",
+            crate::archive::MAX_PRINCIPAL_NAME
+        ))
+    } else if name.chars().any(char::is_control) {
+        Some(format!(
+            "the owner or group name {name:?} has a control character"
+        ))
+    } else {
+        None
+    }
 }
 
 /// The folders `path` lies in, nearest first.
@@ -3793,6 +3853,7 @@ mod tests {
             .expect("content");
         }
         w.add_file(FileEntry {
+            meta: None,
             path: path.into(),
             content: key,
             modified: None,
@@ -4000,6 +4061,7 @@ mod tests {
         let key = Digest::of(HashAlgorithm::Sha2_256, b"x");
         assert!(
             w.add_file(FileEntry {
+                meta: None,
                 path: "x".into(),
                 content: key.clone(),
                 modified: None,
@@ -4962,6 +5024,7 @@ mod tests {
         })
         .expect("empty content");
         w.add_file(FileEntry {
+            meta: None,
             path: "empty".into(),
             content: empty,
             modified: None,
@@ -5480,6 +5543,7 @@ mod tests {
         })
         .expect("content");
         w.add_file(FileEntry {
+            meta: None,
             path: "p.bin".into(),
             content: key.clone(),
             modified: None,
@@ -5557,6 +5621,7 @@ mod tests {
 
     fn folder(path: &str) -> FolderEntry {
         FolderEntry {
+            meta: None,
             path: path.into(),
             modified: None,
             mode: Some(0o700),
@@ -5579,6 +5644,7 @@ mod tests {
         w.add_folder(folder("h/i")).expect("h/i");
         let key = w.digester().digest(b"world");
         let file = |path: &str| FileEntry {
+            meta: None,
             path: path.into(),
             content: key.clone(),
             modified: None,
@@ -5630,6 +5696,7 @@ mod tests {
 
     fn link(path: &str, target: &str) -> LinkEntry {
         LinkEntry {
+            meta: None,
             path: path.into(),
             target: target.into(),
             modified: None,
@@ -5652,6 +5719,7 @@ mod tests {
         assert!(bad(w.add_folder(folder("d"))).contains("isn't empty"));
         let key = w.digester().digest(b"world");
         let file = |path: &str| FileEntry {
+            meta: None,
             path: path.into(),
             content: key.clone(),
             modified: None,

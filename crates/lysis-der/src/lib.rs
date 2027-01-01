@@ -17,13 +17,20 @@
 //!   can be larger than `der` handles, so its length octets and the tag and
 //!   length of its fields are read and written here.
 //!
+//! - **Times with a fraction.** `der`'s `GeneralizedTime` has no fraction
+//!   of a second; [`Time`] has one, to the nanosecond, by DER's rules.
+//!
 //! Nothing here encodes a tag, length or integer by itself where `der` can:
 //! the helpers only arrange `der`'s own types.
 
 #![cfg_attr(coverage_nightly, feature(coverage_attribute))]
 
+mod time;
+
 use std::fmt;
 use std::io::{self, Read};
+
+pub use time::Time;
 
 use der::asn1::{Any, ContextSpecific, ContextSpecificRef};
 use der::{Decode, Encode, EncodeValue, Header, Length, Reader, Tag, TagMode, TagNumber, Writer};

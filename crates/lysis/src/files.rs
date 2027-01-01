@@ -14,7 +14,7 @@ use std::path::{Component, Path, PathBuf};
 use crate::archive::{ArchiveReader, FileMeta};
 use crate::container::check_path;
 use crate::error::{Error, Result};
-use crate::format::{FileEntry, FolderEntry, LinkEntry};
+use crate::format::{FileEntry, FolderEntry, LinkEntry, Principal};
 
 /// A file to add: its path in the archive, where it is on disk, and what
 /// is recorded about it.
@@ -242,13 +242,79 @@ fn link_text(target: &Path) -> Option<String> {
     target.to_str().map(|t| t.replace('\\', "/"))
 }
 
-/// The time and permission bits recorded for what `meta` describes.
+/// What is recorded for what `meta` describes, where the system has it:
+/// its times, its mode, its owner and group with their names, and
+/// Windows' attributes.
 #[must_use]
 pub fn meta_of(meta: &fs::Metadata) -> FileMeta {
+    let (owner, group) = owners_of(meta, crate::names::Names::system());
     FileMeta {
         modified: meta.modified().ok(),
         mode: mode_of(meta),
+        accessed: meta.accessed().ok(),
+        created: meta.created().ok(),
+        changed: changed_of(meta),
+        owner,
+        group,
+        win_attributes: win_attributes_of(meta),
     }
+}
+
+/// The owner and group of what `meta` describes, with the names `names`
+/// gives them.
+#[cfg(unix)]
+fn owners_of(
+    meta: &fs::Metadata,
+    names: &crate::names::Names,
+) -> (Option<Principal>, Option<Principal>) {
+    use std::os::unix::fs::MetadataExt;
+    let principal = |id: u32, name: Option<&str>| Principal {
+        id: Some(u64::from(id)),
+        name: name.map(str::to_owned),
+    };
+    (
+        Some(principal(meta.uid(), names.user_name(meta.uid()))),
+        Some(principal(meta.gid(), names.group_name(meta.gid()))),
+    )
+}
+
+/// Windows keeps the owner in the security descriptor (step 9f).
+#[cfg(not(unix))]
+const fn owners_of(
+    _meta: &fs::Metadata,
+    _names: &crate::names::Names,
+) -> (Option<Principal>, Option<Principal>) {
+    (None, None)
+}
+
+/// The last status change time.
+#[cfg(unix)]
+fn changed_of(meta: &fs::Metadata) -> Option<std::time::SystemTime> {
+    use std::os::unix::fs::MetadataExt;
+    let secs = u64::try_from(meta.ctime()).ok()?;
+    let nanos = u32::try_from(meta.ctime_nsec()).ok()?;
+    Some(std::time::UNIX_EPOCH + std::time::Duration::new(secs, nanos))
+}
+
+/// The standard library gives no change time here.
+#[cfg(not(unix))]
+const fn changed_of(_meta: &fs::Metadata) -> Option<std::time::SystemTime> {
+    None
+}
+
+/// Windows' attributes that a program can set: read-only, hidden, system
+/// and archive.
+pub const WIN_ATTRIBUTES: u32 = 0x1 | 0x2 | 0x4 | 0x20;
+
+#[cfg(windows)]
+fn win_attributes_of(meta: &fs::Metadata) -> Option<u32> {
+    use std::os::windows::fs::MetadataExt;
+    Some(meta.file_attributes() & WIN_ATTRIBUTES)
+}
+
+#[cfg(not(windows))]
+const fn win_attributes_of(_meta: &fs::Metadata) -> Option<u32> {
+    None
 }
 
 /// An I/O error that names the path.
@@ -284,10 +350,12 @@ pub struct ExtractOptions {
     pub renames: Vec<(String, String)>,
     /// Make no symbolic links.
     pub skip_links: bool,
+    /// What is set back from what the archive recorded.
+    pub restore: crate::restore::Restore,
 }
 
 /// What [`ArchiveReader::extract_to`] did.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ExtractReport {
     /// Files written.
     pub files: usize,
@@ -297,6 +365,9 @@ pub struct ExtractReport {
     pub links: usize,
     /// Bytes written.
     pub bytes: u64,
+    /// What couldn't be set back, one line for each kind, such as owner
+    /// names this system doesn't know.
+    pub notes: Vec<String>,
 }
 
 /// What extracting needs from a reader, as a trait object so the logic is
@@ -595,7 +666,8 @@ struct LinkToMake<'a> {
     dir_link: bool,
     /// Replace what is at its path (the link itself, never through it).
     overwrite: bool,
-    modified: Option<std::time::SystemTime>,
+    /// Its times, owner and group, as extract sets them.
+    want: crate::restore::Wanted,
 }
 
 const SYMLINK: &str = "is a symbolic link; lysis doesn't extract through one";
@@ -616,8 +688,9 @@ trait Staging {
     /// Refuse, before anything is written, when links can't be made here.
     fn can_link(&mut self) -> Result<()>;
     /// Make the symbolic link `name` in the folder `dirs` (made as needed,
-    /// never through a link).
-    fn link(&mut self, dirs: &[&str], name: &str, link: &LinkToMake<'_>) -> Result<()>;
+    /// never through a link). Gives why its owner couldn't be set, if it
+    /// couldn't.
+    fn link(&mut self, dirs: &[&str], name: &str, link: &LinkToMake<'_>) -> Result<Option<String>>;
     /// Remove every temp file not yet moved, and the folders this made.
     fn abandon(&mut self);
 }
@@ -691,7 +764,9 @@ fn extract_to(
     if !links.is_empty() {
         place.can_link()?;
     }
-    let result = stage_and_commit(reader, place, &entries, &folders, opts.overwrite).and_then(
+    let mut tally = crate::restore::Tally::default();
+    let names = crate::names::Names::system();
+    let result = stage_and_commit(reader, place, &entries, &folders, opts, &mut tally).and_then(
         |mut report| {
             // After every file, so nothing is ever written through one.
             for ((entry, to), dir_link) in links.iter().zip(placed) {
@@ -701,11 +776,21 @@ fn extract_to(
                     target: &entry.target,
                     dir_link,
                     overwrite: opts.overwrite,
-                    modified: entry.modified.map(|t| t.to_system_time()),
+                    want: crate::restore::wanted(
+                        &opts.restore,
+                        entry.modified,
+                        None,
+                        entry.meta.as_ref(),
+                        names,
+                        &mut tally,
+                    ),
                 };
-                place.link(&parts, name, &made)?;
+                if let Some(why) = place.link(&parts, name, &made)? {
+                    tally.unset(why);
+                }
                 report.links += 1;
             }
+            report.notes = tally.notes();
             Ok(report)
         },
     );
@@ -720,8 +805,10 @@ fn stage_and_commit(
     place: &mut dyn Staging,
     entries: &[(FileEntry, String)],
     folders: &[(FolderEntry, String)],
-    overwrite: bool,
+    opts: &ExtractOptions,
+    tally: &mut crate::restore::Tally,
 ) -> Result<ExtractReport> {
+    let names = crate::names::Names::system();
     let mut report = ExtractReport::default();
     let mut staged = Vec::with_capacity(entries.len());
     for (entry, to) in entries {
@@ -729,43 +816,39 @@ fn stage_and_commit(
         let name = parts.pop().unwrap_or_default();
         let (mut file, slot) = place.stage(&parts)?;
         report.bytes += reader.extract(&entry.path, &mut file)?;
-        if let Some(t) = entry.modified {
-            file.set_modified(t.to_system_time())?;
-        }
-        set_mode(&file, entry.mode)?;
+        let want = crate::restore::wanted(
+            &opts.restore,
+            entry.modified,
+            entry.mode,
+            entry.meta.as_ref(),
+            names,
+            tally,
+        );
+        crate::restore::apply(&file, &want, tally)?;
         file.sync_all()?;
         staged.push((slot, name));
     }
     // Before any file moves into place, so a failure leaves nothing. Only
-    // a folder this made gets the archive's time and mode.
+    // a folder this made gets the archive's times, owner and mode.
     for (entry, p) in folders {
         if let Some(dir) = place.folder(&p.split('/').collect::<Vec<_>>())? {
-            if let Some(t) = entry.modified {
-                dir.set_modified(t.to_system_time())?;
-            }
-            set_mode(&dir, entry.mode)?;
+            let want = crate::restore::wanted(
+                &opts.restore,
+                entry.modified,
+                entry.mode,
+                entry.meta.as_ref(),
+                names,
+                tally,
+            );
+            crate::restore::apply(&dir, &want, tally)?;
         }
         report.folders += 1;
     }
     for (slot, name) in staged {
-        place.commit(slot, name, overwrite)?;
+        place.commit(slot, name, opts.overwrite)?;
         report.files += 1;
     }
     Ok(report)
-}
-
-#[cfg(unix)]
-fn set_mode(file: &fs::File, mode: Option<u32>) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    if let Some(m) = mode {
-        file.set_permissions(fs::Permissions::from_mode(m & 0o755))?;
-    }
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn set_mode(_file: &fs::File, _mode: Option<u32>) -> Result<()> {
-    Ok(())
 }
 
 /// A temp file name no other run is likely to pick.
@@ -789,8 +872,8 @@ mod imp {
     use std::path::{Path, PathBuf};
 
     use rustix::fs::{
-        AtFlags, Mode, OFlags, Timespec, Timestamps, mkdirat, openat, renameat, statat, symlinkat,
-        unlinkat, utimensat,
+        AtFlags, Gid, Mode, OFlags, Timespec, Timestamps, UTIME_OMIT, Uid, chownat, mkdirat,
+        openat, renameat, statat, symlinkat, unlinkat, utimensat,
     };
     use rustix::io::Errno;
 
@@ -814,6 +897,23 @@ mod imp {
 
     fn io(e: Errno) -> Error {
         Error::Io(e.into())
+    }
+
+    /// `t` for `utimensat`, or left as it is.
+    fn timespec(t: Option<std::time::SystemTime>) -> Timespec {
+        t.map_or(
+            Timespec {
+                tv_sec: 0,
+                tv_nsec: UTIME_OMIT,
+            },
+            |t| {
+                let since = t.duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+                Timespec {
+                    tv_sec: i64::try_from(since.as_secs()).unwrap_or(i64::MAX),
+                    tv_nsec: since.subsec_nanos().into(),
+                }
+            },
+        )
     }
 
     impl Place {
@@ -930,7 +1030,12 @@ mod imp {
             Ok(())
         }
 
-        fn link(&mut self, dirs: &[&str], name: &str, link: &LinkToMake<'_>) -> Result<()> {
+        fn link(
+            &mut self,
+            dirs: &[&str],
+            name: &str,
+            link: &LinkToMake<'_>,
+        ) -> Result<Option<String>> {
             let at = self.descend(dirs, true)?;
             let mut shown = dirs.to_vec();
             shown.push(name);
@@ -949,15 +1054,23 @@ mod imp {
                 let _ = unlinkat(&at, temp.as_str(), AtFlags::empty());
                 e
             };
-            if let Some(t) = link.modified {
-                let since = t.duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
-                let when = Timespec {
-                    tv_sec: i64::try_from(since.as_secs()).unwrap_or(i64::MAX),
-                    tv_nsec: since.subsec_nanos().into(),
-                };
+            // Its owner first, then its times; a link has no mode of its
+            // own to set.
+            let unset = link.want.owner.and_then(|(uid, gid)| {
+                chownat(
+                    &at,
+                    temp.as_str(),
+                    uid.map(Uid::from_raw),
+                    gid.map(Gid::from_raw),
+                    AtFlags::SYMLINK_NOFOLLOW,
+                )
+                .err()
+                .map(|e| io(e).to_string())
+            });
+            if link.want.modified.is_some() || link.want.accessed.is_some() {
                 let times = Timestamps {
-                    last_access: when,
-                    last_modification: when,
+                    last_access: timespec(link.want.accessed),
+                    last_modification: timespec(link.want.modified),
                 };
                 utimensat(&at, temp.as_str(), &times, AtFlags::SYMLINK_NOFOLLOW)
                     .map_err(|e| undo(io(e)))?;
@@ -976,7 +1089,8 @@ mod imp {
                 } else {
                     Error::Usage(format!("{}: {}", self.shown(&shown), io(e)))
                 })
-            })
+            })?;
+            Ok(unset)
         }
 
         fn abandon(&mut self) {
@@ -1133,7 +1247,12 @@ mod imp {
             Ok(())
         }
 
-        fn link(&mut self, dirs: &[&str], name: &str, link: &LinkToMake<'_>) -> Result<()> {
+        fn link(
+            &mut self,
+            dirs: &[&str],
+            name: &str,
+            link: &LinkToMake<'_>,
+        ) -> Result<Option<String>> {
             use std::os::windows::fs::{FileTypeExt, OpenOptionsExt};
             /// Lets `CreateFileW` open a folder, or a link to one.
             const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
@@ -1172,14 +1291,15 @@ mod imp {
                     at.display()
                 ))
             })?;
-            if let Some(t) = link.modified {
-                fs::OpenOptions::new()
+            if link.want != crate::restore::Wanted::default() {
+                let file = fs::OpenOptions::new()
                     .access_mode(FILE_WRITE_ATTRIBUTES)
                     .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-                    .open(&at)?
-                    .set_modified(t)?;
+                    .open(&at)?;
+                let mut tally = crate::restore::Tally::default();
+                crate::restore::apply(&file, &link.want, &mut tally)?;
             }
-            Ok(())
+            Ok(None)
         }
 
         fn abandon(&mut self) {
@@ -1227,7 +1347,7 @@ mod tests {
     fn archive(files: &[(&str, &[u8], FileMeta)]) -> Vec<u8> {
         let mut w = ArchiveWriter::create(Cursor::new(Vec::new()), fast()).expect("create");
         for (p, d, m) in files {
-            w.add_reader(p, &mut &d[..], *m).expect("add");
+            w.add_reader(p, &mut &d[..], m.clone()).expect("add");
         }
         w.finish().expect("finish").0.into_inner()
     }
@@ -1349,6 +1469,7 @@ mod tests {
                 FileMeta {
                     modified: Some(when),
                     mode: Some(0o4751),
+                    ..FileMeta::default()
                 },
             ),
             ("in/sub/b.bin", b"beta", FileMeta::default()),
@@ -1364,7 +1485,8 @@ mod tests {
                 files: 2,
                 folders: 0,
                 links: 0,
-                bytes: 9
+                bytes: 9,
+                notes: vec![],
             }
         );
         let a = dest.join("in/a.txt");
@@ -1604,27 +1726,38 @@ mod tests {
     }
 
     #[test]
-    fn group_and_other_write_are_dropped() {
+    fn all_nine_permission_bits_come_back_and_set_id_only_when_asked() {
         let bytes = archive(&[(
             "w",
             b"x",
             FileMeta {
                 modified: None,
-                mode: Some(0o777),
+                mode: Some(0o6777),
+                ..FileMeta::default()
             },
         )]);
         let out = tempfile::tempdir().expect("out");
-        reader(bytes)
+        reader(bytes.clone())
             .extract_to(out.path(), &ExtractOptions::default())
+            .expect("extract");
+        let kept = tempfile::tempdir().expect("kept");
+        let setid = ExtractOptions {
+            restore: crate::restore::Restore {
+                setid: true,
+                ..crate::restore::Restore::default()
+            },
+            ..ExtractOptions::default()
+        };
+        reader(bytes)
+            .extract_to(kept.path(), &setid)
             .expect("extract");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = fs::metadata(out.path().join("w"))
-                .expect("m")
-                .permissions()
-                .mode();
-            assert_eq!(mode & 0o7777, 0o755);
+            let mode =
+                |d: &Path| fs::metadata(d.join("w")).expect("m").permissions().mode() & 0o7777;
+            assert_eq!(mode(out.path()), 0o777);
+            assert_eq!(mode(kept.path()), 0o6777);
         }
     }
 
@@ -1728,6 +1861,7 @@ mod tests {
         FileMeta {
             modified: Some(UNIX_EPOCH - Duration::from_secs(1)),
             mode: None,
+            ..FileMeta::default()
         }
     }
 
@@ -1766,6 +1900,7 @@ mod tests {
         let bytes = with_folder(FileMeta {
             modified: Some(when),
             mode: Some(0o4771),
+            ..FileMeta::default()
         });
         assert_eq!(reader(bytes.clone()).folders().len(), 1);
         let out = tempfile::tempdir().expect("out");
@@ -1781,7 +1916,7 @@ mod tests {
         {
             use std::os::unix::fs::PermissionsExt;
             let mode = fs::metadata(&e).expect("meta").permissions().mode() & 0o7777;
-            assert_eq!(mode, 0o751, "setuid and group write are dropped");
+            assert_eq!(mode, 0o771, "setuid is dropped");
         }
         // A folder already there is fine, and keeps its own time.
         let opts = ExtractOptions {
@@ -1861,7 +1996,7 @@ mod tests {
         w.add_reader("in/a.txt", &mut &b"alpha"[..], FileMeta::default())
             .expect("a");
         for (p, t) in links {
-            w.add_link(p, t, meta).expect("link");
+            w.add_link(p, t, meta.clone()).expect("link");
         }
         let e = w
             .add_link("x", "a.txt", before_1970())
@@ -1879,6 +2014,7 @@ mod tests {
             FileMeta {
                 modified: Some(when),
                 mode: None,
+                ..FileMeta::default()
             },
         );
         assert_eq!(reader(bytes.clone()).links().len(), 3);
@@ -1966,6 +2102,7 @@ mod tests {
         let l = |p: &str, t: &str| {
             (
                 LinkEntry {
+                    meta: None,
                     path: p.into(),
                     target: t.into(),
                     modified: None,
@@ -2000,6 +2137,7 @@ mod tests {
         let l = |p: &str, t: &str| {
             (
                 LinkEntry {
+                    meta: None,
                     path: p.into(),
                     target: t.into(),
                     modified: None,

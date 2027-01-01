@@ -103,8 +103,12 @@ fn entries(hash: HashAlgorithm, path: &str, spec: &FileSpec) -> (Content, FileEn
     let file = FileEntry {
         path: path.into(),
         content: original,
-        modified: spec.modified.map(time),
+        modified: spec.modified.map(|secs| {
+            lysis::format::Time::from_unix_duration(std::time::Duration::from_secs(secs))
+                .expect("time")
+        }),
         mode: spec.mode,
+        meta: None,
     };
     (content, file)
 }

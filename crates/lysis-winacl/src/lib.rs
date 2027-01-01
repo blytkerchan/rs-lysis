@@ -1,9 +1,11 @@
 //! The Windows half of the config file check in `lysis-cli`: the file's
 //! access list may grant write access only to the current user, SYSTEM and
-//! Administrators ("Configurable values" in `docs/design.md`).
+//! Administrators ("Configurable values" in `docs/design.md`). And the
+//! attributes extract sets back: read-only, hidden, system and archive.
 //!
-//! This is the only crate in the workspace with `unsafe` code: reading an
-//! access list needs the Win32 security API, and the safe wrappers on
+//! This crate holds the workspace's Win32 `unsafe` code: reading an access
+//! list needs the Win32 security API, and setting attributes the file
+//! information calls, and the safe wrappers on
 //! crates.io have had no release since 2021. Every `unsafe` block says why
 //! it is sound. On other systems the crate is empty.
 
@@ -327,9 +329,81 @@ pub fn check_named_folder(dir: &Path, what: &str) -> Result<(), String> {
     check_descriptor(&descriptor(&Target::Path(dir), &shown)?, &shown)
 }
 
+/// Set the attributes of the open `file` that `mask` names to those in
+/// `attributes`, leaving the rest as they are. `file` must be open with
+/// write access to its attributes. Only the bits of
+/// `FILE_ATTRIBUTE_READONLY`, `HIDDEN`, `SYSTEM` and `ARCHIVE` (0x27) can
+/// be set: others in `mask` are ignored.
+///
+/// # Errors
+/// The system's error when the attributes can't be read or set.
+pub fn set_attributes(file: &File, mask: u32, attributes: u32) -> std::io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_BASIC_INFO, FileBasicInfo, GetFileInformationByHandleEx, SetFileInformationByHandle,
+    };
+    /// What a program may set.
+    const SETTABLE: u32 = 0x1 | 0x2 | 0x4 | 0x20;
+    /// What Windows reads as "no change" for an attribute word of 0.
+    const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
+    let mask = mask & SETTABLE;
+    let h: HANDLE = file.as_raw_handle();
+    let size = u32::try_from(size_of::<FILE_BASIC_INFO>()).expect("a small struct");
+    // SAFETY: an all-zero FILE_BASIC_INFO is valid: it is plain integers.
+    let mut info: FILE_BASIC_INFO = unsafe { std::mem::zeroed() };
+    // SAFETY: `h` is the open handle `file` owns, valid for this call;
+    // `info` is a writable FILE_BASIC_INFO of `size` bytes, which is what
+    // FileBasicInfo asks for.
+    let read = unsafe {
+        GetFileInformationByHandleEx(h, FileBasicInfo, ptr::from_mut(&mut info).cast(), size)
+    };
+    if read == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut word = (info.FileAttributes & !mask) | (attributes & mask);
+    if word == 0 {
+        word = FILE_ATTRIBUTE_NORMAL;
+    }
+    info.FileAttributes = word;
+    // Zero times mean "leave it as it is", so only the attributes change.
+    info.CreationTime = 0;
+    info.LastAccessTime = 0;
+    info.LastWriteTime = 0;
+    info.ChangeTime = 0;
+    // SAFETY: as above; `info` is a FILE_BASIC_INFO of `size` bytes, read
+    // only for the length of the call.
+    let set =
+        unsafe { SetFileInformationByHandle(h, FileBasicInfo, ptr::from_ref(&info).cast(), size) };
+    if set == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn attributes_are_set_and_cleared() {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
+        const FILE_READ_ATTRIBUTES: u32 = 0x0080;
+        let d = tempfile::tempdir().expect("dir");
+        let f = d.path().join("a.txt");
+        std::fs::write(&f, "a").expect("write");
+        let open = || {
+            std::fs::OpenOptions::new()
+                .access_mode(FILE_WRITE_ATTRIBUTES | FILE_READ_ATTRIBUTES)
+                .open(&f)
+                .expect("open")
+        };
+        set_attributes(&open(), 0x27, 0x2 | 0x20).expect("set");
+        let got = std::fs::metadata(&f).expect("meta").file_attributes() & 0x27;
+        assert_eq!(got, 0x2 | 0x20);
+        set_attributes(&open(), 0x27, 0).expect("clear");
+        let got = std::fs::metadata(&f).expect("meta").file_attributes() & 0x27;
+        assert_eq!(got, 0);
+    }
 
     #[test]
     fn a_file_in_the_users_temp_folder_passes() {
