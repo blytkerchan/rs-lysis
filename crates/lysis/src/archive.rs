@@ -54,6 +54,13 @@ pub struct Options {
     /// [`ArchiveWriter::drop_bad_links`]. At most the reader's default
     /// `max-link-hops`, so a default reader can open what is written.
     pub max_link_hops: u64,
+    /// The largest extended attribute value, or security descriptor, an
+    /// entry records; a larger one is left out and counted. At most the
+    /// reader's default `max-xattr-size`.
+    pub max_xattr_size: u64,
+    /// The most extended attributes an entry records; the rest are left
+    /// out and counted. At most the reader's default `max-xattrs`.
+    pub max_xattrs: u64,
     /// Whether streams are cut into content-defined chunks, and how:
     /// `None` is the default sizes, [`ChunkSizes::default`]. An encrypted
     /// archive isn't cut yet.
@@ -78,6 +85,8 @@ impl Default for Options {
             temp_dir: None,
             max_plugin_stream: limits::MAX_PLUGIN_STREAM.default,
             max_link_hops: limits::MAX_LINK_HOPS.default,
+            max_xattr_size: limits::MAX_XATTR_SIZE.default,
+            max_xattrs: limits::MAX_XATTRS.default,
             chunking: None,
             encryption: None,
             record: Record::default(),
@@ -115,6 +124,17 @@ impl Options {
                 "max-link-hops must be {} to the reader's default of {}",
                 spec.floor, spec.default
             )));
+        }
+        for (spec, value) in [
+            (limits::MAX_XATTR_SIZE, self.max_xattr_size),
+            (limits::MAX_XATTRS, self.max_xattrs),
+        ] {
+            if !(spec.floor..=spec.default).contains(&value) {
+                return Err(Error::Usage(format!(
+                    "{} must be {} to the reader's default of {}",
+                    spec.name, spec.floor, spec.default
+                )));
+            }
         }
         if let Some(Chunking::On(sizes)) = &self.chunking {
             sizes.check()?;
@@ -166,6 +186,22 @@ pub struct FileMeta {
     pub group: Option<Principal>,
     /// Windows' file attributes that a program can set.
     pub win_attributes: Option<u32>,
+    /// Extended attributes, as names and values, in any order. A name
+    /// that isn't UTF-8 is left out when recorded.
+    pub xattrs: Vec<(Vec<u8>, Vec<u8>)>,
+    /// A Windows security descriptor, self-relative.
+    pub win_security: Option<Vec<u8>>,
+    /// Why some of the extended attributes couldn't be read, if that
+    /// happened: counted in the run's note.
+    pub xattrs_unread: Option<String>,
+    /// Why the security descriptor couldn't be read, if that happened:
+    /// counted in the run's note.
+    pub security_unread: Option<String>,
+    /// The device and inode of the file this was read from, on Unix:
+    /// [`ArchiveWriter::add_file`] refuses content from any other, so the
+    /// mode, owner and attributes recorded are those of the file whose
+    /// content is stored.
+    pub identity: Option<(u64, u64)>,
 }
 
 /// The longest owner or group name recorded, in octets.
@@ -182,6 +218,7 @@ pub const MAX_PRINCIPAL_NAME: usize = 256;
 pub fn recorded(
     path: &str,
     meta: &FileMeta,
+    opts: &Options,
     report: &mut Report,
 ) -> Result<(Option<Time>, Option<EntryMetadata>)> {
     let modified = meta
@@ -213,9 +250,86 @@ pub fn recorded(
             .win_attributes
             .map(|a| a & crate::files::WIN_ATTRIBUTES)
             .filter(|a| *a != 0),
+        xattrs: xattrs(path, &meta.xattrs, opts, report),
+        win_security: win_security(path, meta.win_security.as_deref(), opts, report),
     };
+    if let Some(why) = &meta.xattrs_unread {
+        report.left_out(format!("extended attributes of {path:?}: {why}"));
+    }
+    if let Some(why) = &meta.security_unread {
+        report.left_out(format!("the security descriptor of {path:?}: {why}"));
+    }
     let rest = (rest != EntryMetadata::default()).then_some(rest);
     Ok((modified, rest))
+}
+
+/// `list` as it can be recorded, sorted by name: an attribute a default
+/// reader would refuse (a bad name, a value past `max-xattr-size`) is left
+/// out and counted in `report`, and so is any past `max-xattrs`.
+fn xattrs(
+    path: &str,
+    list: &[(Vec<u8>, Vec<u8>)],
+    opts: &Options,
+    report: &mut Report,
+) -> Option<Vec<crate::format::ExtendedAttribute>> {
+    let max_size = opts.max_xattr_size;
+    let max_count = usize::try_from(opts.max_xattrs).unwrap_or(usize::MAX);
+    let mut kept: Vec<crate::format::ExtendedAttribute> = Vec::new();
+    for (raw, value) in list {
+        let Ok(name) = std::str::from_utf8(raw) else {
+            let shown = String::from_utf8_lossy(raw);
+            report.left_out(format!(
+                "the extended attribute {shown:?} of {path:?}: its name isn't UTF-8"
+            ));
+            continue;
+        };
+        let why = crate::container::xattr_name_problem(name).or_else(|| {
+            (value.len() as u64 > max_size).then(|| format!("its value is past {max_size} octets"))
+        });
+        if let Some(why) = why {
+            report.left_out(format!(
+                "the extended attribute {name:?} of {path:?}: {why}"
+            ));
+            continue;
+        }
+        let Ok(value) = der::asn1::OctetString::new(value.clone()) else {
+            report.left_out(format!("the extended attribute {name:?} of {path:?}"));
+            continue;
+        };
+        kept.push(crate::format::ExtendedAttribute {
+            name: name.to_owned(),
+            value,
+        });
+    }
+    kept.sort_by(|a, b| a.name.as_bytes().cmp(b.name.as_bytes()));
+    kept.dedup_by(|a, b| a.name == b.name);
+    for x in kept.drain(kept.len().min(max_count)..) {
+        report.left_out(format!(
+            "the extended attribute {:?} of {path:?}: it is past {max_count} attributes",
+            x.name
+        ));
+    }
+    (!kept.is_empty()).then_some(kept)
+}
+
+/// `sd` as it can be recorded: one a reader would refuse, or past
+/// `max-xattr-size`, is left out and counted in `report`.
+fn win_security(
+    path: &str,
+    sd: Option<&[u8]>,
+    opts: &Options,
+    report: &mut Report,
+) -> Option<der::asn1::OctetString> {
+    let sd = sd?;
+    let max = opts.max_xattr_size;
+    let why = crate::winsd::problem(sd)
+        .map(str::to_owned)
+        .or_else(|| (sd.len() as u64 > max).then(|| format!("it is past {max} octets")));
+    if let Some(why) = why {
+        report.left_out(format!("the security descriptor of {path:?}: {why}"));
+        return None;
+    }
+    der::asn1::OctetString::new(sd.to_vec()).ok()
 }
 
 /// `p` as it can be recorded: a name a reader would refuse is left out
@@ -255,6 +369,10 @@ pub struct Record {
     pub mode: bool,
     /// Windows' read-only, hidden, system and archive attributes.
     pub win_attributes: bool,
+    /// Extended attributes, POSIX ACLs among them.
+    pub xattrs: bool,
+    /// Windows' security descriptor: owner, group and access list.
+    pub win_security: bool,
 }
 
 /// A way to reach one of [`Record`]'s settings.
@@ -268,18 +386,22 @@ impl Default for Record {
             names: true,
             mode: true,
             win_attributes: true,
+            xattrs: true,
+            win_security: true,
         }
     }
 }
 
 impl Record {
     /// Each setting's name, in order, with a way to reach it.
-    const NAMES: [(&'static str, RecordField); 5] = [
+    const NAMES: [(&'static str, RecordField); 7] = [
         ("times", |r| &mut r.times),
         ("owner", |r| &mut r.owner),
         ("names", |r| &mut r.names),
         ("mode", |r| &mut r.mode),
         ("win-attributes", |r| &mut r.win_attributes),
+        ("xattrs", |r| &mut r.xattrs),
+        ("win-security", |r| &mut r.win_security),
     ];
 
     /// The names of what is recorded, in order, as in the config file.
@@ -313,6 +435,11 @@ impl Record {
             owner: principal(meta.owner),
             group: principal(meta.group),
             win_attributes: meta.win_attributes.filter(|_| self.win_attributes),
+            xattrs: if self.xattrs { meta.xattrs } else { Vec::new() },
+            win_security: meta.win_security.filter(|_| self.win_security),
+            xattrs_unread: meta.xattrs_unread.filter(|_| self.xattrs),
+            security_unread: meta.security_unread.filter(|_| self.win_security),
+            identity: meta.identity,
         }
     }
 }
@@ -329,13 +456,17 @@ impl std::str::FromStr for Record {
             names: false,
             mode: false,
             win_attributes: false,
+            xattrs: false,
+            win_security: false,
         };
         for word in s.split(',').map(str::trim).filter(|w| *w != "none") {
             let (_, field) = Self::NAMES
                 .iter()
                 .find(|(name, _)| *name == word)
                 .ok_or_else(|| {
-                    format!("{word:?} isn't times, owner, names, mode, win-attributes or none")
+                    format!(
+                        "{word:?} isn't times, owner, names, mode, win-attributes, xattrs, win-security or none"
+                    )
                 })?;
             *field(&mut r) = true;
         }
@@ -868,8 +999,9 @@ impl<F: Read + Write + Seek> ArchiveWriter<F> {
     /// If the path is unsafe, the file can't be read or changes while it is
     /// read, or writing fails.
     pub fn add_file(&mut self, path: &str, source: &Path, meta: FileMeta) -> Result<()> {
-        self.core
-            .add(&mut self.inner, path, &|| Ok(File::open(source)?), meta)
+        let identity = meta.identity;
+        let open = || open_checked(source, identity);
+        self.core.add(&mut self.inner, path, &open, meta)
     }
 
     /// Add the bytes of `reader` under `path`. They are copied to a
@@ -928,7 +1060,7 @@ impl<F: Read + Write + Seek> ArchiveWriter<F> {
     /// As [`ContainerWriter::add_folder`].
     pub fn add_folder(&mut self, path: &str, meta: FileMeta) -> Result<()> {
         let meta = self.core.opts.record.keep(meta);
-        let entry = folder_entry(path, &meta, &mut self.core.report)?;
+        let entry = folder_entry(path, &meta, &self.core.opts, &mut self.core.report)?;
         self.inner.add_folder(entry)
     }
 
@@ -939,7 +1071,7 @@ impl<F: Read + Write + Seek> ArchiveWriter<F> {
     /// As [`ContainerWriter::keep_folder`].
     pub fn keep_folder(&mut self, path: &str, meta: FileMeta) -> Result<bool> {
         let meta = self.core.opts.record.keep(meta);
-        let entry = folder_entry(path, &meta, &mut self.core.report)?;
+        let entry = folder_entry(path, &meta, &self.core.opts, &mut self.core.report)?;
         self.inner.keep_folder(entry)
     }
 
@@ -957,8 +1089,13 @@ impl<F: Read + Write + Seek> ArchiveWriter<F> {
     /// As [`ContainerWriter::add_link`], and when the time can't be
     /// recorded.
     pub fn add_link(&mut self, path: &str, target: &str, meta: FileMeta) -> Result<()> {
-        let meta = self.core.opts.record.keep(meta);
-        let (modified, meta) = recorded(path, &meta, &mut self.core.report)?;
+        // A reader refuses a link's security descriptor: Windows would
+        // apply it to what the link points to.
+        let meta = FileMeta {
+            win_security: None,
+            ..self.core.opts.record.keep(meta)
+        };
+        let (modified, meta) = recorded(path, &meta, &self.core.opts, &mut self.core.report)?;
         self.inner.add_link(LinkEntry {
             path: path.to_owned(),
             target: target.to_owned(),
@@ -1074,7 +1211,7 @@ impl WriterCore {
     ) -> Result<()> {
         crate::container::check_path(path).map_err(|e| Error::Usage(e.to_string()))?;
         let meta = self.opts.record.keep(meta);
-        let (modified, rest) = recorded(path, &meta, &mut self.report)?;
+        let (modified, rest) = recorded(path, &meta, &self.opts, &mut self.report)?;
         let (digest, size) = hash_reader(&self.digester, &mut open()?)?;
         let outcome = if sink.has_content(&digest) {
             sink.check_reuse(&digest, true)?;
@@ -2579,9 +2716,28 @@ impl Write for Tee<'_> {
     }
 }
 
+/// The file at `source`, opened to read; an error when it isn't the file
+/// of the device and inode `identity` its metadata was read from.
+fn open_checked(source: &Path, identity: Option<(u64, u64)>) -> Result<File> {
+    let file = File::open(source)?;
+    let here = crate::files::identity_of(&file.metadata()?);
+    if identity.is_some_and(|id| here != Some(id)) {
+        return Err(Error::Usage(format!(
+            "{} was replaced after its metadata was read",
+            source.display()
+        )));
+    }
+    Ok(file)
+}
+
 /// The entry for an empty folder at `path`.
-fn folder_entry(path: &str, meta: &FileMeta, report: &mut Report) -> Result<FolderEntry> {
-    let (modified, rest) = recorded(path, meta, report)?;
+fn folder_entry(
+    path: &str,
+    meta: &FileMeta,
+    opts: &Options,
+    report: &mut Report,
+) -> Result<FolderEntry> {
+    let (modified, rest) = recorded(path, meta, opts, report)?;
     Ok(FolderEntry {
         path: path.to_owned(),
         modified,

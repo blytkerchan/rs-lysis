@@ -19,7 +19,7 @@ use lysis::codec::{CodecSettings, XzPreset};
 use lysis::crypt::{Aead, Argon2Profile};
 use lysis::format::Codec;
 use lysis::limits::{self, LimitSpec, ReaderLimits};
-use lysis::restore::{OwnerBy, Restore};
+use lysis::restore::{OwnerBy, Restore, Xattrs};
 use serde::{Deserialize, Deserializer};
 
 use crate::crypt::{CryptArgs, CryptFile, CryptSettings, parse_aead, parse_profile};
@@ -194,6 +194,10 @@ pub struct SettingArgs {
     /// (`name`), or by its id alone (`id`).
     #[arg(long, value_name = "name|id", value_parser = parse_owner_by)]
     pub owner_by: Option<OwnerBy>,
+    /// Which extended attributes `extract` sets back: the `user.` ones
+    /// (`user`), every one (`all`), or none.
+    #[arg(long, value_name = "user|all|none", value_parser = parse_xattrs)]
+    pub xattrs: Option<Xattrs>,
     /// How many candidates run at once.
     #[arg(long, value_name = "N")]
     pub jobs: Option<usize>,
@@ -249,6 +253,12 @@ pub struct SettingArgs {
     /// Reader limit: most symbolic links on the way to one link's target.
     #[arg(long, value_name = "N", value_parser = parse_count)]
     pub max_link_hops: Option<u64>,
+    /// Reader limit: largest extended attribute or security descriptor.
+    #[arg(long, value_name = "SIZE", value_parser = parse_size)]
+    pub max_xattr_size: Option<u64>,
+    /// Reader limit: most extended attributes on one entry.
+    #[arg(long, value_name = "N", value_parser = parse_count)]
+    pub max_xattrs: Option<u64>,
     /// Use no plugins, even installed ones.
     #[arg(long)]
     pub no_plugins: bool,
@@ -310,6 +320,8 @@ impl SettingArgs {
             self.max_key_epoch,
             self.max_manifests,
             self.max_link_hops,
+            self.max_xattr_size,
+            self.max_xattrs,
         ]
     }
 
@@ -367,6 +379,11 @@ file_value!(HashValue, HashAlgorithm, parse_hash);
 file_value!(InsideLinksValue, bool, parse_inside_links);
 file_value!(OutsideLinksValue, OutsideLinks, parse_outside_links);
 file_value!(OwnerByValue, OwnerBy, parse_owner_by);
+file_value!(XattrsValue, Xattrs, parse_xattrs);
+
+fn parse_xattrs(s: &str) -> Result<Xattrs, String> {
+    s.parse()
+}
 
 fn parse_record(s: &str) -> Result<Record, String> {
     s.parse()
@@ -487,6 +504,7 @@ struct FileSettings {
     same_permissions: Option<bool>,
     same_owner: Option<bool>,
     owner_by: Option<OwnerByValue>,
+    xattrs: Option<XattrsValue>,
     jobs: Option<usize>,
     temp_dir: Option<PathBuf>,
     chunking: Option<ChunkingFile>,
@@ -501,6 +519,8 @@ struct FileSettings {
     max_key_epoch: Option<SizeValue>,
     max_manifests: Option<CountValue>,
     max_link_hops: Option<CountValue>,
+    max_xattr_size: Option<SizeValue>,
+    max_xattrs: Option<CountValue>,
     plugin_dir: Option<PathBuf>,
     plugin_max_memory: Option<SizeValue>,
     plugin_max_memory_ceiling: Option<SizeValue>,
@@ -592,6 +612,8 @@ impl FileSettings {
             self.max_key_epoch.as_ref().map(|v| v.0),
             self.max_manifests.as_ref().map(|v| v.0),
             self.max_link_hops.as_ref().map(|v| v.0),
+            self.max_xattr_size.as_ref().map(|v| v.0),
+            self.max_xattrs.as_ref().map(|v| v.0),
         ]
     }
 }
@@ -695,6 +717,8 @@ pub struct Settings {
     pub same_owner: Setting<Option<bool>>,
     /// `owner-by`: how `extract` finds an owner here.
     pub owner_by: Setting<OwnerBy>,
+    /// `xattrs`: which extended attributes `extract` sets back.
+    pub xattrs: Setting<Xattrs>,
     /// `jobs`.
     pub jobs: Setting<usize>,
     /// `temp-dir`.
@@ -731,6 +755,7 @@ impl Default for Settings {
             same_permissions: Setting::default(None),
             same_owner: Setting::default(None),
             owner_by: Setting::default(OwnerBy::Name),
+            xattrs: Setting::default(Xattrs::User),
             jobs: Setting::default(o.jobs),
             temp_dir: Setting::default(None),
             chunking: ChunkSettings::default(),
@@ -812,6 +837,7 @@ impl Settings {
             .set(f.same_permissions.map(Some), &src);
         self.same_owner.set(f.same_owner.map(Some), &src);
         self.owner_by.set(f.owner_by.map(|v| v.0), &src);
+        self.xattrs.set(f.xattrs.map(|v| v.0), &src);
         self.jobs.set(f.jobs, &src);
         self.temp_dir.set(f.temp_dir.map(Some), &src);
         let c = f.chunking.unwrap_or_default();
@@ -851,6 +877,7 @@ impl Settings {
         self.same_owner
             .set(on_off(a.same_owner, a.no_same_owner).map(Some), &src);
         self.owner_by.set(a.owner_by, &src);
+        self.xattrs.set(a.xattrs, &src);
         self.jobs.set(a.jobs, &src);
         self.temp_dir.set(a.temp_dir.clone().map(Some), &src);
         let sized = [a.chunk_threshold, a.chunk_min, a.chunk_avg, a.chunk_max]
@@ -897,6 +924,11 @@ impl Settings {
                 .limits()
                 .max_link_hops
                 .min(limits::MAX_LINK_HOPS.default),
+            max_xattr_size: self
+                .limits()
+                .max_xattr_size
+                .min(limits::MAX_XATTR_SIZE.default),
+            max_xattrs: self.limits().max_xattrs.min(limits::MAX_XATTRS.default),
             chunking: self.chunking.options(),
             encryption: None,
             record: self.record_metadata.value,
@@ -913,6 +945,7 @@ impl Settings {
             owner: owner.then_some(self.owner_by.value),
             same_permissions: self.same_permissions.value.unwrap_or(root),
             umask,
+            xattrs: self.xattrs.value,
             ..self.restore_metadata.value
         }
     }
@@ -1008,6 +1041,11 @@ impl Settings {
                 "owner-by",
                 self.owner_by.value.name().into(),
                 &self.owner_by.source,
+            ),
+            line(
+                "xattrs",
+                self.xattrs.value.name().into(),
+                &self.xattrs.source,
             ),
             line("jobs", self.jobs.value.to_string(), &self.jobs.source),
             line(

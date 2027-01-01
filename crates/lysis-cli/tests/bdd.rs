@@ -1052,6 +1052,139 @@ fn owned_by_me(world: &mut CliWorld, path: String) {
     assert_eq!((meta.uid(), meta.gid()), (uid, gid), "{path}");
 }
 
+#[cfg(unix)]
+#[given(expr = "{string} has the extended attribute {string} set to {string}")]
+fn has_xattr_given(world: &mut CliWorld, path: String, name: String, value: String) {
+    let p = world.dir().join(path);
+    rustix::fs::setxattr(
+        &p,
+        name.as_str(),
+        value.as_bytes(),
+        rustix::fs::XattrFlags::empty(),
+    )
+    .expect("setxattr");
+}
+
+/// The value of the extended attribute `name` of `path`, if it has one.
+#[cfg(unix)]
+fn xattr_of(path: &Path, name: &str) -> Option<Vec<u8>> {
+    let mut buf = vec![0u8; 65536];
+    let n = rustix::fs::getxattr(path, name, &mut buf).ok()?;
+    buf.truncate(n);
+    Some(buf)
+}
+
+#[cfg(unix)]
+#[then(expr = "{string} has the extended attribute {string} set to {string}")]
+fn has_xattr(world: &mut CliWorld, path: String, name: String, value: String) {
+    let got = xattr_of(&world.dir().join(&path), &name);
+    assert_eq!(got.as_deref(), Some(value.as_bytes()), "{path} {name}");
+}
+
+#[cfg(unix)]
+#[then(expr = "{string} has no extended attribute {string}")]
+fn has_no_xattr(world: &mut CliWorld, path: String, name: String) {
+    let p = world.dir().join(&path);
+    assert!(p.exists(), "{path} isn't there");
+    assert_eq!(xattr_of(&p, &name), None, "{path} {name}");
+}
+
+/// Write `archive` holding `path` with the extended attributes `xattrs`,
+/// mode 0755, owned by the current user or, with `someone_else`, by the
+/// next uid.
+#[cfg(unix)]
+fn crafted_xattrs(
+    world: &mut CliWorld,
+    archive: &str,
+    path: &str,
+    xattrs: Vec<(Vec<u8>, Vec<u8>)>,
+    someone_else: bool,
+) {
+    let (uid, gid) = current_user(world);
+    let uid = if someone_else { uid + 1 } else { uid };
+    let id = |id: u32| lysis::format::Principal {
+        id: Some(u64::from(id)),
+        name: None,
+    };
+    let meta = lysis::archive::FileMeta {
+        mode: Some(0o755),
+        owner: Some(id(uid)),
+        group: Some(id(gid)),
+        xattrs,
+        ..lysis::archive::FileMeta::default()
+    };
+    let mut w = lysis::archive::ArchiveWriter::create(
+        Cursor::new(Vec::new()),
+        lysis::archive::Options::default(),
+    )
+    .expect("create");
+    w.add_reader(path, &mut &b"crafted"[..], meta).expect("add");
+    let (cur, _) = w.finish().expect("finish");
+    fs::write(world.dir().join(archive), cur.into_inner()).expect("write");
+}
+
+#[cfg(unix)]
+#[given(expr = "an archive {string} holding {string} with the file capability attribute")]
+fn archive_with_capability(world: &mut CliWorld, archive: String, path: String) {
+    // A version 2 capability set with nothing in it: well formed, and
+    // harmless if it were ever set.
+    let mut cap = vec![0u8; 20];
+    cap[..4].copy_from_slice(&0x0200_0000u32.to_le_bytes());
+    let xattrs = vec![(b"security.capability".to_vec(), cap)];
+    crafted_xattrs(world, &archive, &path, xattrs, false);
+}
+
+#[cfg(unix)]
+#[given(
+    regex = r#"^an archive "([^"]+)" holding "([^"]+)" with the extended attributes "([^"]+)", owned by (me|someone else)$"#
+)]
+fn archive_with_xattrs(
+    world: &mut CliWorld,
+    archive: String,
+    path: String,
+    list: String,
+    who: String,
+) {
+    let xattrs = list
+        .split(',')
+        .map(|pair| {
+            let (name, value) = pair.split_once('=').expect("name=value");
+            (name.as_bytes().to_vec(), value.as_bytes().to_vec())
+        })
+        .collect();
+    crafted_xattrs(world, &archive, &path, xattrs, who == "someone else");
+}
+
+#[cfg(unix)]
+#[given(
+    expr = "an archive {string} holding {string} with an access list that lets anyone write, owned by me"
+)]
+fn archive_with_acl(world: &mut CliWorld, archive: String, path: String) {
+    /// `ACL_UNDEFINED_ID`: the entry names no user or group.
+    const NO_ID: u32 = u32::MAX;
+    // Version 2, then the owner's, the group's and everyone else's entry:
+    // tag, permissions, id.
+    let mut acl = 2u32.to_le_bytes().to_vec();
+    for (tag, perm) in [(0x01u16, 6u16), (0x04, 4), (0x20, 6)] {
+        acl.extend(tag.to_le_bytes());
+        acl.extend(perm.to_le_bytes());
+        acl.extend(NO_ID.to_le_bytes());
+    }
+    let xattrs = vec![(b"system.posix_acl_access".to_vec(), acl)];
+    crafted_xattrs(world, &archive, &path, xattrs, false);
+}
+
+#[cfg(unix)]
+#[then(regex = r#"^others (can|can't) write "([^"]+)"$"#)]
+fn others_write(world: &mut CliWorld, can: String, path: String) {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = fs::metadata(world.dir().join(&path))
+        .expect("there")
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o002 != 0, can == "can", "{path}: {mode:o}");
+}
+
 #[tokio::main]
 async fn main() {
     CliWorld::cucumber()

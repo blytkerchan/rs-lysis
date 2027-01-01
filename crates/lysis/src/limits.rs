@@ -69,6 +69,21 @@ pub const MAX_LINK_HOPS: LimitSpec = LimitSpec {
     default: 40,
     ceiling: 255,
 };
+/// `max-xattr-size`: largest value of one extended attribute, or of one
+/// Windows security descriptor.
+pub const MAX_XATTR_SIZE: LimitSpec = LimitSpec {
+    name: "max-xattr-size",
+    floor: 1024,
+    default: 64 * 1024,
+    ceiling: 64 * 1024 * 1024,
+};
+/// `max-xattrs`: most extended attributes on one entry.
+pub const MAX_XATTRS: LimitSpec = LimitSpec {
+    name: "max-xattrs",
+    floor: 1,
+    default: 1024,
+    ceiling: 65_536,
+};
 /// `max-zstd-window-log`: largest zstd window, as a power of two, per decode.
 pub const MAX_ZSTD_WINDOW_LOG: LimitSpec = LimitSpec {
     name: "max-zstd-window-log",
@@ -186,7 +201,7 @@ pub fn check_one(spec: &LimitSpec, value: u64) -> Result<()> {
 }
 
 /// How many limits there are.
-pub const COUNT: usize = 11;
+pub const COUNT: usize = 13;
 
 /// Every limit, for listing and for checking a configuration.
 pub const ALL: [LimitSpec; COUNT] = [
@@ -201,6 +216,8 @@ pub const ALL: [LimitSpec; COUNT] = [
     MAX_KEY_EPOCH,
     MAX_MANIFESTS,
     MAX_LINK_HOPS,
+    MAX_XATTR_SIZE,
+    MAX_XATTRS,
 ];
 
 /// The limits a reader applies.
@@ -228,6 +245,10 @@ pub struct ReaderLimits {
     pub max_manifests: u64,
     /// See [`MAX_LINK_HOPS`].
     pub max_link_hops: u64,
+    /// See [`MAX_XATTR_SIZE`].
+    pub max_xattr_size: u64,
+    /// See [`MAX_XATTRS`].
+    pub max_xattrs: u64,
 }
 
 impl Default for ReaderLimits {
@@ -244,6 +265,8 @@ impl Default for ReaderLimits {
             max_key_epoch: MAX_KEY_EPOCH.default,
             max_manifests: MAX_MANIFESTS.default,
             max_link_hops: MAX_LINK_HOPS.default,
+            max_xattr_size: MAX_XATTR_SIZE.default,
+            max_xattrs: MAX_XATTRS.default,
         }
     }
 }
@@ -264,6 +287,8 @@ impl ReaderLimits {
             (MAX_KEY_EPOCH, self.max_key_epoch),
             (MAX_MANIFESTS, self.max_manifests),
             (MAX_LINK_HOPS, self.max_link_hops),
+            (MAX_XATTR_SIZE, self.max_xattr_size),
+            (MAX_XATTRS, self.max_xattrs),
         ]
     }
 
@@ -283,6 +308,8 @@ impl ReaderLimits {
             max_key_epoch: v[8],
             max_manifests: v[9],
             max_link_hops: v[10],
+            max_xattr_size: v[11],
+            max_xattrs: v[12],
         }
     }
 
@@ -304,9 +331,9 @@ mod tests {
 
     #[test]
     fn values_round_trip() {
-        let l = ReaderLimits::from_values([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+        let l = ReaderLimits::from_values([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
         let v: Vec<u64> = l.values().iter().map(|x| x.1).collect();
-        assert_eq!(v, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+        assert_eq!(v, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
         for (i, (spec, _)) in l.values().iter().enumerate() {
             assert_eq!(*spec, ALL[i]);
         }

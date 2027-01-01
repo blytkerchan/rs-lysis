@@ -24,6 +24,8 @@ pub mod links;
 pub mod names;
 pub mod restore;
 pub mod steps;
+pub use lysis_winacl::winsd;
+pub mod xattrs;
 
 /// The DER crate the format types are built on, so callers (and the fuzz
 /// targets) encode and decode with the same version.

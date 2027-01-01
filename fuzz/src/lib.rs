@@ -1373,6 +1373,16 @@ mod tests {
         }
     }
 
+    /// SYSTEM as owner and group, and an access list that allows it.
+    const SECURITY_DESCRIPTOR: [u8; 72] = [
+        1, 0, 4, 0x80, 20, 0, 0, 0, 32, 0, 0, 0, 0, 0, 0, 0, 44, 0, 0, 0, // header
+        1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0, // owner
+        1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0, // group
+        2, 0, 28, 0, 1, 0, 0, 0, // DACL header
+        0, 0, 20, 0, 0xff, 0x01, 0x1f, 0x00, // allowed, full access
+        1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0, // its SID
+    ];
+
     fn metadata_archive(opts: &lysis::archive::Options) -> Vec<u8> {
         use lysis::archive::{ArchiveWriter, FileMeta};
         use lysis::format::Principal;
@@ -1393,6 +1403,9 @@ mod tests {
             owner: who(1000, "ron"),
             group: who(100, "users"),
             win_attributes: Some(0x21),
+            xattrs: vec![(b"user.mime_type".to_vec(), b"text/plain".to_vec())],
+            win_security: Some(SECURITY_DESCRIPTOR.to_vec()),
+            ..FileMeta::default()
         };
         let mut w = ArchiveWriter::create(Cursor::new(Vec::new()), opts.clone()).expect("create");
         w.add_reader("a.txt", &mut &b"alpha alpha alpha"[..], meta(Some(0o4755)))
@@ -1453,6 +1466,12 @@ mod tests {
             let a = &r.manifest().files[0];
             assert_eq!(a.mode, Some(0o600), "{name}");
             assert!(a.meta.as_ref().is_some_and(|m| m.owner.is_some()), "{name}");
+            assert!(
+                a.meta
+                    .as_ref()
+                    .is_some_and(|m| m.xattrs.is_some() && m.win_security.is_some()),
+                "{name}"
+            );
             open_archive(&bytes);
             encrypted_archive(&bytes);
             extract(&bytes);

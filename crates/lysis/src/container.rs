@@ -372,6 +372,7 @@ fn check_manifest(
     hash: HashAlgorithm,
     header_digest: &Digest,
     keyed: Option<&Digester>,
+    limits: MetaLimits,
 ) -> Result<()> {
     // Only an encrypted archive cuts with an epoch's own gear tables, and it
     // never cuts with the public ones.
@@ -428,7 +429,7 @@ fn check_manifest(
     for f in &m.files {
         check_path(&f.path)?;
         check_content_digest(&f.content, keyed, "a file entry")?;
-        check_meta(&f.path, f.mode, f.meta.as_ref())?;
+        check_meta(&f.path, f.mode, f.meta.as_ref(), limits)?;
     }
     if let Some(folders) = &m.empty_folders {
         if folders.is_empty() {
@@ -441,7 +442,7 @@ fn check_manifest(
         }
         for f in folders {
             check_path(&f.path)?;
-            check_meta(&f.path, f.mode, f.meta.as_ref())?;
+            check_meta(&f.path, f.mode, f.meta.as_ref(), limits)?;
         }
     }
     if let Some(links) = &m.links {
@@ -456,7 +457,13 @@ fn check_manifest(
         for l in links {
             check_path(&l.path)?;
             crate::links::check_target(&l.target)?;
-            check_meta(&l.path, None, l.meta.as_ref())?;
+            check_meta(&l.path, None, l.meta.as_ref(), limits)?;
+            if l.meta.as_ref().is_some_and(|m| m.win_security.is_some()) {
+                return format_err(format!(
+                    "{:?}: a link has no security descriptor (Windows would apply it to what the link points to)",
+                    l.path
+                ));
+            }
         }
     }
     if let Some(removed) = &m.removed {
@@ -602,7 +609,12 @@ fn same_link(base: &LinkEntry, new: &LinkEntry) -> bool {
 /// couldn't have written them: a mode past 12 bits, metadata with nothing
 /// in it, Windows attributes a program can't set, or a bad owner or group
 /// name.
-fn check_meta(path: &str, mode: Option<u32>, meta: Option<&EntryMetadata>) -> Result<()> {
+fn check_meta(
+    path: &str,
+    mode: Option<u32>,
+    meta: Option<&EntryMetadata>,
+    limits: MetaLimits,
+) -> Result<()> {
     if mode.is_some_and(|m| m > 0o7777) {
         return format_err(format!("the mode of {path:?} has more than 12 bits"));
     }
@@ -620,13 +632,107 @@ fn check_meta(path: &str, mode: Option<u32>, meta: Option<&EntryMetadata>) -> Re
             "the Windows attributes of {path:?} aren't ones a program can set"
         ));
     }
-    match [&meta.owner, &meta.group]
+    if let Some(why) = [&meta.owner, &meta.group]
         .into_iter()
         .flatten()
         .find_map(principal_problem)
     {
-        Some(why) => format_err(format!("{path:?}: {why}")),
-        None => Ok(()),
+        return format_err(format!("{path:?}: {why}"));
+    }
+    if let Some(list) = &meta.xattrs {
+        check_xattrs(path, list, limits)?;
+    }
+    if let Some(sd) = &meta.win_security {
+        if sd.as_bytes().len() as u64 > limits.max_xattr_size {
+            return format_err(format!(
+                "the security descriptor of {path:?} is past max-xattr-size ({} octets)",
+                limits.max_xattr_size
+            ));
+        }
+        if let Some(why) = crate::winsd::problem(sd.as_bytes()) {
+            return format_err(format!("the security descriptor of {path:?}: {why}"));
+        }
+    }
+    Ok(())
+}
+
+/// The reader limits a manifest's metadata is held to.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct MetaLimits {
+    /// See [`crate::limits::MAX_XATTR_SIZE`].
+    pub max_xattr_size: u64,
+    /// See [`crate::limits::MAX_XATTRS`].
+    pub max_xattrs: u64,
+}
+
+impl MetaLimits {
+    /// The limits `limits` sets.
+    pub(crate) const fn of(limits: &ReaderLimits) -> Self {
+        Self {
+            max_xattr_size: limits.max_xattr_size,
+            max_xattrs: limits.max_xattrs,
+        }
+    }
+}
+
+/// Refuse an entry's extended attributes when a writer couldn't have
+/// written them: an empty list, one past `max-xattrs`, names out of order
+/// or repeated or malformed, or a value past `max-xattr-size`.
+fn check_xattrs(
+    path: &str,
+    list: &[crate::format::ExtendedAttribute],
+    limits: MetaLimits,
+) -> Result<()> {
+    if list.is_empty() {
+        return format_err(format!(
+            "the extended attributes of {path:?} are there but empty"
+        ));
+    }
+    if list.len() as u64 > limits.max_xattrs {
+        return format_err(format!(
+            "{path:?} has more than max-xattrs ({}) extended attributes",
+            limits.max_xattrs
+        ));
+    }
+    if list
+        .windows(2)
+        .any(|w| w[0].name.as_bytes() >= w[1].name.as_bytes())
+    {
+        return format_err(format!(
+            "the extended attributes of {path:?} are not sorted and unique"
+        ));
+    }
+    for x in list {
+        if let Some(why) = xattr_name_problem(&x.name) {
+            return format_err(format!("an extended attribute of {path:?}: {why}"));
+        }
+        if x.value.as_bytes().len() as u64 > limits.max_xattr_size {
+            return format_err(format!(
+                "the extended attribute {:?} of {path:?} is past max-xattr-size ({} octets)",
+                x.name, limits.max_xattr_size
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The longest extended attribute name, in octets, as Linux's.
+pub const MAX_XATTR_NAME: usize = 255;
+
+/// What is wrong with an extended attribute's name, in words: empty,
+/// longer than [`MAX_XATTR_NAME`] octets, or holding a NUL or another
+/// control character, which could rewrite a terminal a note is shown on.
+pub(crate) fn xattr_name_problem(name: &str) -> Option<String> {
+    if name.is_empty() {
+        Some("its name is empty".into())
+    } else if name.len() > MAX_XATTR_NAME {
+        Some(format!("its name is longer than {MAX_XATTR_NAME} octets"))
+    } else if name.contains('\0') {
+        Some("its name holds a NUL".into())
+    } else if name.chars().any(char::is_control) {
+        Some("its name has a control character".into())
+    } else {
+        None
     }
 }
 
@@ -1354,6 +1460,8 @@ struct ReaderState {
     max_manifests: u64,
     /// See [`crate::limits::MAX_LINK_HOPS`].
     max_link_hops: u64,
+    /// The limits on each entry's metadata.
+    meta_limits: MetaLimits,
     /// Most records [`ReaderState::check_chain`] walks before it gives up.
     max_records: usize,
     max_blob_prefix: u64,
@@ -1498,6 +1606,7 @@ impl ReaderState {
             hash,
             &header_digest,
             sealed.as_ref().map(|s| &s.digester),
+            MetaLimits::of(limits),
         )?;
         if let Some(s) = &sealed
             && manifest.blobs.iter().any(|b| b.offset < s.key_epoch.1)
@@ -1539,6 +1648,7 @@ impl ReaderState {
             max_manifest,
             max_manifests: limits.max_manifests,
             max_link_hops: limits.max_link_hops,
+            meta_limits: MetaLimits::of(limits),
             max_records: usize::try_from(limits.max_records).unwrap_or(usize::MAX),
             max_blob_prefix: limits.max_blob_prefix,
             chain_table: Vec::new(),
@@ -1716,7 +1826,13 @@ impl ReaderState {
                         }
                     };
                     let m = st.unseal(&sm, offset, before, self.max_manifest)?;
-                    check_manifest(&m, hash, &self.header_digest, Some(&st.digester))?;
+                    check_manifest(
+                        &m,
+                        hash,
+                        &self.header_digest,
+                        Some(&st.digester),
+                        self.meta_limits,
+                    )?;
                     m
                 }
                 None => Manifest::from_der(&value)?,
@@ -1728,7 +1844,7 @@ impl ReaderState {
             }
             check_previous_pair(&m, hash)?;
             if sealed.is_none() {
-                check_manifest(&m, hash, &self.header_digest, None)?;
+                check_manifest(&m, hash, &self.header_digest, None, self.meta_limits)?;
             }
             count += m.transforms_used.as_ref().map_or(0, Vec::len) as u64;
             crate::steps::check_count(count, self.max_plugin_steps)?;
@@ -1932,6 +2048,7 @@ impl ReaderState {
                 hash,
                 &self.header_digest,
                 self.sealed.as_ref().map(|s| &s.digester),
+                self.meta_limits,
             )?;
             &decoded
         };
