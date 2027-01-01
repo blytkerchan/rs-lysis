@@ -1405,6 +1405,7 @@ mod tests {
             win_attributes: Some(0x21),
             xattrs: vec![(b"user.mime_type".to_vec(), b"text/plain".to_vec())],
             win_security: Some(SECURITY_DESCRIPTOR.to_vec()),
+            unread: None,
         };
         let mut w = ArchiveWriter::create(Cursor::new(Vec::new()), opts.clone()).expect("create");
         w.add_reader("a.txt", &mut &b"alpha alpha alpha"[..], meta(Some(0o4755)))

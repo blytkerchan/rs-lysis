@@ -924,6 +924,11 @@ impl Settings {
                 .limits()
                 .max_link_hops
                 .min(limits::MAX_LINK_HOPS.default),
+            max_xattr_size: self
+                .limits()
+                .max_xattr_size
+                .min(limits::MAX_XATTR_SIZE.default),
+            max_xattrs: self.limits().max_xattrs.min(limits::MAX_XATTRS.default),
             chunking: self.chunking.options(),
             encryption: None,
             record: self.record_metadata.value,

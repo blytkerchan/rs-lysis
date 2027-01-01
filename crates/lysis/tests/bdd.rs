@@ -4294,6 +4294,7 @@ fn full_meta() -> FileMeta {
             (b"user.a".to_vec(), b"1".to_vec()),
         ],
         win_security: Some(SECURITY_DESCRIPTOR.to_vec()),
+        unread: None,
     }
 }
 
@@ -4559,7 +4560,7 @@ fn add_big_xattr(world: &mut LibWorld, path: String, n: usize) {
 }
 
 /// Add `path` with `meta` to the open writer.
-fn add_with_meta(world: &mut LibWorld, path: &str, meta: FileMeta) {
+fn add_file_meta(world: &mut LibWorld, path: &str, meta: FileMeta) {
     world
         .archive_writer
         .as_mut()
@@ -4575,7 +4576,7 @@ fn add_escaped_xattr(world: &mut LibWorld, path: String, a: String, b: String) {
     let xattrs = [a.as_str(), "user.\u{1b}[31m", b.as_str()]
         .map(|n| (n.as_bytes().to_vec(), b"1".to_vec()))
         .to_vec();
-    add_with_meta(
+    add_file_meta(
         world,
         &path,
         FileMeta {
@@ -4590,7 +4591,7 @@ fn add_escaped_xattr(world: &mut LibWorld, path: String, a: String, b: String) {
 )]
 fn add_three_xattrs(world: &mut LibWorld, path: String, a: String, b: String, c: String) {
     let xattrs = [a, b, c].map(|n| (n.into_bytes(), b"1".to_vec())).to_vec();
-    add_with_meta(
+    add_file_meta(
         world,
         &path,
         FileMeta {
@@ -4603,10 +4604,10 @@ fn add_three_xattrs(world: &mut LibWorld, path: String, a: String, b: String, c:
 #[when(expr = "I add the file {string} whose extended attributes couldn't be read")]
 fn add_unread_xattrs(world: &mut LibWorld, path: String) {
     let meta = FileMeta {
-        unread: Some("Permission denied (os error 13)".into()),
+        unread: Some("couldn't be read: Permission denied (os error 13)".into()),
         ..FileMeta::default()
     };
-    add_with_meta(world, &path, meta);
+    add_file_meta(world, &path, meta);
 }
 
 #[given(expr = "a new archive that records at most {int} extended attribute per entry")]

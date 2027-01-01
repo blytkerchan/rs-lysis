@@ -458,6 +458,12 @@ fn check_manifest(
             check_path(&l.path)?;
             crate::links::check_target(&l.target)?;
             check_meta(&l.path, None, l.meta.as_ref(), limits)?;
+            if l.meta.as_ref().is_some_and(|m| m.win_security.is_some()) {
+                return format_err(format!(
+                    "{:?}: a link has no security descriptor (Windows would apply it to what the link points to)",
+                    l.path
+                ));
+            }
         }
     }
     if let Some(removed) = &m.removed {
@@ -714,7 +720,8 @@ fn check_xattrs(
 pub const MAX_XATTR_NAME: usize = 255;
 
 /// What is wrong with an extended attribute's name, in words: empty,
-/// longer than [`MAX_XATTR_NAME`] octets, or holding a NUL.
+/// longer than [`MAX_XATTR_NAME`] octets, or holding a NUL or another
+/// control character, which could rewrite a terminal a note is shown on.
 pub(crate) fn xattr_name_problem(name: &str) -> Option<String> {
     if name.is_empty() {
         Some("its name is empty".into())
@@ -722,6 +729,8 @@ pub(crate) fn xattr_name_problem(name: &str) -> Option<String> {
         Some(format!("its name is longer than {MAX_XATTR_NAME} octets"))
     } else if name.contains('\0') {
         Some("its name holds a NUL".into())
+    } else if name.chars().any(char::is_control) {
+        Some("its name has a control character".into())
     } else {
         None
     }

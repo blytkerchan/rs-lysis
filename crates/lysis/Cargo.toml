@@ -33,14 +33,13 @@ aes-gcm-siv = { version = "=0.12.1", default-features = false, features = ["aes"
 zeroize = "1.9.2"
 subtle = "2.6.1"
 getrandom = "0.4.4"
+# The plain-Rust security descriptor check (every system), and on Windows
+# file attributes and security descriptors through the Win32 API.
+lysis-winacl.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 # Extract walks folders relative to open handles, never through a link.
 rustix = { workspace = true, features = ["fs"] }
-
-[target.'cfg(windows)'.dependencies]
-# Extract sets Windows' file attributes through the Win32 API.
-lysis-winacl.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true

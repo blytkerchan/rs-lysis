@@ -486,9 +486,9 @@ fn create(
     });
     if let (n, Some(first)) = &report.left_out {
         let what = if *n == 1 {
-            "1 time or name".into()
+            "1 metadata item".into()
         } else {
-            format!("{n} times or names")
+            format!("{n} metadata items")
         };
         writeln!(
             err,

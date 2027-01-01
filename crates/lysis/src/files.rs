@@ -248,10 +248,11 @@ fn link_text(target: &Path) -> Option<String> {
 /// attributes, or on Windows its security descriptor.
 #[must_use]
 pub fn meta_at(path: &Path, meta: &fs::Metadata) -> FileMeta {
-    let (xattrs, win_security) = crate::xattrs::at(path, meta.file_type().is_symlink());
+    let extras = crate::xattrs::at(path, meta.file_type().is_symlink());
     FileMeta {
-        xattrs,
-        win_security,
+        xattrs: extras.xattrs,
+        win_security: extras.win_security,
+        unread: extras.unread,
         ..meta_of(meta)
     }
 }
@@ -261,10 +262,11 @@ pub fn meta_at(path: &Path, meta: &fs::Metadata) -> FileMeta {
 /// descriptor.
 #[must_use]
 pub fn meta_of_open(file: &fs::File, meta: &fs::Metadata) -> FileMeta {
-    let (xattrs, win_security) = crate::xattrs::of(file);
+    let extras = crate::xattrs::of(file);
     FileMeta {
-        xattrs,
-        win_security,
+        xattrs: extras.xattrs,
+        win_security: extras.win_security,
+        unread: extras.unread,
         ..meta_of(meta)
     }
 }
@@ -286,6 +288,7 @@ pub fn meta_of(meta: &fs::Metadata) -> FileMeta {
         win_attributes: win_attributes_of(meta),
         xattrs: Vec::new(),
         win_security: None,
+        unread: None,
     }
 }
 
@@ -720,7 +723,13 @@ trait Staging {
     /// Make the symbolic link `name` in the folder `dirs` (made as needed,
     /// never through a link). Gives why its owner couldn't be set, if it
     /// couldn't.
-    fn link(&mut self, dirs: &[&str], name: &str, link: &LinkToMake<'_>) -> Result<Option<String>>;
+    fn link(
+        &mut self,
+        dirs: &[&str],
+        name: &str,
+        link: &LinkToMake<'_>,
+        tally: &mut crate::restore::Tally,
+    ) -> Result<Option<String>>;
     /// Remove every temp file not yet moved, and the folders this made.
     fn abandon(&mut self);
 }
@@ -797,28 +806,39 @@ fn extract_to(
     let mut tally = crate::restore::Tally::default();
     let names = crate::names::Names::system();
     let result = stage_and_commit(reader, place, &entries, &folders, opts, &mut tally).and_then(
-        |mut report| {
+        |(mut report, descriptors)| {
             // After every file, so nothing is ever written through one.
             for ((entry, to), dir_link) in links.iter().zip(placed) {
                 let mut parts: Vec<&str> = to.split('/').collect();
                 let name = parts.pop().unwrap_or_default();
+                let want = crate::restore::wanted(
+                    &opts.restore,
+                    entry.modified,
+                    None,
+                    entry.meta.as_ref(),
+                    names,
+                    &mut tally,
+                );
+                // A link gets no extended attributes or security
+                // descriptor: either would be set on what it points to.
                 let made = LinkToMake {
                     target: &entry.target,
                     dir_link,
                     overwrite: opts.overwrite,
-                    want: crate::restore::wanted(
-                        &opts.restore,
-                        entry.modified,
-                        None,
-                        entry.meta.as_ref(),
-                        names,
-                        &mut tally,
-                    ),
+                    want: crate::restore::Wanted {
+                        xattrs: Vec::new(),
+                        win_security: None,
+                        ..want
+                    },
                 };
-                if let Some(why) = place.link(&parts, name, &made)? {
+                if let Some(why) = place.link(&parts, name, &made, &mut tally)? {
                     tally.unset(why);
                 }
                 report.links += 1;
+            }
+            // Last, once nothing more goes into any folder.
+            for (file, sd) in &descriptors {
+                crate::restore::apply_security(file, sd, &mut tally);
             }
             report.notes = tally.notes();
             Ok(report)
@@ -830,6 +850,13 @@ fn extract_to(
     result
 }
 
+/// A file or folder still open, and the security descriptor it gets
+/// once everything is in place.
+type Descriptor = (fs::File, Vec<u8>);
+
+/// Stage every file and make every folder, with their metadata, then move
+/// the files into place. Gives the report and the security descriptors
+/// still to apply: the files', then the folders' deepest first.
 fn stage_and_commit(
     reader: &mut dyn Extract,
     place: &mut dyn Staging,
@@ -837,10 +864,11 @@ fn stage_and_commit(
     folders: &[(FolderEntry, String)],
     opts: &ExtractOptions,
     tally: &mut crate::restore::Tally,
-) -> Result<ExtractReport> {
+) -> Result<(ExtractReport, Vec<Descriptor>)> {
     let names = crate::names::Names::system();
     let mut report = ExtractReport::default();
     let mut staged = Vec::with_capacity(entries.len());
+    let mut descriptors = Vec::new();
     for (entry, to) in entries {
         let mut parts: Vec<&str> = to.split('/').collect();
         let name = parts.pop().unwrap_or_default();
@@ -857,15 +885,21 @@ fn stage_and_commit(
         // The temp file is made 0600; a file with no mode to set gets what
         // a new file would.
         want.mode = want.mode.or(Some(opts.restore.file_default()));
+        let sd = want.win_security.take();
         crate::restore::apply(&file, &want, tally)?;
         file.sync_all()?;
+        if let Some(sd) = sd {
+            descriptors.push((file, sd));
+        }
         staged.push((slot, name));
     }
     // Before any file moves into place, so a failure leaves nothing. Only
     // a folder this made gets the archive's times, owner and mode.
+    let mut folder_descriptors = Vec::new();
     for (entry, p) in folders {
-        if let Some(dir) = place.folder(&p.split('/').collect::<Vec<_>>())? {
-            let want = crate::restore::wanted(
+        let parts: Vec<&str> = p.split('/').collect();
+        if let Some(dir) = place.folder(&parts)? {
+            let mut want = crate::restore::wanted(
                 &opts.restore,
                 entry.modified,
                 entry.mode,
@@ -873,7 +907,11 @@ fn stage_and_commit(
                 names,
                 tally,
             );
+            let sd = want.win_security.take();
             crate::restore::apply(&dir, &want, tally)?;
+            if let Some(sd) = sd {
+                folder_descriptors.push((parts.len(), dir, sd));
+            }
         }
         report.folders += 1;
     }
@@ -881,7 +919,9 @@ fn stage_and_commit(
         place.commit(slot, name, opts.overwrite)?;
         report.files += 1;
     }
-    Ok(report)
+    folder_descriptors.sort_by_key(|d| std::cmp::Reverse(d.0));
+    descriptors.extend(folder_descriptors.into_iter().map(|(_, dir, sd)| (dir, sd)));
+    Ok((report, descriptors))
 }
 
 /// A temp file name no other run is likely to pick.
@@ -1081,6 +1121,7 @@ mod imp {
             dirs: &[&str],
             name: &str,
             link: &LinkToMake<'_>,
+            _tally: &mut crate::restore::Tally,
         ) -> Result<Option<String>> {
             let at = self.descend(dirs, true)?;
             let mut shown = dirs.to_vec();
@@ -1309,6 +1350,7 @@ mod imp {
             dirs: &[&str],
             name: &str,
             link: &LinkToMake<'_>,
+            tally: &mut crate::restore::Tally,
         ) -> Result<Option<String>> {
             use std::os::windows::fs::{FileTypeExt, OpenOptionsExt};
             /// Lets `CreateFileW` open a folder, or a link to one.
@@ -1353,8 +1395,7 @@ mod imp {
                     .access_mode(FILE_WRITE_ATTRIBUTES)
                     .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
                     .open(&at)?;
-                let mut tally = crate::restore::Tally::default();
-                crate::restore::apply(&file, &link.want, &mut tally)?;
+                crate::restore::apply(&file, &link.want, tally)?;
             }
             Ok(None)
         }

@@ -54,9 +54,11 @@ pub enum Xattrs {
     None,
     /// The `user.` namespace only: the default.
     User,
-    /// Every one, `security.`, `trusted.` and `system.` too, which hold
-    /// ACLs, SELinux labels and file capabilities. A file capability comes
-    /// back only as the set-id bits do.
+    /// `security.`, `trusted.` and `system.` too, which hold ACLs,
+    /// SELinux labels and file capabilities. An access list comes back only
+    /// with the exact permission bits, an attribute that grants privileges
+    /// only as the set-id bits do, and an overlay's own never
+    /// ([`crate::xattrs::Kind`]).
     All,
 }
 
@@ -214,10 +216,13 @@ pub(crate) struct Wanted {
     pub win_attributes: Option<u32>,
     /// The extended attributes to set, in order.
     pub xattrs: Vec<(String, Vec<u8>)>,
-    /// Whether a file capability among them comes back at all: only with
-    /// the set-id bits, and then only for an entry owned by its recorded
-    /// owner.
-    pub capability_allowed: bool,
+    /// Whether an attribute that grants privileges comes back at all:
+    /// only with the set-id bits, and then only for a file owned by its
+    /// recorded owner.
+    pub privileged_allowed: bool,
+    /// Whether the permission bits are set exactly as recorded, so an
+    /// access list, which sets them too, may come back.
+    pub exact_mode: bool,
     /// The security descriptor to apply, on Windows with `--same-owner`.
     #[cfg_attr(not(windows), allow(dead_code))]
     pub win_security: Option<Vec<u8>>,
@@ -235,8 +240,15 @@ pub(crate) struct Tally {
     /// Extended attributes the system refused, and the first reason.
     xattrs_unset: usize,
     first_xattr_error: Option<String>,
-    /// File capabilities left off, as set-id bits are.
-    capabilities_dropped: usize,
+    /// Attributes that grant privileges, left off as set-id bits are.
+    privileged_dropped: usize,
+    /// Access lists left off, as the permission bits aren't exact.
+    access_lists_dropped: usize,
+    /// An overlay file system's own attributes, never set.
+    overlay_dropped: usize,
+    /// Security descriptors Windows refused, and the first reason.
+    security_unset: usize,
+    first_security_error: Option<String>,
 }
 
 impl Tally {
@@ -283,16 +295,38 @@ impl Tally {
             };
             format!("{what} couldn't be set: {why}")
         });
-        let caps = (self.capabilities_dropped > 0).then(|| {
-            let n = self.capabilities_dropped;
-            let what = if n == 1 {
-                "1 file capability was".to_owned()
-            } else {
-                format!("{n} file capabilities were")
-            };
-            format!(
-                "{what} left off: a capability comes back only with --preserve-setid, for an entry owned by its recorded owner"
-            )
+        let counted = |n: usize, one: &str, many: &str, why: &str| {
+            (n > 0).then(|| {
+                let what = if n == 1 {
+                    format!("1 {one} was")
+                } else {
+                    format!("{n} {many} were")
+                };
+                format!("{what} left off: {why}")
+            })
+        };
+        let privileged = counted(
+            self.privileged_dropped,
+            "extended attribute that grants privileges",
+            "extended attributes that grant privileges",
+            "a file capability, a trusted. attribute and the like come back only with --xattrs all and --preserve-setid, for a file owned by its recorded owner",
+        );
+        let access_lists = counted(
+            self.access_lists_dropped,
+            "access list",
+            "access lists",
+            "an access list sets the permission bits too, so it comes back only when they are set exactly (--same-permissions)",
+        );
+        let overlay = counted(
+            self.overlay_dropped,
+            "overlay attribute",
+            "overlay attributes",
+            "an overlay file system's own attributes are never set back",
+        );
+        let security = self.first_security_error.as_ref().map(|why| {
+            let n = self.security_unset;
+            let entries = if n == 1 { "entry" } else { "entries" };
+            format!("the security descriptor of {n} {entries} couldn't be set: {why}")
         });
         [
             names(self.unknown_owners.len(), "owner"),
@@ -300,7 +334,10 @@ impl Tally {
             unset,
             dropped,
             xattrs,
-            caps,
+            privileged,
+            access_lists,
+            overlay,
+            security,
         ]
         .into_iter()
         .flatten()
@@ -349,12 +386,15 @@ pub(crate) fn wanted(
             .flatten()
             .filter(|x| match restore.xattrs {
                 Xattrs::None => false,
-                Xattrs::User => crate::xattrs::is_user(&x.name),
+                // An overlay's user. attribute is kept, to be counted as
+                // left off.
+                Xattrs::User => x.name.starts_with("user."),
                 Xattrs::All => true,
             })
             .map(|x| (x.name.clone(), x.value.as_bytes().to_vec()))
             .collect(),
-        capability_allowed: restore.setid,
+        privileged_allowed: restore.setid,
+        exact_mode: restore.mode && restore.taken() == 0,
         win_security: meta
             .win_security
             .filter(|_| restore.owner.is_some())
@@ -411,9 +451,11 @@ fn id_of(
 }
 
 /// Set `want` on the open `file`: its owner first, as a change of owner
-/// clears the set-id bits, then its mode, its times, and last its Windows
-/// attributes, as read-only would stop the rest. An owner that can't be
-/// set goes in `tally`, and the rest is still set.
+/// clears the set-id bits, then its mode, its extended attributes, its
+/// times, and last its Windows attributes, as read-only would stop the
+/// rest. An owner that can't be set goes in `tally`, and the rest is
+/// still set. The security descriptor isn't set here: see
+/// [`apply_security`].
 ///
 /// # Errors
 /// `Io` when the mode, the times or the attributes can't be set.
@@ -431,11 +473,6 @@ pub(crate) fn apply(file: &fs::File, want: &Wanted, tally: &mut Tally) -> Result
         set_mode(file, kept)?;
     }
     set_xattrs(file, want, tally)?;
-    if let Some(sd) = &want.win_security
-        && let Err(e) = set_win_security(file, sd)
-    {
-        tally.unset(e.to_string());
-    }
     if let Some(times) = file_times(want) {
         file.set_times(times)?;
     }
@@ -446,36 +483,74 @@ pub(crate) fn apply(file: &fs::File, want: &Wanted, tally: &mut Tally) -> Result
 }
 
 /// Set `want`'s extended attributes on `file`, each the system refuses
-/// counted in `tally`. A file capability is set only when allowed and the
-/// file is owned by its recorded owner, as a set-uid bit is kept.
+/// counted in `tally`. An overlay's own attribute is never set, an access
+/// list only when the permission bits are exact, and an attribute that
+/// grants privileges only when allowed and `file` is a regular file owned
+/// by its recorded owner, as a set-uid bit is kept.
 fn set_xattrs(file: &fs::File, want: &Wanted, tally: &mut Tally) -> Result<()> {
+    use crate::xattrs::Kind;
     if want.xattrs.is_empty() {
         return Ok(());
     }
-    let owned = matches!(want.setid_for.0, Some(uid) if uid == owner_of(file)?.0);
+    let meta = file.metadata()?;
+    let privileged_ok = want.privileged_allowed
+        && meta.is_file()
+        && matches!(want.setid_for.0, Some(uid) if uid == owner_of(file)?.0);
     for (name, value) in &want.xattrs {
-        if name == crate::xattrs::CAPABILITY && !(want.capability_allowed && owned) {
-            tally.capabilities_dropped += 1;
-            continue;
+        match crate::xattrs::kind(name) {
+            Kind::Overlay => {
+                tally.overlay_dropped += 1;
+                continue;
+            }
+            Kind::AccessList if !want.exact_mode => {
+                tally.access_lists_dropped += 1;
+                continue;
+            }
+            Kind::Privileged if !privileged_ok => {
+                tally.privileged_dropped += 1;
+                continue;
+            }
+            Kind::User | Kind::AccessList | Kind::Label | Kind::Privileged => {}
         }
         if let Err(e) = crate::xattrs::set(file, name, value) {
             tally.xattrs_unset += 1;
             tally
                 .first_xattr_error
-                .get_or_insert_with(|| format!("{name}: {e}"));
+                .get_or_insert_with(|| format!("{name:?}: {e}"));
         }
     }
     Ok(())
 }
 
+/// Apply the security descriptor `sd` to the open `file`, after every
+/// file and link is in place, so an access list that keeps this user out
+/// can't stop the extract or leave temp files behind. What Windows
+/// refuses goes in `tally`.
+pub(crate) fn apply_security(file: &fs::File, sd: &[u8], tally: &mut Tally) {
+    count_security(set_win_security(file, sd), tally);
+}
+
+/// Count in `tally` what of a security descriptor went unset.
+fn count_security(result: std::io::Result<Option<std::io::Error>>, tally: &mut Tally) {
+    match result {
+        Ok(None) => {}
+        Ok(Some(owner)) => tally.unset(owner.to_string()),
+        Err(e) => {
+            tally.security_unset += 1;
+            tally.first_security_error.get_or_insert(e.to_string());
+        }
+    }
+}
+
 #[cfg(windows)]
-fn set_win_security(file: &fs::File, sd: &[u8]) -> std::io::Result<()> {
+fn set_win_security(file: &fs::File, sd: &[u8]) -> std::io::Result<Option<std::io::Error>> {
     lysis_winacl::set_security(file, sd)
 }
 
+/// Only Windows has security descriptors to set.
 #[cfg(not(windows))]
-const fn set_win_security(_file: &fs::File, _sd: &[u8]) -> std::io::Result<()> {
-    Ok(())
+const fn set_win_security(_file: &fs::File, _sd: &[u8]) -> std::io::Result<Option<std::io::Error>> {
+    Ok(None)
 }
 
 /// The set-uid bit of `mode`: kept only when `owner` (the entry's uid and
@@ -713,6 +788,43 @@ mod tests {
         let mut one = Tally::default();
         one.unset("no".into());
         assert_eq!(one.notes(), ["the owner of 1 entry couldn't be set: no"]);
+    }
+
+    #[test]
+    fn a_descriptor_windows_refuses_is_counted() {
+        let mut t = Tally::default();
+        count_security(Ok(None), &mut t);
+        assert!(t.notes().is_empty());
+        count_security(Ok(Some(std::io::Error::other("not this owner"))), &mut t);
+        count_security(Err(std::io::Error::other("denied")), &mut t);
+        count_security(Err(std::io::Error::other("again")), &mut t);
+        assert_eq!(
+            t.notes(),
+            [
+                "the owner of 1 entry couldn't be set: not this owner",
+                "the security descriptor of 2 entries couldn't be set: denied",
+            ]
+        );
+        let mut one = Tally::default();
+        count_security(Err(std::io::Error::other("denied")), &mut one);
+        assert_eq!(
+            one.notes(),
+            ["the security descriptor of 1 entry couldn't be set: denied"]
+        );
+    }
+
+    #[test]
+    fn attributes_left_off_are_counted_in_the_singular_too() {
+        let t = Tally {
+            privileged_dropped: 1,
+            access_lists_dropped: 1,
+            overlay_dropped: 1,
+            ..Tally::default()
+        };
+        let notes = t.notes();
+        assert!(notes[0].starts_with("1 extended attribute that grants privileges was left off"));
+        assert!(notes[1].starts_with("1 access list was left off"));
+        assert!(notes[2].starts_with("1 overlay attribute was left off"));
     }
 
     #[test]

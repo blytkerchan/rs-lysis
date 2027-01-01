@@ -9,21 +9,27 @@
 use std::fs;
 use std::path::Path;
 
-/// What is read of one entry: its extended attributes (name and value)
-/// and its security descriptor.
-pub type Extras = (Vec<(Vec<u8>, Vec<u8>)>, Option<Vec<u8>>);
+/// What is read of one entry: its extended attributes (name and value),
+/// its security descriptor, and why some couldn't be read, if that
+/// happened.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Extras {
+    pub xattrs: Attributes,
+    pub win_security: Option<Vec<u8>>,
+    pub unread: Option<String>,
+}
+
+/// Extended attributes, as names and values.
+pub type Attributes = Vec<(Vec<u8>, Vec<u8>)>;
 
 /// Fills a buffer with a list of names and says how much it filled.
 type ListFn<'a> = &'a dyn Fn(&mut Vec<u8>) -> std::io::Result<usize>;
 /// Fills a buffer with the value of the named attribute.
 type GetFn<'a> = &'a dyn Fn(&[u8], &mut Vec<u8>) -> std::io::Result<usize>;
 
-/// How many times a read is tried again when an attribute grows between
-/// asking its size and reading it.
-const TRIES: usize = 4;
-
 /// The extended attributes, or security descriptor, of what is at `path`,
-/// never following a link (`link` says it is one).
+/// never following a link, even one swapped in after the walk looked
+/// (`link` says the walk found one).
 #[must_use]
 pub fn at(path: &Path, link: bool) -> Extras {
     imp::at(path, link)
@@ -35,61 +41,110 @@ pub fn of(file: &fs::File) -> Extras {
     imp::of(file)
 }
 
-/// Every attribute that `list` names and `get` reads, each read at most
-/// [`TRIES`] times; one that goes away on the way is left out. `list` and
-/// `get` fill the buffer they are given and say how much they filled, or
-/// give `ERANGE` when it is too small.
-fn read(list: ListFn<'_>, get: GetFn<'_>) -> Vec<(Vec<u8>, Vec<u8>)> {
-    let Some(names) = grown(&|buf| list(buf)) else {
-        return Vec::new();
+/// Every attribute that `list` names and `get` reads. One that goes away
+/// between the two is left out quietly, and so is every one on a file
+/// system without them; any other error stops the read and says why, so
+/// a backup never loses an access list unnoticed. `list` and `get` fill
+/// the buffer they are given and say how much they filled, or give
+/// `ERANGE` when it is too small.
+fn read(list: ListFn<'_>, get: GetFn<'_>) -> (Attributes, Option<String>) {
+    let names = match grown(&|buf| list(buf)) {
+        Ok(names) => names,
+        Err(e) if quiet(&e) => return (Vec::new(), None),
+        Err(e) => return (Vec::new(), Some(format!("couldn't be read: {e}"))),
     };
-    names
-        .split(|b| *b == 0)
-        .filter(|n| !n.is_empty())
-        .filter_map(|name| Some((name.to_vec(), grown(&|buf| get(name, buf))?)))
-        .collect()
+    let mut got = Vec::new();
+    for name in names.split(|b| *b == 0).filter(|n| !n.is_empty()) {
+        match grown(&|buf| get(name, buf)) {
+            Ok(value) => got.push((name.to_vec(), value)),
+            Err(e) if quiet(&e) => {}
+            Err(e) => {
+                let shown = String::from_utf8_lossy(name);
+                return (got, Some(format!("{shown:?} couldn't be read: {e}")));
+            }
+        }
+    }
+    (got, None)
 }
 
-/// What `fill` gives, growing its buffer when it says `ERANGE`, at most
-/// [`TRIES`] times; none on any other error.
-fn grown(fill: ListFn<'_>) -> Option<Vec<u8>> {
-    /// Enough for most lists and values; a larger one grows.
-    const FIRST: usize = 4096;
-    /// Linux's largest value, past which no read grows.
-    const LARGEST: usize = 64 * 1024 * 16;
-    let mut size = FIRST;
-    for _ in 0..TRIES {
+/// Whether `e` only says there is nothing to read: no extended attributes
+/// on this file system, or one that went away.
+fn quiet(e: &std::io::Error) -> bool {
+    matches!(e.raw_os_error(), Some(n) if n == NOT_SUPPORTED || n == NO_DATA)
+}
+
+/// What `fill` gives in a buffer of [`FIRST`] octets, or of [`LARGEST`]
+/// when that is too small.
+fn grown(fill: ListFn<'_>) -> std::io::Result<Vec<u8>> {
+    let mut last = None;
+    for size in [FIRST, LARGEST] {
         let mut buf = vec![0; size];
         match fill(&mut buf) {
             Ok(n) => {
                 buf.truncate(n);
-                return Some(buf);
+                return Ok(buf);
             }
-            Err(e) if e.raw_os_error() == Some(ERANGE) && size < LARGEST => size *= 16,
-            Err(_) => return None,
+            Err(e) if e.raw_os_error() == Some(ERANGE) => last = Some(e),
+            Err(e) => return Err(e),
         }
     }
-    None
+    Err(last.unwrap_or_else(|| std::io::Error::from_raw_os_error(ERANGE)))
 }
 
-/// `ERANGE`: the buffer was too small.
-#[cfg(unix)]
+/// Enough for most lists and values.
+const FIRST: usize = 4096;
+/// Linux's largest list of names and largest value (`XATTR_LIST_MAX`,
+/// `XATTR_SIZE_MAX`).
+const LARGEST: usize = 64 * 1024;
+
+/// `ERANGE`: the buffer was too small; `ENOTSUP` and `ENODATA`.
+#[cfg(any(target_os = "linux", target_os = "android"))]
 const ERANGE: i32 = rustix::io::Errno::RANGE.raw_os_error();
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const NOT_SUPPORTED: i32 = rustix::io::Errno::NOTSUP.raw_os_error();
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const NO_DATA: i32 = rustix::io::Errno::NODATA.raw_os_error();
 
-/// No `ERANGE` here.
-#[cfg(not(unix))]
+/// Linux's numbers, for the tests elsewhere; nothing reads attributes
+/// there.
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
 const ERANGE: i32 = 34;
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+const NOT_SUPPORTED: i32 = 95;
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+const NO_DATA: i32 = 61;
 
-/// Whether an extended attribute named `name` is set back with `--xattrs`
-/// `user`: only the `user.` namespace.
-#[must_use]
-pub fn is_user(name: &str) -> bool {
-    name.starts_with("user.")
+/// What kind of extended attribute a name is, for `--xattrs`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// The `user.` namespace: `--xattrs user` and `all`.
+    User,
+    /// A POSIX access list, which sets the permission bits too: `all`, and
+    /// only when the bits are set exactly.
+    AccessList,
+    /// An SELinux label: `all`.
+    Label,
+    /// Anything else (a file capability, `trusted.`, the rest of
+    /// `security.` and `system.`), which can grant privileges: `all`, and
+    /// only as the set-id bits are (Ronald, 2027-01-01: "Like set-id
+    /// bits").
+    Privileged,
+    /// An overlay file system's own (`user.overlay.`, `trusted.overlay.`),
+    /// which can point a layer at other files: never set back.
+    Overlay,
 }
 
-/// The name of a file capability, which `--xattrs all` sets back only as
-/// the set-id bits are (Ronald, 2027-01-01: "Like set-id bits").
-pub const CAPABILITY: &str = "security.capability";
+/// What kind of extended attribute `name` is.
+#[must_use]
+pub fn kind(name: &str) -> Kind {
+    match name {
+        "system.posix_acl_access" | "system.posix_acl_default" => Kind::AccessList,
+        "security.selinux" => Kind::Label,
+        n if n.starts_with("user.overlay.") || n.starts_with("trusted.overlay.") => Kind::Overlay,
+        n if n.starts_with("user.") => Kind::User,
+        _ => Kind::Privileged,
+    }
+}
 
 /// Set the extended attribute `name` to `value` on the open `file`.
 ///
@@ -99,7 +154,7 @@ pub fn set(file: &fs::File, name: &str, value: &[u8]) -> std::io::Result<()> {
     imp::set(file, name, value)
 }
 
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 mod imp {
     use std::fs;
     use std::path::Path;
@@ -112,29 +167,31 @@ mod imp {
         e.into()
     }
 
-    pub fn at(path: &Path, link: bool) -> Extras {
-        let list = |buf: &mut Vec<u8>| {
-            if link {
-                rustix::fs::llistxattr(path, buf).map_err(io)
-            } else {
-                rustix::fs::listxattr(path, buf).map_err(io)
-            }
-        };
-        let get = |name: &[u8], buf: &mut Vec<u8>| {
-            if link {
-                rustix::fs::lgetxattr(path, name, buf).map_err(io)
-            } else {
-                rustix::fs::getxattr(path, name, buf).map_err(io)
-            }
-        };
-        (read(&list, &get), None)
+    /// By path, always through the `l` calls: they read a link's own
+    /// attributes and a file's alike, so a file swapped for a link after
+    /// the walk looked never lends this entry its target's.
+    pub fn at(path: &Path, _link: bool) -> Extras {
+        let list = |buf: &mut Vec<u8>| rustix::fs::llistxattr(path, buf).map_err(io);
+        let get =
+            |name: &[u8], buf: &mut Vec<u8>| rustix::fs::lgetxattr(path, name, buf).map_err(io);
+        let (xattrs, unread) = read(&list, &get);
+        Extras {
+            xattrs,
+            win_security: None,
+            unread,
+        }
     }
 
     pub fn of(file: &fs::File) -> Extras {
         let list = |buf: &mut Vec<u8>| rustix::fs::flistxattr(file, buf).map_err(io);
         let get =
             |name: &[u8], buf: &mut Vec<u8>| rustix::fs::fgetxattr(file, name, buf).map_err(io);
-        (read(&list, &get), None)
+        let (xattrs, unread) = read(&list, &get);
+        Extras {
+            xattrs,
+            win_security: None,
+            unread,
+        }
     }
 
     pub fn set(file: &fs::File, name: &str, value: &[u8]) -> std::io::Result<()> {
@@ -149,17 +206,29 @@ mod imp {
 
     use super::Extras;
 
+    /// A link's own descriptor isn't recorded: a reader refuses one.
     pub fn at(path: &Path, link: bool) -> Extras {
-        // A link's own descriptor isn't read: opening it by path would
-        // reach what it points to.
-        let sd = (!link)
-            .then(|| lysis_winacl::security_descriptor_at(path).ok())
-            .flatten();
-        (Vec::new(), sd)
+        if link {
+            return Extras::default();
+        }
+        descriptor(lysis_winacl::security_descriptor_at(path))
     }
 
     pub fn of(file: &fs::File) -> Extras {
-        (Vec::new(), lysis_winacl::security_descriptor_of(file).ok())
+        descriptor(lysis_winacl::security_descriptor_of(file))
+    }
+
+    fn descriptor(read: std::io::Result<Vec<u8>>) -> Extras {
+        match read {
+            Ok(sd) => Extras {
+                win_security: Some(sd),
+                ..Extras::default()
+            },
+            Err(e) => Extras {
+                unread: Some(format!("its security descriptor couldn't be read: {e}")),
+                ..Extras::default()
+            },
+        }
     }
 
     pub fn set(_file: &fs::File, _name: &str, _value: &[u8]) -> std::io::Result<()> {
@@ -167,7 +236,7 @@ mod imp {
     }
 }
 
-#[cfg(not(any(unix, windows)))]
+#[cfg(not(any(target_os = "linux", target_os = "android", windows)))]
 mod imp {
     use std::fs;
     use std::path::Path;
@@ -175,11 +244,11 @@ mod imp {
     use super::Extras;
 
     pub fn at(_path: &Path, _link: bool) -> Extras {
-        (Vec::new(), None)
+        Extras::default()
     }
 
     pub fn of(_file: &fs::File) -> Extras {
-        (Vec::new(), None)
+        Extras::default()
     }
 
     pub fn set(_file: &fs::File, _name: &str, _value: &[u8]) -> std::io::Result<()> {
@@ -193,53 +262,80 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reads_grow_and_give_up() {
+    fn reads_grow_and_say_what_failed() {
         let calls = std::cell::Cell::new(0);
         let list = |buf: &mut Vec<u8>| {
             calls.set(calls.get() + 1);
             if buf.len() < 5000 {
                 return Err(std::io::Error::from_raw_os_error(ERANGE));
             }
-            buf[..8].copy_from_slice(b"user.a\0\0");
-            Ok(8)
+            buf[..17].copy_from_slice(b"user.a\0user.gone\0");
+            Ok(17)
         };
-        let get = |name: &[u8], buf: &mut Vec<u8>| {
-            if name == b"user.a" {
+        let get = |name: &[u8], buf: &mut Vec<u8>| match name {
+            b"user.a" => {
                 buf[..2].copy_from_slice(b"hi");
                 Ok(2)
-            } else {
-                Err(std::io::Error::from_raw_os_error(2))
             }
+            b"user.gone" => Err(std::io::Error::from_raw_os_error(NO_DATA)),
+            _ => Err(std::io::Error::from_raw_os_error(13)),
         };
-        assert_eq!(read(&list, &get), [(b"user.a".to_vec(), b"hi".to_vec())]);
+        let hi = vec![(b"user.a".to_vec(), b"hi".to_vec())];
+        assert_eq!(read(&list, &get), (hi.clone(), None));
         assert_eq!(calls.get(), 2);
         let never = |_: &mut Vec<u8>| Err(std::io::Error::from_raw_os_error(ERANGE));
-        assert_eq!(read(&never, &get), Vec::new());
-        let gone = |buf: &mut Vec<u8>| {
-            buf[..7].copy_from_slice(b"user.b\0");
-            Ok(7)
+        let (none, why) = read(&never, &get);
+        assert!(none.is_empty());
+        assert!(why.expect("said").contains("couldn't be read"));
+        let unsupported = |_: &mut Vec<u8>| Err(std::io::Error::from_raw_os_error(NOT_SUPPORTED));
+        assert_eq!(read(&unsupported, &get), (Vec::new(), None));
+        let denied = |buf: &mut Vec<u8>| {
+            buf[..16].copy_from_slice(b"user.a\0user.no!\0");
+            Ok(16)
         };
-        assert_eq!(read(&gone, &get), Vec::new(), "a value that went away");
-        assert!(is_user("user.x"));
-        assert!(!is_user("security.capability"));
+        let (kept, why) = read(&denied, &get);
+        assert_eq!(kept, hi, "what was read before the error");
+        assert!(why.expect("said").contains("\"user.no!\" couldn't be read"));
     }
 
-    #[cfg(unix)]
+    #[test]
+    fn kinds_follow_the_namespace() {
+        assert_eq!(kind("user.x"), Kind::User);
+        assert_eq!(kind("system.posix_acl_access"), Kind::AccessList);
+        assert_eq!(kind("system.posix_acl_default"), Kind::AccessList);
+        assert_eq!(kind("security.selinux"), Kind::Label);
+        assert_eq!(kind("user.overlay.opaque"), Kind::Overlay);
+        assert_eq!(kind("trusted.overlay.redirect"), Kind::Overlay);
+        for n in [
+            "security.capability",
+            "trusted.x",
+            "security.SMACK64EXEC",
+            "system.nfs4_acl",
+        ] {
+            assert_eq!(kind(n), Kind::Privileged, "{n}");
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn attributes_are_read_and_set() {
         let d = tempfile::tempdir().expect("dir");
         let p = d.path().join("f");
         fs::write(&p, b"x").expect("write");
         let f = fs::OpenOptions::new().write(true).open(&p).expect("open");
-        if set(&f, "user.lysis", b"v").is_err() {
-            return; // a file system without extended attributes
-        }
-        let (by_path, sd) = at(&p, false);
-        assert_eq!(by_path, [(b"user.lysis".to_vec(), b"v".to_vec())]);
-        assert_eq!(sd, None);
-        assert_eq!(of(&f).0, by_path);
+        // The file systems lysis is tested on keep user attributes.
+        set(&f, "user.lysis", b"v").expect("set");
+        let by_path = at(&p, false);
+        assert_eq!(by_path.xattrs, [(b"user.lysis".to_vec(), b"v".to_vec())]);
+        assert_eq!((by_path.win_security, by_path.unread), (None, None));
+        assert_eq!(of(&f).xattrs, by_path.xattrs);
         let l = d.path().join("l");
         std::os::unix::fs::symlink("f", &l).expect("link");
-        assert_eq!(at(&l, true).0, Vec::new(), "a link's own, not its file's");
+        assert_eq!(
+            at(&l, false).xattrs,
+            Vec::new(),
+            "a link's own, not its file's"
+        );
+        assert!(set(&f, "nowhere.x", b"v").is_err());
     }
 }

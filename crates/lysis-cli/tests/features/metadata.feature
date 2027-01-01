@@ -75,7 +75,7 @@ Feature: Times, owners and modes on the command line
     Given "in/a.txt" was accessed in 1969
     When I run lysis with "create --no-config -o out.lys in"
     Then it succeeds
-    And the error output mentions "left out 1 time or name the archive can't hold"
+    And the error output mentions "left out 1 metadata item the archive can't hold"
     And the error output mentions "the access time of"
     And the error output mentions "before 1970"
 
@@ -84,7 +84,7 @@ Feature: Times, owners and modes on the command line
     And "in/sub/b.bin" was accessed in 1969
     When I run lysis with "create --no-config -o out.lys in"
     Then it succeeds
-    And the error output mentions "left out 2 times or names the archive can't hold"
+    And the error output mentions "left out 2 metadata items the archive can't hold"
 
   Scenario: The set-id bits come back only with --preserve-setid
     Given "in/a.txt" has the mode 0o4755

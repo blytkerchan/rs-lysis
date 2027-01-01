@@ -3,9 +3,11 @@
 //! Windows sees it.
 //!
 //! What passes is what lysis writes: revision 1, self-relative, an owner,
-//! a group and an access list (DACL) that are each absent or whole inside
-//! the octets, no audit list (SACL), and an access list of allowed and
-//! denied entries only, each with a whole SID.
+//! a group and an access list (DACL), each whole inside the octets, no
+//! audit list (SACL), and an access list of allowed and denied entries
+//! only, each with a whole SID. A descriptor with no access list, or a
+//! null one, is refused: Windows reads either as letting anyone do
+//! anything.
 
 /// `SE_DACL_PRESENT`.
 const DACL_PRESENT: u16 = 0x0004;
@@ -43,13 +45,17 @@ fn check(sd: &[u8]) -> Result<(), &'static str> {
     if sacl != 0 || control & SACL_PRESENT != 0 {
         return Err("it has an audit list, which lysis doesn't record");
     }
-    for at in [owner, group] {
-        if at != 0 {
-            sid(sd, at)?;
-        }
+    if owner == 0 {
+        return Err("it has no owner");
     }
+    if group == 0 {
+        return Err("it has no group");
+    }
+    sid(sd, owner)?;
+    sid(sd, group)?;
     match (control & DACL_PRESENT != 0, dacl) {
-        (true, 0) | (false, 0) => Ok(()),
+        (false, 0) => Err("it has no access list, which would let anyone do anything"),
+        (true, 0) => Err("it has a null access list, which would let anyone do anything"),
         (true, at) => acl(sd, at),
         (false, _) => Err("it has an access list its control doesn't mark present"),
     }
@@ -162,13 +168,24 @@ mod tests {
     fn what_windows_writes_passes() {
         assert_eq!(problem(&descriptor(&[(0, &SYSTEM), (1, &SYSTEM)])), None);
         assert_eq!(problem(&descriptor(&[])), None);
-        let mut no_dacl = descriptor(&[]);
-        no_dacl[2..4].copy_from_slice(&SELF_RELATIVE.to_le_bytes());
-        no_dacl[16..20].copy_from_slice(&0u32.to_le_bytes());
-        assert_eq!(problem(&no_dacl), None);
-        let mut null_dacl = no_dacl.clone();
-        null_dacl[2..4].copy_from_slice(&(SELF_RELATIVE | DACL_PRESENT).to_le_bytes());
-        assert_eq!(problem(&null_dacl), None, "a NULL DACL");
+    }
+
+    #[test]
+    fn a_missing_part_is_refused() {
+        let good = descriptor(&[(0, &SYSTEM)]);
+        let with = |f: &dyn Fn(&mut Vec<u8>)| {
+            let mut d = good.clone();
+            f(&mut d);
+            problem(&d).expect("refused")
+        };
+        assert!(with(&|d| d[4..8].fill(0)).contains("no owner"));
+        assert!(with(&|d| d[8..12].fill(0)).contains("no group"));
+        let no_dacl = |d: &mut Vec<u8>| {
+            d[2..4].copy_from_slice(&SELF_RELATIVE.to_le_bytes());
+            d[16..20].fill(0);
+        };
+        assert!(with(&no_dacl).contains("no access list"));
+        assert!(with(&|d| d[16..20].fill(0)).contains("null access list"));
     }
 
     #[test]
