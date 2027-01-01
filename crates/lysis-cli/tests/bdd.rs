@@ -186,6 +186,27 @@ fn run_lysis_named(world: &mut CliWorld, args: String) {
     world.run_with(&args.split_whitespace().collect::<Vec<_>>(), Some(&config));
 }
 
+#[cfg(unix)]
+#[when(expr = "I run lysis with {string} under the umask {word}")]
+fn run_lysis_umask(world: &mut CliWorld, args: String, umask: String) {
+    let dir = world.dir();
+    let home = world.home();
+    fs::create_dir_all(&home).expect("home");
+    let line = format!("umask {umask} && exec \"$0\" \"$@\"");
+    let out = Command::new("sh")
+        .arg("-c")
+        .arg(line)
+        .arg(env!("CARGO_BIN_EXE_lysis"))
+        .args(args.split_whitespace())
+        .current_dir(&dir)
+        .env("HOME", &home)
+        .env_remove("LYSIS_CONFIG")
+        .env_remove("LYSIS_HOME")
+        .output()
+        .expect("failed to start lysis");
+    world.output = Some(out);
+}
+
 #[when("I run lysis with no arguments")]
 fn run_lysis_bare(world: &mut CliWorld) {
     world.run(&[]);
@@ -854,6 +875,22 @@ fn link_touched(world: &mut CliWorld, path: String, modified: String) {
 }
 
 #[cfg(unix)]
+#[given(expr = "{string} was accessed in 1969")]
+fn accessed_1969(world: &mut CliWorld, path: String) {
+    let p = world.dir().join(path);
+    let modified = fs::metadata(&p).expect("there").modified().expect("time");
+    let times = rustix::fs::Timestamps {
+        last_access: rustix::fs::Timespec {
+            tv_sec: -86_400,
+            tv_nsec: 0,
+        },
+        last_modification: timestamp(modified),
+    };
+    rustix::fs::utimensat(rustix::fs::CWD, &p, &times, rustix::fs::AtFlags::empty())
+        .expect("set times");
+}
+
+#[cfg(unix)]
 #[given(regex = r#"^"([^"]+)" has the mode 0o([0-7]+)$"#)]
 fn has_mode_given(world: &mut CliWorld, path: String, mode: String) {
     use std::os::unix::fs::PermissionsExt;
@@ -961,6 +998,38 @@ fn archive_owned_by_name(world: &mut CliWorld, archive: String, path: String, na
             id: Some(gid.into()),
             name: None,
         }),
+        ..lysis::archive::FileMeta::default()
+    };
+    let mut w = lysis::archive::ArchiveWriter::create(
+        Cursor::new(Vec::new()),
+        lysis::archive::Options::default(),
+    )
+    .expect("create");
+    w.add_reader(&path, &mut &b"crafted"[..], meta)
+        .expect("add");
+    let (cur, _) = w.finish().expect("finish");
+    fs::write(world.dir().join(archive), cur.into_inner()).expect("write");
+}
+
+#[cfg(unix)]
+#[given(
+    regex = r#"^an archive "([^"]+)" holding "([^"]+)" with the mode 0o([0-7]+), owned by someone else$"#
+)]
+fn archive_someone_elses(world: &mut CliWorld, archive: String, path: String, mode: String) {
+    let (uid, gid) = current_user(world);
+    let other = |id: u32| lysis::format::Principal {
+        // An id that isn't the current user's.
+        id: Some(u64::from(if id == 4_242_424_u32 {
+            4_242_425_u32
+        } else {
+            4_242_424_u32
+        })),
+        name: None,
+    };
+    let meta = lysis::archive::FileMeta {
+        mode: Some(u32::from_str_radix(&mode, 8).expect("octal")),
+        owner: Some(other(uid)),
+        group: Some(other(gid)),
         ..lysis::archive::FileMeta::default()
     };
     let mut w = lysis::archive::ArchiveWriter::create(

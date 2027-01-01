@@ -42,10 +42,19 @@ Feature: Times, owners and modes
     Then the archive lists "a.txt" owned by "ron" in the group "users", with no ids
     And the archive lists "a.txt" with no mode
 
-  Scenario: An owner name that is too long is refused by the writer
+  Scenario: What the format can't hold is left out and counted, not refused
     Given a new archive with the default options
-    When I try to add the file "a.txt" owned by a name of 257 letters
-    Then it fails, saying "longer than 256 octets"
+    When I add the file "a.txt" owned by 7 with a name of 257 letters and accessed in 1969
+    And I finish the new archive
+    Then the archive lists "a.txt" owned by 7, with no name and no access time
+    And the report says 2 times or names were left out, the first "the access time"
+
+  Scenario: An append that only reads files lists none of them again
+    Given a new archive with the default options
+    When I add the file "a.txt" with times, owners and a mode
+    And I finish the new archive
+    And I append "a.txt" again, accessed and changed later but otherwise the same
+    Then the newest manifest lists no files
 
   Scenario Outline: Metadata a writer couldn't have written is refused when opened
     Given an archive holding the file "a.txt" and the link "l" to "a.txt"
@@ -61,6 +70,7 @@ Feature: Times, owners and modes
       | an owner with neither an id nor a name | neither an id nor a name     |
       | an owner whose name has a line break   | a control character          |
       | an owner with an empty name            | is empty                     |
+      | an owner with the id 4294967295        | which no system gives out    |
 
   Scenario: A link's metadata is checked when opened
     Given an archive holding the file "a.txt" and the link "l" to "a.txt"

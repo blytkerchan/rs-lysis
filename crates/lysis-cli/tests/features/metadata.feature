@@ -5,9 +5,11 @@ Feature: Times, owners and modes on the command line
   So that the tree I restore is the tree I saved
 
   Extract sets the modification and access times to the nanosecond, and
-  all nine permission bits. The set-id and sticky bits come back only with
-  --preserve-setid. The owner and group come back when running as root or
-  with --same-owner, by name and then by id.
+  all nine permission bits, less the umask unless run as root or with
+  --same-permissions. The set-id and sticky bits come back only with
+  --preserve-setid, and a set-id bit only for an entry that ends up owned
+  by its recorded owner or group. The owner and group come back when
+  running as root or with --same-owner, by name and then by id.
 
   Background:
     Given a folder "in" holding "a.txt" with 20000 bytes of text and "sub/b.bin" with 3000 random bytes
@@ -38,14 +40,44 @@ Feature: Times, owners and modes on the command line
     Then it succeeds
     And "restored/in/e" was modified at "2023-03-03T03:03:03.3Z"
 
-  Scenario: All nine permission bits come back
+  Scenario: All nine permission bits come back with --same-permissions
     Given "in/a.txt" has the mode 0o666
     And "in/sub/b.bin" has the mode 0o640
     When I run lysis with "create --no-config -o out.lys in"
-    And I run lysis with "extract --no-config out.lys -C restored"
+    And I run lysis with "extract --no-config --same-permissions out.lys -C restored" under the umask 077
     Then it succeeds
     And "restored/in/a.txt" has the mode 0o666
     And "restored/in/sub/b.bin" has the mode 0o640
+
+  Scenario: The umask takes bits away with --no-same-permissions
+    Given "in/a.txt" has the mode 0o666
+    When I run lysis with "create --no-config -o out.lys in"
+    And I run lysis with "extract --no-config --no-same-permissions out.lys -C restored" under the umask 027
+    Then it succeeds
+    And "restored/in/a.txt" has the mode 0o640
+
+  Scenario: A set-id bit is left off when the entry isn't owned by its recorded owner
+    Given an archive "crafted.lys" holding "x" with the mode 0o6755, owned by someone else
+    When I run lysis with "extract --no-config --preserve-setid --no-same-owner crafted.lys -C restored"
+    Then it succeeds
+    And "restored/x" has the mode 0o755
+    And the error output mentions "the set-id bits of 1 entry were left off"
+
+  Scenario: --no-preserve-setid overrides the config file
+    Given "in/a.txt" has the mode 0o4755
+    And a config file holding "preserve-setid: true"
+    When I run lysis with "create -o out.lys in"
+    And I run lysis with "extract --no-preserve-setid out.lys -C restored"
+    Then it succeeds
+    And "restored/in/a.txt" has the mode 0o755
+
+  Scenario: A time the archive can't hold is left out with a note, and the run goes on
+    Given "in/a.txt" was accessed in 1969
+    When I run lysis with "create --no-config -o out.lys in"
+    Then it succeeds
+    And the error output mentions "left out 1 time or name the archive can't hold"
+    And the error output mentions "the access time of"
+    And the error output mentions "before 1970"
 
   Scenario: The set-id bits come back only with --preserve-setid
     Given "in/a.txt" has the mode 0o4755
@@ -96,6 +128,13 @@ Feature: Times, owners and modes on the command line
     And the output mentions "restore-metadata: times"
     And the output mentions "preserve-setid: true"
     And the output mentions "owner-by: id"
+
+  Scenario: A metadata list in the config file can be one name
+    Given a config file holding "record-metadata: none\nrestore-metadata: times"
+    When I run lysis with "config"
+    Then it succeeds
+    And the output mentions "record-metadata: none"
+    And the output mentions "restore-metadata: times"
 
   Scenario: An unknown metadata name is refused
     When I run lysis with "create --no-config --record-metadata times,colour -o out.lys in"

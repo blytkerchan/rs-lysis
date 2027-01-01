@@ -4331,19 +4331,67 @@ fn add_link_with_meta(world: &mut LibWorld, path: String, target: String) {
         .expect("link");
 }
 
-#[when(expr = "I try to add the file {string} owned by a name of {int} letters")]
-fn add_long_owner(world: &mut LibWorld, path: String, n: usize) {
+#[when(
+    expr = "I add the file {string} owned by {int} with a name of {int} letters and accessed in 1969"
+)]
+fn add_odd_meta(world: &mut LibWorld, path: String, id: u64, n: usize) {
     let meta = FileMeta {
-        owner: Some(principal(1, &"a".repeat(n))),
+        owner: Some(principal(id, &"a".repeat(n))),
+        accessed: Some(std::time::UNIX_EPOCH - std::time::Duration::from_secs(86_400)),
         ..FileMeta::default()
     };
-    world.error = world
+    world
         .archive_writer
         .as_mut()
         .expect("no archive open")
         .add_reader(&path, &mut &b"data"[..], meta)
-        .err()
-        .map(|e| e.to_string());
+        .expect("add");
+}
+
+#[then(expr = "the archive lists {string} owned by {int}, with no name and no access time")]
+fn lists_odd_meta(world: &mut LibWorld, path: String, id: u64) {
+    let m = listed_meta(world, &path);
+    assert_eq!(
+        m.owner,
+        Some(lysis::format::Principal {
+            id: Some(id),
+            name: None
+        })
+    );
+    assert_eq!(m.accessed, None);
+}
+
+#[then(expr = "the report says {int} times or names were left out, the first {string}")]
+fn report_left_out(world: &mut LibWorld, n: usize, first: String) {
+    let (count, why) = &world.report.as_ref().expect("report").left_out;
+    assert_eq!(*count, n);
+    let why = why.as_deref().expect("a reason");
+    assert!(why.contains(&first), "{why}");
+}
+
+#[when(expr = "I append {string} again, accessed and changed later but otherwise the same")]
+fn append_same_later(world: &mut LibWorld, path: String) {
+    let mut cur = Cursor::new(world.archive.clone());
+    cur.seek(SeekFrom::End(0)).expect("seek");
+    let mut w = ArchiveWriter::append(cur, Options::default()).expect("append");
+    let meta = FileMeta {
+        accessed: Some(at("2026-01-01T00:00:00Z").to_system_time()),
+        changed: Some(at("2026-01-02T00:00:00Z").to_system_time()),
+        ..full_meta()
+    };
+    w.add_reader(&path, &mut &b"data"[..], meta).expect("add");
+    let (cur, report) = w.finish().expect("finish");
+    world.archive = cur.into_inner();
+    world.report = Some(report);
+}
+
+#[then("the newest manifest lists no files")]
+fn newest_lists_no_files(world: &mut LibWorld) {
+    let t = read_trailer(&mut Cursor::new(world.archive.clone())).expect("trailer");
+    let rec = &world.archive[usize::try_from(t.manifest_offset).expect("small")
+        ..usize::try_from(t.trailer_offset).expect("small")];
+    let m = Manifest::from_der(record_value(rec)).expect("manifest");
+    assert!(m.files.is_empty(), "{:?}", m.files);
 }
 
 /// The modification time, mode and metadata listed for `path`, whether a
@@ -4482,6 +4530,13 @@ fn crafted_meta(what: &str) -> (Option<u32>, Option<lysis::format::EntryMetadata
         ),
         "an owner whose name has a line break" => (None, Some(owner(named("a\nb")))),
         "an owner with an empty name" => (None, Some(owner(named("")))),
+        "an owner with the id 4294967295" => (
+            None,
+            Some(owner(Principal {
+                id: Some(4_294_967_295),
+                name: None,
+            })),
+        ),
         other => panic!("no such crafted metadata: {other}"),
     }
 }
