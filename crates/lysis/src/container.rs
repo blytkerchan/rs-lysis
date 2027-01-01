@@ -3028,6 +3028,16 @@ impl WriterState {
         Ok(true)
     }
 
+    /// Add `entry` unless it needs none: nothing of it is recorded, it has
+    /// no entry yet, and the entries under it make it anyway.
+    fn add_folder_if_needed(&mut self, entry: FolderEntry) -> Result<()> {
+        let bare = entry.modified.is_none() && entry.mode.is_none() && entry.meta.is_none();
+        if bare && !self.is_folder(&entry.path) && self.holds_under(&entry.path) {
+            return Ok(());
+        }
+        self.add_folder(entry)
+    }
+
     fn holds_under(&self, path: &str) -> bool {
         let under = format!("{path}/");
         let first = |keys: &mut dyn Iterator<Item = &String>| {
@@ -3707,6 +3717,16 @@ impl<W: Write + Seek> ContainerWriter<W> {
     #[must_use]
     pub fn holds_under(&self, path: &str) -> bool {
         self.state.holds_under(path)
+    }
+
+    /// Add the folder `entry`, as [`Self::add_folder`] does, unless it
+    /// needs no entry: nothing of it is recorded, it has none yet, and the
+    /// entries under it make it anyway.
+    ///
+    /// # Errors
+    /// As [`Self::add_folder`].
+    pub fn add_folder_if_needed(&mut self, entry: FolderEntry) -> Result<()> {
+        self.state.add_folder_if_needed(entry)
     }
 
     /// Add a symbolic link, kept as its target text. A file, folder or link
@@ -5865,6 +5885,34 @@ mod tests {
         assert_eq!(d.replaced, ["a.txt"]);
         assert!(d.added.contains(&"r/p/o".to_owned()), "{d:?}");
         assert!(d.added.contains(&"g".to_owned()), "{d:?}");
+    }
+
+    #[test]
+    fn a_bare_folder_over_entries_needs_no_entry() {
+        let mut w =
+            ContainerWriter::append(Cursor::new(sample(HashAlgorithm::Sha2_256))).expect("append");
+        let bare = |path: &str| FolderEntry {
+            mode: None,
+            ..folder(path)
+        };
+        w.add_folder(folder("f/g")).expect("f/g");
+        w.add_link(link("l/m", "../a.txt")).expect("l/m");
+        for p in ["f", "l"] {
+            assert!(w.holds_under(p), "{p}");
+        }
+        assert!(!w.holds_under("a.txt") && !w.holds_under("f/g") && !w.holds_under("nothing"));
+        // Nothing recorded, and the entries under it make it: left out.
+        w.add_folder_if_needed(bare("f")).expect("f");
+        assert!(!w.is_folder("f"));
+        // With something to record, or with nothing under it, or over an
+        // entry it has: kept.
+        w.add_folder_if_needed(folder("f")).expect("f with a mode");
+        assert!(w.is_folder("f"));
+        w.add_folder_if_needed(bare("f")).expect("f again, bare");
+        assert!(w.is_folder("f"));
+        w.add_folder_if_needed(bare("empty")).expect("empty");
+        assert!(w.is_folder("empty"));
+        assert!(!w.keep_folder(folder("l/m")).expect("a link is there"));
     }
 
     fn link(path: &str, target: &str) -> LinkEntry {

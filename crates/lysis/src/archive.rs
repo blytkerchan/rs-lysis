@@ -1063,12 +1063,7 @@ impl<F: Read + Write + Seek> ArchiveWriter<F> {
     pub fn add_folder(&mut self, path: &str, meta: FileMeta) -> Result<()> {
         let meta = self.core.opts.record.keep(meta);
         let entry = folder_entry(path, &meta, &self.core.opts, &mut self.core.report)?;
-        if needless(&entry, self.inner.is_folder(path), || {
-            self.inner.holds_under(path)
-        }) {
-            return Ok(());
-        }
-        self.inner.add_folder(entry)
+        self.inner.add_folder_if_needed(entry)
     }
 
     /// Add a folder only when nothing the archive lists is at its path, as
@@ -2738,13 +2733,6 @@ fn open_checked(source: &Path, identity: Option<(u64, u64)>) -> Result<File> {
         )));
     }
     Ok(file)
-}
-
-/// Whether the folder `entry` needs no entry: nothing of it is recorded,
-/// it has none yet (`listed` says), and the entries under it (`holds`
-/// says) make it anyway.
-fn needless(entry: &FolderEntry, listed: bool, holds: impl FnOnce() -> bool) -> bool {
-    entry.modified.is_none() && entry.mode.is_none() && entry.meta.is_none() && !listed && holds()
 }
 
 /// The entry for a folder at `path`.

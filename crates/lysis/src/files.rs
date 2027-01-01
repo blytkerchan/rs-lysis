@@ -1046,9 +1046,9 @@ fn finish_folders(
         );
         let sd = want.win_security.take();
         crate::restore::apply(&dir, &want, tally)?;
-        if let Some(sd) = sd {
-            crate::restore::apply_folder_security(&dir, &sd, tally);
-        }
+        // Only Windows has one to set.
+        sd.iter()
+            .for_each(|sd| crate::restore::apply_folder_security(&dir, sd, tally));
     }
     Ok(())
 }
@@ -1174,13 +1174,6 @@ mod imp {
                     }
                     other => other,
                 };
-                if made && let Ok(fd) = &next {
-                    let path: Vec<String> = dirs[..=i].iter().map(|s| (*s).to_owned()).collect();
-                    if let Ok(st) = rustix::fs::fstat(fd) {
-                        self.made_ids.insert(path.clone(), (st.st_dev, st.st_ino));
-                    }
-                    self.made.push(path);
-                }
                 at = match next {
                     Ok(fd) => fd,
                     Err(Errno::LOOP | Errno::NOTDIR) => {
@@ -1191,6 +1184,12 @@ mod imp {
                     }
                     Err(e) => return Err(io(e)),
                 };
+                if made {
+                    let path: Vec<String> = dirs[..=i].iter().map(|s| (*s).to_owned()).collect();
+                    let st = rustix::fs::fstat(&at).map_err(io)?;
+                    self.made_ids.insert(path.clone(), (st.st_dev, st.st_ino));
+                    self.made.push(path);
+                }
             }
             Ok(at)
         }
@@ -1229,9 +1228,9 @@ mod imp {
             // A folder swapped in since mkdirat, another of this extract's
             // own among them, isn't this one: it is the same device and
             // inode, and belongs to this process's user.
-            let ours = rustix::fs::fstat(&at).is_ok_and(|st| {
-                (st.st_dev, st.st_ino) == id && st.st_uid == rustix::process::geteuid().as_raw()
-            });
+            let me = rustix::process::geteuid().as_raw();
+            let ours = rustix::fs::fstat(&at)
+                .is_ok_and(|st| (st.st_dev, st.st_ino, st.st_uid) == (id.0, id.1, me));
             Ok(ours.then(|| File::from(at)))
         }
 
@@ -1751,6 +1750,90 @@ mod tests {
         assert_eq!(why.len(), 2, "{why:?}");
         assert!(why.iter().any(|w| w.contains("regular")));
         assert!(why.iter().any(|w| w.contains("UTF-8")));
+    }
+
+    #[test]
+    fn the_folders_on_the_way_are_picked_once_each() {
+        let folder = |p: &str| FolderEntry {
+            path: p.into(),
+            modified: None,
+            mode: Some(0o750),
+            meta: None,
+        };
+        let file = |p: &str| FileEntry {
+            path: p.into(),
+            content: crate::format::Digest::of(crate::HashAlgorithm::Sha2_256, b"x"),
+            modified: None,
+            mode: None,
+            meta: None,
+        };
+        let all = [folder("a"), folder("a/b"), folder("x"), folder("z")];
+        let picked_a = |p: &str| under(p, "a/b/f");
+        let opts = |renames: &[(&str, &str)]| ExtractOptions {
+            renames: renames
+                .iter()
+                .map(|(a, b)| ((*a).to_owned(), (*b).to_owned()))
+                .collect(),
+            ..ExtractOptions::default()
+        };
+        let names = |out: &[(FolderEntry, String)]| -> Vec<String> {
+            out.iter()
+                .map(|(f, to)| format!("{}>{to}", f.path))
+                .collect()
+        };
+        // a/b/f picked: a and a/b are on its way.
+        let mut out = Vec::new();
+        let entries = [(file("a/b/f"), "a/b/f".to_owned())];
+        on_the_way(&all, &entries, &[], &[], &picked_a, &opts(&[]), &mut out);
+        assert_eq!(names(&out), ["a>a", "a/b>a/b"]);
+        // Moved with its folder, a lands where the rename puts it; a/b,
+        // with nothing landing under it, is left out.
+        let mut out = Vec::new();
+        let moved = [(file("a/b/f"), "y/f".to_owned())];
+        on_the_way(
+            &all,
+            &moved,
+            &[],
+            &[],
+            &picked_a,
+            &opts(&[("a", "y")]),
+            &mut out,
+        );
+        assert_eq!(names(&out), ["a>y"]);
+        // The file renamed out from under both: neither is kept.
+        let mut out = Vec::new();
+        let away = [(file("a/b/f"), "q".to_owned())];
+        on_the_way(
+            &all,
+            &away,
+            &[],
+            &[],
+            &picked_a,
+            &opts(&[("a/b/f", "q")]),
+            &mut out,
+        );
+        assert!(out.is_empty(), "{:?}", names(&out));
+        // x picked and renamed to a: the unpicked a isn't laid over it.
+        let picked_x = |p: &str| under(p, "x");
+        let mut out = Vec::new();
+        let xs = [(folder("x"), "a".to_owned())];
+        let files = [(file("x/2"), "a/2".to_owned())];
+        on_the_way(
+            &all,
+            &files,
+            &xs,
+            &[],
+            &picked_x,
+            &opts(&[("x", "a")]),
+            &mut out,
+        );
+        assert!(out.is_empty(), "{:?}", names(&out));
+        // A rename that fails leaves the folder out rather than the run.
+        let mut out = Vec::new();
+        let bad = opts(&[("a", "p"), ("a/b", "q")]);
+        let landed = [(file("a/b/f"), "p/b/f".to_owned())];
+        on_the_way(&all, &landed, &[], &[], &picked_a, &bad, &mut out);
+        assert_eq!(names(&out), ["a>p"]);
     }
 
     #[cfg(unix)]
