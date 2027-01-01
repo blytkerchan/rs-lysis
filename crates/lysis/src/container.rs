@@ -6720,4 +6720,108 @@ mod tests {
             .to_string();
         assert!(err.contains("isn't the one before it"), "{err}");
     }
+
+    #[test]
+    fn a_delta_compares_entries_without_their_access_and_change_times() {
+        use crate::format::{EntryMetadata, Time};
+        let t = |s| Time::from_unix_duration(std::time::Duration::from_secs(s)).expect("t");
+        let meta = |accessed, mode_owner: Option<u64>| {
+            Some(EntryMetadata {
+                accessed: Some(t(accessed)),
+                changed: Some(t(accessed)),
+                owner: mode_owner.map(|id| crate::format::Principal {
+                    id: Some(id),
+                    name: None,
+                }),
+                ..EntryMetadata::default()
+            })
+        };
+        let file = FileEntry {
+            path: "a".into(),
+            content: Digest::of(HashAlgorithm::default(), b"a"),
+            modified: Some(t(1)),
+            mode: Some(0o644),
+            meta: meta(1, None),
+        };
+        let later = FileEntry {
+            meta: meta(2, None),
+            ..file.clone()
+        };
+        assert!(same_file(&file, &later), "only the access time moved");
+        assert_eq!(lasting(later.meta.as_ref()), None);
+        for other in [
+            FileEntry {
+                modified: Some(t(3)),
+                ..file.clone()
+            },
+            FileEntry {
+                mode: Some(0o600),
+                ..file.clone()
+            },
+            FileEntry {
+                meta: meta(1, Some(5)),
+                ..file.clone()
+            },
+        ] {
+            assert!(!same_file(&file, &other), "{other:?}");
+        }
+        let folder = FolderEntry {
+            path: "e".into(),
+            modified: Some(t(1)),
+            mode: Some(0o755),
+            meta: meta(1, None),
+        };
+        assert!(same_folder(
+            &folder,
+            &FolderEntry {
+                meta: meta(9, None),
+                ..folder.clone()
+            }
+        ));
+        for other in [
+            FolderEntry {
+                modified: None,
+                ..folder.clone()
+            },
+            FolderEntry {
+                mode: None,
+                ..folder.clone()
+            },
+            FolderEntry {
+                meta: meta(1, Some(1)),
+                ..folder.clone()
+            },
+        ] {
+            assert!(!same_folder(&folder, &other), "{other:?}");
+        }
+        let link = LinkEntry {
+            path: "l".into(),
+            target: "a".into(),
+            modified: Some(t(1)),
+            meta: meta(1, None),
+        };
+        assert!(same_link(
+            &link,
+            &LinkEntry {
+                meta: meta(7, None),
+                ..link.clone()
+            }
+        ));
+        for other in [
+            LinkEntry {
+                target: "b".into(),
+                ..link.clone()
+            },
+            LinkEntry {
+                modified: None,
+                ..link.clone()
+            },
+            LinkEntry {
+                meta: meta(1, Some(2)),
+                ..link.clone()
+            },
+        ] {
+            assert!(!same_link(&link, &other), "{other:?}");
+        }
+    }
 }

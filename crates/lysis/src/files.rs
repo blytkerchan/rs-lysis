@@ -2098,6 +2098,56 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn a_links_owner_is_set_only_where_no_one_else_can_swap_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let out = tempfile::tempdir().expect("out");
+        let (uid, gid) = owner_of_dir(out.path());
+        let me = |id| {
+            Some(Principal {
+                id: Some(id),
+                name: None,
+            })
+        };
+        let when = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let bytes = with_links(
+            &[("in/l", "a.txt")],
+            FileMeta {
+                accessed: Some(when),
+                owner: me(uid),
+                group: me(gid),
+                ..FileMeta::default()
+            },
+        );
+        let opts = ExtractOptions {
+            restore: crate::restore::Restore {
+                owner: Some(crate::restore::OwnerBy::Id),
+                ..crate::restore::Restore::default()
+            },
+            ..ExtractOptions::default()
+        };
+        let report = reader(bytes.clone())
+            .extract_to(out.path(), &opts)
+            .expect("private");
+        assert_eq!(report.notes, Vec::<String>::new());
+        let shared = tempfile::tempdir().expect("shared");
+        fs::create_dir(shared.path().join("in")).expect("in");
+        fs::set_permissions(shared.path().join("in"), fs::Permissions::from_mode(0o777))
+            .expect("chmod");
+        let report = reader(bytes)
+            .extract_to(shared.path(), &opts)
+            .expect("shared");
+        assert_eq!(report.notes.len(), 1, "{:?}", report.notes);
+        assert!(
+            report.notes[0].contains("other users can write in"),
+            "{:?}",
+            report.notes
+        );
+        let l = fs::symlink_metadata(shared.path().join("in/l")).expect("link");
+        assert_eq!(l.accessed().expect("t"), when, "its times are still set");
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn extract_makes_links_after_the_files() {
         let when = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
         let bytes = with_links(

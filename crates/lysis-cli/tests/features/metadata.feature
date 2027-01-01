@@ -79,6 +79,13 @@ Feature: Times, owners and modes on the command line
     And the error output mentions "the access time of"
     And the error output mentions "before 1970"
 
+  Scenario: Each time the archive can't hold is counted
+    Given "in/a.txt" was accessed in 1969
+    And "in/sub/b.bin" was accessed in 1969
+    When I run lysis with "create --no-config -o out.lys in"
+    Then it succeeds
+    And the error output mentions "left out 2 times or names the archive can't hold"
+
   Scenario: The set-id bits come back only with --preserve-setid
     Given "in/a.txt" has the mode 0o4755
     When I run lysis with "create --no-config -o out.lys in"
@@ -130,7 +137,7 @@ Feature: Times, owners and modes on the command line
     And the output mentions "owner-by: id"
 
   Scenario: A metadata list in the config file can be one name
-    Given a config file holding "record-metadata: none\nrestore-metadata: times"
+    Given a config file holding "record-metadata: []\nrestore-metadata: times"
     When I run lysis with "config"
     Then it succeeds
     And the output mentions "record-metadata: none"

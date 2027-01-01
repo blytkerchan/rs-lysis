@@ -101,13 +101,14 @@ mod tests {
     #[test]
     fn names_and_ids_come_from_the_files() {
         let n = Names::parse(
-            "root:x:0:0:root:/root:/bin/sh\n# note\n+nis::\nron:x:1000:1000::/home/ron:/bin/sh\nbad:x:nope\nron2:x:1000:1000\n",
+            "root:x:0:0:root:/root:/bin/sh\n# note\n+nis::\nron:x:1000:1000::/home/ron:/bin/sh\nbad:x:nope\nron2:x:1000:1000\n:x:5:5\n",
             "root:x:0:\nusers:x:100:ron\n",
         );
         assert_eq!(n.user_name(1000), Some("ron"));
         assert_eq!(n.user_id("ron"), Some(1000));
         assert_eq!(n.user_id("bad"), None);
         assert_eq!(n.user_name(7), None);
+        assert_eq!(n.user_name(5), None, "an empty name is passed over");
         assert_eq!(n.group_name(100), Some("users"));
         assert_eq!(n.group_id("root"), Some(0));
         assert_eq!(n.group_id("nobody"), None);

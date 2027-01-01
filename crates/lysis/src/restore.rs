@@ -388,33 +388,24 @@ fn file_times(want: &Wanted) -> Option<fs::FileTimes> {
         times = times.set_accessed(t);
         any = true;
     }
-    if let Some(t) = created(want) {
-        times = set_created(times, t);
-        any = true;
-    }
-    any.then_some(times)
+    let (times, created) = with_created(times, want);
+    (any || created).then_some(times)
 }
 
+/// `times` with `want`'s creation time, and whether it has one.
 #[cfg(windows)]
-const fn created(want: &Wanted) -> Option<SystemTime> {
-    want.created
+fn with_created(times: fs::FileTimes, want: &Wanted) -> (fs::FileTimes, bool) {
+    use std::os::windows::fs::FileTimesExt;
+    match want.created {
+        Some(t) => (times.set_created(t), true),
+        None => (times, false),
+    }
 }
 
 /// Only Windows lets a program set a creation time.
 #[cfg(not(windows))]
-const fn created(_want: &Wanted) -> Option<SystemTime> {
-    None
-}
-
-#[cfg(windows)]
-fn set_created(times: fs::FileTimes, t: SystemTime) -> fs::FileTimes {
-    use std::os::windows::fs::FileTimesExt;
-    times.set_created(t)
-}
-
-#[cfg(not(windows))]
-const fn set_created(times: fs::FileTimes, _t: SystemTime) -> fs::FileTimes {
-    times
+const fn with_created(times: fs::FileTimes, _want: &Wanted) -> (fs::FileTimes, bool) {
+    (times, false)
 }
 
 #[cfg(unix)]
@@ -531,6 +522,31 @@ mod tests {
         );
         t.setid_dropped = 2;
         assert!(t.notes()[0].starts_with("the set-id bits of 2 entries"));
+    }
+
+    #[test]
+    fn apply_sets_what_is_wanted_and_passes_over_attributes_elsewhere() {
+        let d = tempfile::tempdir().expect("dir");
+        let path = d.path().join("f");
+        fs::write(&path, b"x").expect("write");
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .expect("open");
+        let when = std::time::UNIX_EPOCH + std::time::Duration::new(1_700_000_000, 5);
+        let want = Wanted {
+            accessed: Some(when),
+            win_attributes: Some(0x20),
+            ..Wanted::default()
+        };
+        let mut tally = Tally::default();
+        apply(&file, &want, &mut tally).expect("apply");
+        assert_eq!(
+            fs::metadata(&path).expect("meta").accessed().expect("t"),
+            when
+        );
+        assert_eq!(tally, Tally::default());
+        apply(&file, &Wanted::default(), &mut tally).expect("nothing to set");
     }
 
     #[test]
