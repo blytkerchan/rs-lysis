@@ -4122,8 +4122,8 @@ fn disk_folder_with_mode(world: &mut LibWorld, file: String, folder: String, mod
 fn disk_folder_with_mode(world: &mut LibWorld, file: String, folder: String, _mode: String) {
     let dir = tempfile::tempdir().expect("dir");
     let at = dir.path().join(&file);
-    fs::create_dir_all(at.parent().expect("a folder")).expect("folders");
-    fs::write(&at, "data").expect("write");
+    std::fs::create_dir_all(at.parent().expect("a folder")).expect("folders");
+    std::fs::write(&at, "data").expect("write");
     world.disk = Some((dir, folder));
 }
 
