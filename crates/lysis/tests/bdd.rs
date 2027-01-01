@@ -5053,7 +5053,9 @@ fn open_with_max(
 
 #[then(expr = "opening the archive with max-manifest {int} KiB fails, saying {string}")]
 fn open_max_fails(world: &mut LibWorld, kib: u64, want: String) {
-    let err = open_with_max(world, kib * 1024).err().expect("should fail");
+    let Err(err) = open_with_max(world, kib * 1024) else {
+        panic!("should fail");
+    };
     contains(&err.to_string(), &want);
 }
 
@@ -5078,7 +5080,9 @@ fn chain_der_size(world: &LibWorld) -> u64 {
 )]
 fn open_under_chain_fails(world: &mut LibWorld, want: String) {
     let size = chain_der_size(world);
-    let err = open_with_max(world, size - 1).err().expect("should fail");
+    let Err(err) = open_with_max(world, size - 1) else {
+        panic!("should fail");
+    };
     contains(&err.to_string(), &want);
 }
 

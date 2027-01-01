@@ -538,6 +538,7 @@ dependencies = [
  "lysis-preflate",
  "lysis-testkit",
  "lysis-trust",
+ "zstd",
 ]
 
 [[package]]

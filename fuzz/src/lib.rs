@@ -1306,7 +1306,9 @@ mod tests {
                 .flatten()
                 .map(|f| f.path.as_str())
                 .collect();
-            assert_eq!(folders, ["a.txt", "h"], "{name}");
+            // "e" keeps its entry once a file goes in it: every folder
+            // is an entry.
+            assert_eq!(folders, ["a.txt", "e", "h"], "{name}");
             open_archive(&bytes);
             encrypted_archive(&bytes);
             extract(&bytes);
