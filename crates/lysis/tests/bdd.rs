@@ -266,6 +266,7 @@ fn try_add_stored_with(
         content: key,
         modified: None,
         mode: None,
+        link_group: None,
     })
 }
 
@@ -886,6 +887,7 @@ fn add_entry_other_hash(world: &mut LibWorld, hash: String) {
             content: Digest::from_bytes(hash_named(&hash), octets),
             modified: None,
             mode: None,
+            link_group: None,
         })
         .err()
         .map(|e| e.to_string());
@@ -1423,6 +1425,7 @@ fn bomb_archive(world: &mut LibWorld, size: u64, times: usize) {
         content: original,
         modified: None,
         mode: None,
+        link_group: None,
     })
     .expect("file");
     world.archive = w.finish().expect("finish").into_inner();
@@ -1479,6 +1482,7 @@ fn craft(world: &mut LibWorld) {
                 content: original,
                 modified: None,
                 mode: None,
+                link_group: None,
             })
             .expect("file");
         }
@@ -1937,6 +1941,7 @@ fn archive_plugin_blob(world: &mut LibWorld, bytes: String) {
         content: original,
         modified: None,
         mode: None,
+        link_group: None,
     })
     .expect("file");
     world.archive = w.finish().expect("finish").into_inner();
@@ -4284,6 +4289,7 @@ fn file_without_content(world: &mut LibWorld, path: String) {
             content: Digest::of(hash, b"listed nowhere"),
             modified: None,
             mode: None,
+            link_group: None,
         });
         m.files.sort_by(|a, b| a.path.cmp(&b.path));
     });
@@ -5110,4 +5116,125 @@ fn open_under_chain_fails(world: &mut LibWorld, want: String) {
 fn open_at_chain_succeeds(world: &mut LibWorld) {
     let size = chain_der_size(world);
     open_with_max(world, size).expect("opens");
+}
+
+/// The newest manifest, as its record holds it.
+fn newest_manifest(world: &LibWorld) -> Manifest {
+    let t = read_trailer(&mut Cursor::new(world.archive.clone())).expect("trailer");
+    let rec = &world.archive[usize::try_from(t.manifest_offset).expect("small")
+        ..usize::try_from(t.trailer_offset).expect("small")];
+    lysis::container::unpack_manifest(record_value(rec), 1 << 30).expect("manifest")
+}
+
+#[given(expr = "a folder on disk holding {string} and its hard link {string}")]
+fn disk_hard_link(world: &mut LibWorld, file: String, link: String) {
+    let dir = tempfile::tempdir().expect("dir");
+    let at = dir.path().join(&file);
+    std::fs::create_dir_all(at.parent().expect("a folder")).expect("folders");
+    std::fs::write(&at, "shared").expect("write");
+    std::fs::hard_link(&at, dir.path().join(&link)).expect("link");
+    let root = file.split('/').next().expect("a root").to_owned();
+    world.disk = Some((dir, root));
+}
+
+#[when(expr = "I make {string} a hard link to {string} on disk")]
+fn make_hard_link(world: &mut LibWorld, link: String, file: String) {
+    let (dir, _) = world.disk.as_ref().expect("a folder on disk");
+    std::fs::hard_link(dir.path().join(file), dir.path().join(link)).expect("link");
+}
+
+#[when("I collect and append it again")]
+fn collect_and_append(world: &mut LibWorld) {
+    let (dir, root) = world.disk.as_ref().expect("a folder on disk");
+    let found = lysis::files::collect_in(dir.path(), &[root.into()]).expect("collect");
+    world.before_append = world.archive.clone();
+    let mut w = ArchiveWriter::append(Cursor::new(world.archive.clone()), Options::default())
+        .expect("append");
+    w.plan_hard_links(&found.files);
+    for f in &found.files {
+        w.add_file(&f.archive_path, &f.path, f.meta.clone())
+            .expect("file");
+    }
+    for f in &found.folders {
+        w.add_folder(&f.archive_path, f.meta.clone())
+            .expect("folder");
+    }
+    let (cur, _) = w.finish().expect("finish");
+    world.archive = cur.into_inner();
+}
+
+#[then(expr = "the archive lists {string} and {string} in one link group")]
+fn lists_one_group(world: &mut LibWorld, a: String, b: String) {
+    let m = container(world).manifest().clone();
+    let group = |p: &str| {
+        m.files
+            .iter()
+            .find(|f| f.path == p)
+            .expect("listed")
+            .link_group
+    };
+    assert!(group(&a).is_some(), "{a} has no link group");
+    assert_eq!(group(&a), group(&b));
+}
+
+#[when(expr = "I append the file {string} containing {string} with the mode 0o{int}")]
+fn append_file_with_mode(world: &mut LibWorld, path: String, data: String, mode: String) {
+    append_file(world, path.clone(), data);
+    let mode = u32::from_str_radix(&mode, 8).expect("octal");
+    rewrite_newest(world, |m| {
+        m.files
+            .iter_mut()
+            .filter(|f| f.path == path)
+            .for_each(|f| f.mode = Some(mode));
+    });
+}
+
+#[when(expr = "the newest manifest puts {string} in the link group of {string}")]
+fn put_in_group(world: &mut LibWorld, path: String, first: String) {
+    let mut one = first_manifest(world)
+        .files
+        .into_iter()
+        .find(|f| f.path == first)
+        .expect("listed");
+    one.link_group = Some(1);
+    rewrite_newest(world, |m| {
+        for f in m.files.iter_mut().filter(|f| f.path == path) {
+            f.link_group = Some(1);
+        }
+        m.files.push(one);
+        m.files.sort_by(|a, b| a.path.cmp(&b.path));
+    });
+}
+
+#[when(expr = "the newest manifest puts {string} in the link group {int}")]
+fn give_group(world: &mut LibWorld, path: String, group: u64) {
+    rewrite_newest(world, |m| {
+        for f in m.files.iter_mut().filter(|f| f.path == path) {
+            f.link_group = Some(group);
+        }
+    });
+}
+
+#[then(
+    regex = r#"^the newest manifest lists (.+) in a link group the first manifest doesn't use$"#
+)]
+fn newest_lists_new_group(world: &mut LibWorld, list: String) {
+    let used: Vec<Option<u64>> = first_manifest(world)
+        .files
+        .iter()
+        .map(|f| f.link_group)
+        .collect();
+    let newest = newest_manifest(world);
+    let mut groups = path_list(&list).into_iter().map(|p| {
+        newest
+            .files
+            .iter()
+            .find(|f| f.path == p)
+            .unwrap_or_else(|| panic!("{p} isn't listed"))
+            .link_group
+    });
+    let first = groups.next().expect("a path");
+    assert!(first.is_some(), "no link group");
+    assert!(!used.contains(&first), "the first manifest uses {first:?}");
+    assert!(groups.all(|g| g == first));
 }

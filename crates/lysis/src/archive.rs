@@ -5,6 +5,7 @@
 //! This is the API the `lysis` command and embedders use; [`crate::container`]
 //! below it only knows records.
 
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -72,6 +73,9 @@ pub struct Options {
     /// Which of each entry's times, owners, mode and Windows attributes
     /// are recorded: `record-metadata`.
     pub record: Record,
+    /// Whether files that collect found to be one file on disk are
+    /// recorded as one link group: `hard-links`, on by default.
+    pub hard_links: bool,
 }
 
 impl Default for Options {
@@ -90,6 +94,7 @@ impl Default for Options {
             chunking: None,
             encryption: None,
             record: Record::default(),
+            hard_links: true,
         }
     }
 }
@@ -202,6 +207,10 @@ pub struct FileMeta {
     /// mode, owner and attributes recorded are those of the file whose
     /// content is stored.
     pub identity: Option<(u64, u64)>,
+    /// The same number for every name of one file on disk that collect
+    /// found, when there are two or more: the writer records them as one
+    /// link group.
+    pub hard_link: Option<u64>,
 }
 
 /// The longest owner or group name recorded, in octets.
@@ -440,6 +449,7 @@ impl Record {
             xattrs_unread: meta.xattrs_unread.filter(|_| self.xattrs),
             security_unread: meta.security_unread.filter(|_| self.win_security),
             identity: meta.identity,
+            hard_link: meta.hard_link,
         }
     }
 }
@@ -479,6 +489,9 @@ impl std::str::FromStr for Record {
 pub enum Outcome {
     /// The archive already held this content; only the path was added.
     Found,
+    /// Another name of a file added before it, in the same link group:
+    /// only the path was added, and the file wasn't read again.
+    HardLink,
     /// The archive already held a blob with these bytes (and no content for
     /// it yet); the content was added and points at that blob, nothing was
     /// compressed.
@@ -732,6 +745,12 @@ trait Sink {
     ) -> Result<u64>;
     fn add_content(&mut self, c: Content) -> Result<()>;
     fn add_file(&mut self, f: FileEntry) -> Result<()>;
+    /// The first link group number this run may give: one more than any
+    /// the archive uses.
+    fn next_link_group(&self) -> u64;
+    /// The link group of the file at `path`, with every path in it, when
+    /// the archive as it stands has one.
+    fn link_group_at(&self, path: &str) -> Option<(u64, Vec<String>)>;
     fn set_chunking(&mut self, p: ChunkingParams);
     fn entries(&self) -> u64;
     /// The keyed digester of an encrypted archive; `None` for a plain one.
@@ -750,6 +769,12 @@ impl<W: Read + Write + Seek> Sink for ContainerWriter<W> {
     }
     fn keyed(&self) -> Option<Digester> {
         self.is_encrypted().then(|| self.digester())
+    }
+    fn next_link_group(&self) -> u64 {
+        Self::next_link_group(self)
+    }
+    fn link_group_at(&self, path: &str) -> Option<(u64, Vec<String>)> {
+        Self::link_group_at(self, path)
     }
     fn gear(&self) -> Result<chunk::Gear> {
         Self::gear(self)
@@ -789,6 +814,20 @@ impl<W: Read + Write + Seek> Sink for ContainerWriter<W> {
     }
 }
 
+/// For each hard link key among `files`, every path of it, sorted.
+fn link_names(files: &[crate::files::SourceFile]) -> BTreeMap<u64, Vec<String>> {
+    let mut names: BTreeMap<u64, Vec<String>> = BTreeMap::new();
+    for f in files {
+        if let Some(k) = f.meta.hard_link {
+            names.entry(k).or_default().push(f.archive_path.clone());
+        }
+    }
+    for v in names.values_mut() {
+        v.sort();
+    }
+    names
+}
+
 /// The writer's state and logic, apart from the stream.
 struct WriterCore {
     opts: Options,
@@ -801,6 +840,15 @@ struct WriterCore {
     /// The gear tables streams are cut with: the epoch's own in an
     /// encrypted archive.
     gear: chunk::Gear,
+    /// For each hard link key collect gave, the link group it became and
+    /// the content of its first name.
+    groups: BTreeMap<u64, (u64, Digest)>,
+    /// The next link group number to give, once one is.
+    next_group: Option<u64>,
+    /// For each hard link key, every path collect found for it, sorted:
+    /// a group the archive already holds with just these paths keeps its
+    /// number.
+    link_names: BTreeMap<u64, Vec<String>>,
 }
 
 impl std::fmt::Debug for WriterCore {
@@ -1004,6 +1052,13 @@ impl<F: Read + Write + Seek> ArchiveWriter<F> {
         let identity = meta.identity;
         let open = || open_checked(source, identity);
         self.core.add(&mut self.inner, path, &open, meta)
+    }
+
+    /// Tell the writer every file collect found, before they are added, so
+    /// a link group the archive already holds with the same paths keeps
+    /// its number, and an append lists it again only when it changed.
+    pub fn plan_hard_links(&mut self, files: &[crate::files::SourceFile]) {
+        self.core.link_names = link_names(files);
     }
 
     /// Add the bytes of `reader` under `path`. They are copied to a
@@ -1210,6 +1265,9 @@ impl WriterCore {
             plugins: None,
             digester,
             gear,
+            groups: BTreeMap::new(),
+            next_group: None,
+            link_names: BTreeMap::new(),
         }
     }
 
@@ -1223,7 +1281,42 @@ impl WriterCore {
         crate::container::check_path(path).map_err(|e| Error::Usage(e.to_string()))?;
         let meta = self.opts.record.keep(meta);
         let (modified, rest) = recorded(path, &meta, &self.opts, &mut self.report)?;
+        let key = meta.hard_link.filter(|_| self.opts.hard_links);
+        // A later name of a file already added is that file: its content
+        // is the first name's, and the file isn't read again.
+        if let Some((group, digest)) = key.and_then(|k| self.groups.get(&k)).cloned() {
+            sink.add_file(FileEntry {
+                path: path.into(),
+                content: digest,
+                modified,
+                mode: meta.mode,
+                meta: rest,
+                link_group: Some(group),
+            })?;
+            self.report.files.push(FileReport {
+                path: path.into(),
+                size: 0,
+                outcome: Outcome::HardLink,
+            });
+            return Ok(());
+        }
         let (digest, size) = hash_reader(&self.digester, &mut open()?)?;
+        let link_group = key.map(|k| {
+            // The same names as a group the archive holds: that group, kept.
+            let kept = sink
+                .link_group_at(path)
+                .filter(|(_, names)| self.link_names.get(&k) == Some(names))
+                .map(|(g, _)| g);
+            let group = kept.unwrap_or_else(|| {
+                let next = *self
+                    .next_group
+                    .get_or_insert_with(|| sink.next_link_group());
+                self.next_group = Some(next + 1);
+                next
+            });
+            self.groups.insert(k, (group, digest.clone()));
+            group
+        });
         let outcome = if sink.has_content(&digest) {
             sink.check_reuse(&digest, true)?;
             Outcome::Found
@@ -1259,6 +1352,7 @@ impl WriterCore {
             modified,
             mode: meta.mode,
             meta: rest,
+            link_group,
         })?;
         self.report.files.push(FileReport {
             path: path.into(),
@@ -2948,6 +3042,12 @@ mod tests {
         fn has_content(&self, d: &Digest) -> bool {
             self.cw.has_content(d)
         }
+        fn next_link_group(&self) -> u64 {
+            self.cw.next_link_group()
+        }
+        fn link_group_at(&self, path: &str) -> Option<(u64, Vec<String>)> {
+            self.cw.link_group_at(path)
+        }
         fn keyed(&self) -> Option<Digester> {
             None
         }
@@ -3476,6 +3576,7 @@ mod tests {
             content: d,
             modified: None,
             mode: None,
+            link_group: None,
         })
         .expect("file");
     }

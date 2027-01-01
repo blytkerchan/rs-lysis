@@ -60,6 +60,7 @@ fn sample(hash: HashAlgorithm) -> Vec<u8> {
             content: key,
             modified: None,
             mode: Some(0o644),
+            link_group: None,
         })
         .expect("file");
     }
