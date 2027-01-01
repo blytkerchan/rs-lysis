@@ -2181,7 +2181,9 @@ mod tests {
         let (code, _, err) = lysis(&["extract", &p(&out), "-C", &p(d.path()), "nope"]);
         assert_eq!(code, FAILED);
         assert!(err.contains("isn't in the archive"), "{err}");
-        let (code, _, err) = lysis(&["list", "--max-manifest", "1KiB", &p(&out)]);
+        // Every folder now carries its metadata, and on Windows its
+        // descriptor, so the cap leaves room for those.
+        let (code, _, err) = lysis(&["list", "--max-manifest", "64KiB", &p(&out)]);
         assert_eq!(code, 0, "{err}");
         fs::write(&bad, b"not an archive").expect("write");
         let (code, _, _) = lysis(&["list", &p(&bad)]);
