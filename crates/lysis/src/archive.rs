@@ -922,6 +922,7 @@ impl<F: Read + Write + Seek> ArchiveWriter<F> {
         };
         let mut inner = inner;
         inner.set_max_link_hops(opts.max_link_hops);
+        inner.set_manifest_zstd_level(opts.codec_settings.manifest_zstd_level);
         let core = WriterCore::new(opts, Sink::keyed(&inner), Sink::gear(&inner)?);
         let read_back = new_archive_read_back(encryption.as_ref());
         Ok(Self {
@@ -979,6 +980,7 @@ impl<F: Read + Write + Seek> ArchiveWriter<F> {
         let read_back = dec;
         let mut inner = ContainerWriter::append_decrypting(file, &read_back)?;
         inner.set_max_link_hops(opts.max_link_hops);
+        inner.set_manifest_zstd_level(opts.codec_settings.manifest_zstd_level);
         let gear = Sink::gear(&inner)?;
         let used = choose_chunking(&mut opts, inner.chunking(), gear.algorithm());
         let keyed = Sink::keyed(&inner);

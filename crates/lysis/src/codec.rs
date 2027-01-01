@@ -76,6 +76,8 @@ pub struct CodecSettings {
     /// power of two that holds it, up to this; it is also roughly the
     /// memory a reader needs to decode it.
     pub xz_dict_max: u32,
+    /// The zstd level every manifest is compressed at.
+    pub manifest_zstd_level: u32,
 }
 
 impl Default for CodecSettings {
@@ -89,6 +91,7 @@ impl Default for CodecSettings {
                 extreme: true,
             },
             xz_dict_max: 64 << 20,
+            manifest_zstd_level: crate::container::MANIFEST_ZSTD_LEVEL,
         }
     }
 }
@@ -105,6 +108,7 @@ impl CodecSettings {
         for (key, level) in [
             ("zstd-level", self.zstd_level),
             ("zstd-ultra-level", self.zstd_ultra_level),
+            ("manifest-zstd-level", self.manifest_zstd_level),
         ] {
             if !(1..=ZSTD_MAX_LEVEL).contains(&level) {
                 return usage(format!("{key} must be 1 to {ZSTD_MAX_LEVEL}"));
@@ -714,6 +718,7 @@ mod tests {
             s.check(&r).expect_err("bad").to_string()
         };
         assert!(bad(|s| s.zstd_level = 0).contains("zstd-level"));
+        assert!(bad(|s| s.manifest_zstd_level = 23).contains("manifest-zstd-level"));
         assert!(bad(|s| s.zstd_ultra_level = 23).contains("zstd-ultra-level"));
         assert!(bad(|s| s.zstd_window_log_max = 9).contains("zstd-window-log-max"));
         assert!(bad(|s| s.zstd_window_log_max = 28).contains("readers'"));

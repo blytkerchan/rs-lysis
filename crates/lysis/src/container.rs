@@ -1411,10 +1411,11 @@ impl OpenState {
         )?;
         let mut plain = zeroize::Zeroizing::new(Vec::with_capacity(ct.len()));
         open.read_to_end(&mut plain)?;
-        if plain.len() as u64 > max_manifest {
+        if plain.len() as u64 > max_packed_manifest(max_manifest) {
             return format_err("the manifest is too large");
         }
-        let m = Manifest::from_der(&plain)?;
+        let der = zeroize::Zeroizing::new(unpack_der(&plain, max_manifest)?);
+        let m = Manifest::from_der(&der)?;
         if m.previous != previous.as_ref().map(|p| p.offset)
             || m.previous_digest.as_ref() != previous.as_ref().map(|p| &p.digest)
         {
@@ -1520,11 +1521,130 @@ struct OpenedManifest {
 }
 
 /// Room for a sealed manifest's tags over the plaintext limit: 16 octets in
-/// every 4 KiB segment at most, and its fields.
+/// every 4 KiB segment at most, and its fields. The plaintext is the
+/// manifest's zstd frame, so it is held to [`max_packed_manifest`].
 fn max_sealed_manifest(max_manifest: u64) -> u64 {
+    let packed = max_packed_manifest(max_manifest);
+    packed.saturating_add(packed / 256).saturating_add(1024)
+}
+
+/// The largest zstd frame of a manifest that decodes to at most
+/// `max_manifest` octets: zstd's own bound on how much a frame can grow
+/// its input, with room to spare.
+fn max_packed_manifest(max_manifest: u64) -> u64 {
     max_manifest
-        .saturating_add(max_manifest / 256)
-        .saturating_add(1024)
+        .saturating_add(max_manifest / 128)
+        .saturating_add(64)
+}
+
+/// An older manifest too large by itself, named by its offset.
+fn named_at(e: Error, offset: u64) -> Error {
+    match e {
+        Error::Format(m) if m == "the manifest is too large" => {
+            Error::Format(format!("the manifest at {offset} is too large"))
+        }
+        other => other,
+    }
+}
+
+/// The zstd level a writer compresses its manifests at, unless told
+/// otherwise.
+pub const MANIFEST_ZSTD_LEVEL: u32 = 19;
+
+/// The manifest's DER as one zstd frame at `level`: what a manifest
+/// record holds, before it is sealed in an encrypted archive.
+///
+/// # Errors
+///
+/// When the manifest doesn't encode or zstd fails.
+pub fn pack_manifest(manifest: &Manifest, level: u32) -> Result<Vec<u8>> {
+    let der = manifest.to_der()?;
+    let level = i32::try_from(level).unwrap_or(i32::MAX);
+    Ok(zstd::bulk::compress(&der, level)?)
+}
+
+/// A manifest record, holding the manifest's zstd frame at the default
+/// level, as a plain archive's writer writes it.
+///
+/// # Errors
+///
+/// When the manifest doesn't encode or zstd fails.
+pub fn manifest_record(manifest: &Manifest) -> Result<Vec<u8>> {
+    plain_manifest_record(&pack_manifest(manifest, MANIFEST_ZSTD_LEVEL)?)
+}
+
+/// A plain manifest record holding `frame`, a manifest's zstd frame, as
+/// an OCTET STRING, so the record stays DER.
+fn plain_manifest_record(frame: &[u8]) -> Result<Vec<u8>> {
+    Ok(crate::format::wrap_record(
+        RecordKind::Manifest,
+        &der::asn1::OctetStringRef::new(frame)?.to_der()?,
+    ))
+}
+
+/// The zstd frame a plain manifest record's value holds.
+///
+/// # Errors
+///
+/// When the value isn't one OCTET STRING.
+pub fn manifest_frame(value: &[u8]) -> Result<&[u8]> {
+    <&der::asn1::OctetStringRef>::from_der(value)
+        .map(der::asn1::OctetStringRef::as_bytes)
+        .map_err(|_| Error::Format("the manifest doesn't decode".into()))
+}
+
+/// The manifest in a plain manifest record's value: one OCTET STRING
+/// holding one zstd frame that may decode to at most `max` octets of DER,
+/// with a window no larger than that needs. Nothing may follow the frame.
+///
+/// # Errors
+///
+/// When the frame doesn't decode, decodes past `max`, has octets after it
+/// or holds no manifest.
+pub fn unpack_manifest(value: &[u8], max: u64) -> Result<Manifest> {
+    let der = unpack_der(manifest_frame(value)?, max)?;
+    Ok(Manifest::from_der(&der)?)
+}
+
+/// The DER in `packed`; see [`unpack_manifest`].
+fn unpack_der(packed: &[u8], max: u64) -> Result<Vec<u8>> {
+    // A frame that says it holds more than `max` is too large, whatever
+    // window it asks for.
+    if let Ok(Some(n)) = zstd::zstd_safe::get_frame_content_size(packed)
+        && n > max
+    {
+        return format_err("the manifest is too large");
+    }
+    let mut dec = zstd::stream::read::Decoder::with_buffer(packed)
+        .map_err(|_| Error::Format("the manifest doesn't decode".into()))?
+        .single_frame();
+    dec.window_log_max(manifest_window_log(max))
+        .map_err(|_| Error::Format("the manifest doesn't decode".into()))?;
+    let mut der = Vec::new();
+    let read = (&mut dec).take(max.saturating_add(1)).read_to_end(&mut der);
+    if read.is_err() {
+        return format_err("the manifest doesn't decode");
+    }
+    if der.len() as u64 > max {
+        return format_err("the manifest is too large");
+    }
+    if !dec.finish().is_empty() {
+        return format_err("octets after the manifest's zstd frame");
+    }
+    Ok(der)
+}
+
+/// The largest window a manifest of at most `max` octets needs: the
+/// smallest power of two that holds it, within zstd's range.
+fn manifest_window_log(max: u64) -> u32 {
+    let bits = u64::BITS - max.saturating_sub(1).leading_zeros();
+    bits.clamp(10, 31)
+}
+
+/// How many octets the manifest's DER takes, tag and length included:
+/// what it counts toward max-manifest.
+fn der_len(manifest: &Manifest) -> Result<u64> {
+    Ok(u64::from(u32::from(manifest.encoded_len()?)))
 }
 
 impl ReaderState {
@@ -1573,7 +1693,7 @@ impl ReaderState {
         }
         let most = match kind {
             RecordKind::SealedManifest => max_sealed_manifest(max_manifest),
-            _ => max_manifest,
+            _ => max_packed_manifest(max_manifest),
         };
         if mlen > most {
             return format_err("the manifest is too large");
@@ -1608,8 +1728,9 @@ impl ReaderState {
             )?;
             (opened.manifest, Some(opened.state))
         } else {
-            (Manifest::from_der(&mvalue)?, None)
+            (unpack_manifest(&mvalue, max_manifest)?, None)
         };
+        let newest_len = der_len(&manifest)?;
         check_manifest(
             &manifest,
             hash,
@@ -1664,7 +1785,7 @@ impl ReaderState {
             max_plugin_steps: limits.max_plugin_steps,
             sealed,
         };
-        state.load_chain(inner, mlen)?;
+        state.load_chain(inner, newest_len)?;
         Ok(state)
     }
 
@@ -1769,7 +1890,7 @@ impl ReaderState {
         let mut total = newest_len;
         let most = match sealed {
             Some(_) => max_sealed_manifest(self.max_manifest),
-            None => self.max_manifest,
+            None => max_packed_manifest(self.max_manifest),
         };
         let mut previous = self.newest.previous;
         let mut want = self.newest.previous_digest.clone();
@@ -1802,10 +1923,6 @@ impl ReaderState {
             if len > most {
                 return format_err(format!("the manifest at {offset} is too large"));
             }
-            total = total.saturating_add(len);
-            if total > most {
-                return format_err("the manifests are too large: together they pass max-manifest");
-            }
             inner.seek(SeekFrom::Start(offset + hdr))?;
             let value = read_value(inner, len)?;
             let kind = if sealed.is_some() {
@@ -1834,7 +1951,9 @@ impl ReaderState {
                             })
                         }
                     };
-                    let m = st.unseal(&sm, offset, before, self.max_manifest)?;
+                    let m = st
+                        .unseal(&sm, offset, before, self.max_manifest)
+                        .map_err(|e| named_at(e, offset))?;
                     check_manifest(
                         &m,
                         hash,
@@ -1844,8 +1963,14 @@ impl ReaderState {
                     )?;
                     m
                 }
-                None => Manifest::from_der(&value)?,
+                None => {
+                    unpack_manifest(&value, self.max_manifest).map_err(|e| named_at(e, offset))?
+                }
             };
+            total = total.saturating_add(der_len(&m)?);
+            if total > self.max_manifest {
+                return format_err("the manifests are too large: together they pass max-manifest");
+            }
             if m.header_digest != self.header_digest {
                 return Err(Error::DigestMismatch(format!(
                     "the header digest of the manifest at {offset}"
@@ -2027,7 +2152,7 @@ impl ReaderState {
             let mlen = manifest.len - hdr;
             let most = match &self.sealed {
                 Some(_) => max_sealed_manifest(self.max_manifest),
-                None => self.max_manifest,
+                None => max_packed_manifest(self.max_manifest),
             };
             if mlen > most {
                 return format_err("the manifest is too large");
@@ -2050,7 +2175,7 @@ impl ReaderState {
                         self.max_manifest,
                     )?
                 }
-                None => Manifest::from_der(&mvalue)?,
+                None => unpack_manifest(&mvalue, self.max_manifest)?,
             };
             check_manifest(
                 &decoded,
@@ -2470,8 +2595,10 @@ struct WriterState {
     max_link_hops: u64,
     /// Set while a record is half written; a failure leaves it set.
     failed: bool,
-    /// Largest manifest record this writer produces.
+    /// Largest manifest this writer produces, by its DER.
     max_manifest: u64,
+    /// The zstd level its manifest is compressed at.
+    manifest_level: u32,
     /// For an append, what the reader knew of the archive (its lists moved
     /// into the maps above), to resolve the plugin steps of what it reuses.
     prior: Option<Box<ReaderState>>,
@@ -2570,6 +2697,7 @@ impl WriterState {
             max_link_hops: crate::limits::MAX_LINK_HOPS.default,
             failed: false,
             max_manifest: MAX_MANIFEST_RECORD,
+            manifest_level: MANIFEST_ZSTD_LEVEL,
             prior: None,
             base: None,
             new_steps: Vec::new(),
@@ -3265,13 +3393,23 @@ impl WriterState {
             links: (!links.is_empty()).then_some(links),
         };
         let manifest_offset = self.pos;
+        // Readers count each manifest, and the chain's together, by its
+        // DER, which is what the frame decodes to.
+        let der = der_len(&manifest)?;
+        if der > self.max_manifest {
+            return Err(Error::Usage("the manifest is too large".into()));
+        }
+        if total.saturating_add(der) > self.max_manifest {
+            return Err(Error::Usage(
+                "the manifests would be too large together for a reader's default max-manifest"
+                    .into(),
+            ));
+        }
+        let packed = zeroize::Zeroizing::new(pack_manifest(&manifest, self.manifest_level)?);
         let rec = match &self.seal {
-            None => encode_record(RecordKind::Manifest, &manifest)?,
+            None => plain_manifest_record(&packed)?,
             Some(seal) => {
-                let plain = zeroize::Zeroizing::new(manifest.to_der()?);
-                if plain.len() as u64 > self.max_manifest {
-                    return Err(Error::Usage("the manifest is too large".into()));
-                }
+                let plain = packed;
                 let salt = crate::crypt::random_salt()?;
                 let aad = ManifestAad {
                     record_type: 5,
@@ -3312,17 +3450,10 @@ impl WriterState {
         };
         let most = match &self.seal {
             Some(_) => max_sealed_manifest(self.max_manifest),
-            None => self.max_manifest,
+            None => max_packed_manifest(self.max_manifest),
         };
         if rec.len() as u64 > most {
             return Err(Error::Usage("the manifest is too large".into()));
-        }
-        // Readers count the chain's manifests together.
-        if total.saturating_add(rec.len() as u64) > most {
-            return Err(Error::Usage(
-                "the manifests would be too large together for a reader's default max-manifest"
-                    .into(),
-            ));
         }
         out.write_all(&rec)?;
         let trec = Trailer::record(manifest_offset, Digest::of(self.hash, &rec))?;
@@ -3397,6 +3528,7 @@ impl WriterState {
             max_link_hops: reader.max_link_hops,
             failed: false,
             max_manifest: MAX_MANIFEST_RECORD,
+            manifest_level: MANIFEST_ZSTD_LEVEL,
             prior: Some(Box::new(reader)),
             base: Some(base),
             new_steps: Vec::new(),
@@ -3766,6 +3898,12 @@ impl<W: Write + Seek> ContainerWriter<W> {
     /// archive, until set.
     pub const fn set_max_link_hops(&mut self, max: u64) {
         self.state.max_link_hops = max;
+    }
+
+    /// Set the zstd level the manifest is compressed at, checked with the
+    /// other codec settings; [`MANIFEST_ZSTD_LEVEL`] until set.
+    pub const fn set_manifest_zstd_level(&mut self, level: u32) {
+        self.state.manifest_level = level;
     }
 
     /// Rename the file at `old`, or the folder `old` with every file under
@@ -4164,11 +4302,10 @@ mod tests {
     #[test]
     fn a_corrupted_manifest_is_detected() {
         let mut bytes = sample(HashAlgorithm::Sha2_256);
-        let pos = bytes
-            .windows(13)
-            .position(|w| w == b"copy-of-b.txt")
-            .expect("path");
-        bytes[pos] = b'C';
+        let t = read_trailer(&mut Cursor::new(&bytes[..])).expect("trailer");
+        // An octet inside the manifest's frame.
+        let pos = usize::try_from((t.manifest_offset + t.trailer_offset) / 2).expect("small");
+        bytes[pos] ^= 1;
         assert!(matches!(
             ContainerReader::open(Cursor::new(bytes)),
             Err(Error::DigestMismatch(_))
@@ -4281,11 +4418,32 @@ mod tests {
             // A digest of the right form, so the checks behind it are reached.
             m.previous_digest = Some(Digest::of(hash, b"not the previous manifest"));
         }
-        let rec = encode_record(RecordKind::Manifest, &m).expect("manifest");
+        let rec = manifest_record(&m).expect("manifest");
         let mut out = bytes[..usize::try_from(offset).expect("small")].to_vec();
         out.extend(&rec);
         out.extend(Trailer::record(offset, Digest::of(hash, &rec)).expect("trailer"));
         out
+    }
+
+    /// A manifest record for `m` of exactly `len` octets, so it can take
+    /// another's place without moving what follows: some zstd level, with
+    /// or without a checksum and the content size, gives it.
+    fn record_of_len(m: &Manifest, len: usize) -> Vec<u8> {
+        let der = m.to_der().expect("der");
+        for level in (-7..=22).filter(|l| *l != 0) {
+            for (checksum, size) in [(false, true), (true, true), (false, false), (true, false)] {
+                let mut c = zstd::bulk::Compressor::new(level).expect("zstd");
+                c.include_checksum(checksum).expect("checksum");
+                c.include_contentsize(size).expect("size");
+                let frame = c.compress(&der).expect("zstd");
+                let rec = plain_manifest_record(&frame).expect("record");
+                let decodes = unpack_der(&frame, 1 << 30).is_ok_and(|d| d == der);
+                if rec.len() == len && decodes {
+                    return rec;
+                }
+            }
+        }
+        panic!("no frame of {len} octets for this manifest");
     }
 
     /// Rewrite the manifest at `offset` (an older one) in place, with its
@@ -4295,11 +4453,10 @@ mod tests {
         let (hdr, len) = read_record_head_at(&mut cur, offset, RecordKind::Manifest).expect("head");
         let start = usize::try_from(offset).expect("small");
         let end = start + usize::try_from(hdr + len).expect("small");
-        let mut m = Manifest::from_der(&bytes[start + hdr as usize..end]).expect("manifest");
+        let mut m = unpack_manifest(&bytes[start + hdr as usize..end], 1 << 30).expect("manifest");
         let hash = m.header_digest.check_plain("h").expect("plain");
         f(&mut m);
-        let rec = encode_record(RecordKind::Manifest, &m).expect("manifest");
-        assert_eq!(rec.len(), end - start, "the patch keeps the length");
+        let rec = record_of_len(&m, end - start);
         let trailer = Trailer::record(offset, Digest::of(hash, &rec)).expect("trailer");
         let mut out = bytes.to_vec();
         out[start..end].copy_from_slice(&rec);
@@ -4317,7 +4474,7 @@ mod tests {
         let mut cur = Cursor::new(bytes);
         let (hdr, _) =
             read_record_head_at(&mut cur, t.manifest_offset, RecordKind::Manifest).expect("head");
-        let mut m = Manifest::from_der(&bytes[at + hdr as usize..end]).expect("manifest");
+        let mut m = unpack_manifest(&bytes[at + hdr as usize..end], 1 << 30).expect("manifest");
         let hash = m.header_digest.check_plain("h").expect("plain");
         let prev = m.previous.expect("previous");
         let (phdr, plen) =
@@ -4325,7 +4482,7 @@ mod tests {
         let p = usize::try_from(prev).expect("small");
         let pend = p + usize::try_from(phdr + plen).expect("small");
         m.previous_digest = Some(Digest::of(hash, &bytes[p..pend]));
-        let rec = encode_record(RecordKind::Manifest, &m).expect("manifest");
+        let rec = manifest_record(&m).expect("manifest");
         let mut out = bytes[..at].to_vec();
         out.extend(&rec);
         out.extend(Trailer::record(t.manifest_offset, Digest::of(hash, &rec)).expect("trailer"));
@@ -4422,11 +4579,8 @@ mod tests {
             d[0] ^= 1;
             m.header_digest.digest = OctetString::new(d).expect("octets");
         }));
-        assert!(
-            walk(&other_header, &ReaderLimits::default())
-                .expect_err("header")
-                .contains("header digest")
-        );
+        let err = walk(&other_header, &ReaderLimits::default()).expect_err("header");
+        assert!(err.contains("header digest"), "{err}");
         let format_0 = relink(&patch_older(&second, older, |m| {
             m.transforms_used.as_mut().expect("table")[0].format_version = 0;
         }));
@@ -4502,7 +4656,7 @@ mod tests {
                     } else {
                         2 + usize::from(rec[1] & 0x7f)
                     };
-                    let mut m = Manifest::from_der(&rec[hdr..]).expect("manifest");
+                    let mut m = unpack_manifest(&rec[hdr..], 1 << 30).expect("manifest");
                     let hash = m.header_digest.check_plain("h").expect("plain");
                     for b in &mut m.blobs {
                         b.offset = moved[&b.offset];
@@ -4511,7 +4665,7 @@ mod tests {
                     m.previous_digest = prev.as_ref().map(|p| p.1.clone());
                     edit(n, &mut m, &history);
                     n += 1;
-                    let new = encode_record(RecordKind::Manifest, &m).expect("manifest");
+                    let new = manifest_record(&m).expect("manifest");
                     at = out.len() as u64;
                     prev = Some((at, Digest::of(hash, &new)));
                     history.extend(prev.clone());
@@ -5397,7 +5551,7 @@ mod tests {
             m.previous = Some(mo);
             m.previous_digest = Some(Digest::of(HashAlgorithm::Sha2_256, b"x"));
             let new_mo = mo + rec.len() as u64;
-            let mrec = encode_record(RecordKind::Manifest, &m).expect("manifest");
+            let mrec = manifest_record(&m).expect("manifest");
             bytes.extend(&mrec);
             bytes.extend(
                 Trailer::record(new_mo, Digest::of(HashAlgorithm::Sha2_256, &mrec)).expect("t"),
@@ -5515,7 +5669,12 @@ mod tests {
             .iter()
             .map(|b| (b.offset, b.key.der_key()))
             .collect();
-        let hdr = spans[n - 2].len - (r.state.newest.to_der().expect("der").len() as u64);
+        let len_octet = bytes[usize::try_from(spans[n - 2].offset).expect("small") + 1];
+        let hdr = if len_octet < 0x80 {
+            2
+        } else {
+            2 + u64::from(len_octet & 0x7f)
+        };
         let err = r
             .state
             .check_group(
@@ -5570,22 +5729,41 @@ mod tests {
         } else {
             2 + usize::from(bytes[at + 1] & 0x7f)
         };
-        let mut m = Manifest::from_der(&bytes[at + hdr..end]).expect("manifest");
+        let mut m = unpack_manifest(&bytes[at + hdr..end], 1 << 30).expect("manifest");
         let header_der = ContainerReader::open(Cursor::new(bytes.clone()))
             .expect("open")
             .header()
             .to_der()
             .expect("der");
         m.header_digest = Digest::of(HashAlgorithm::Sha3_256, &header_der);
-        let rec = encode_record(RecordKind::Manifest, &m).expect("manifest");
-        assert_eq!(rec.len(), end - at);
+        let rec = manifest_record(&m).expect("manifest");
         let trec = Trailer::record(first, Digest::of(HashAlgorithm::Sha2_256, &rec)).expect("t");
-        let edited = splice(
-            &splice(&bytes, t.offset, t.len, &trec),
-            first,
-            rec.len() as u64,
-            &rec,
-        );
+        // The first group as edited, then the second group's records moved
+        // by as much as the first manifest grew or shrank.
+        let rest = usize::try_from(t.offset + t.len).expect("s");
+        let mut edited = bytes[..at].to_vec();
+        edited.extend(&rec);
+        edited.extend(&trec);
+        let delta = edited.len() as i64 - rest as i64;
+        let newest = read_trailer(&mut Cursor::new(&bytes[..])).expect("trailer");
+        let second_at = usize::try_from(newest.manifest_offset).expect("s");
+        edited.extend(&bytes[rest..second_at]);
+        let mut second = ContainerReader::open(Cursor::new(bytes.clone()))
+            .expect("open")
+            .state
+            .newest
+            .clone();
+        for b in &mut second.blobs {
+            b.offset = b.offset.checked_add_signed(delta).expect("offset");
+        }
+        let moved = newest
+            .manifest_offset
+            .checked_add_signed(delta)
+            .expect("offset");
+        let rec2 = manifest_record(&second).expect("manifest");
+        let trec2 = Trailer::record(moved, Digest::of(HashAlgorithm::Sha2_256, &rec2)).expect("t");
+        edited.extend(&rec2);
+        edited.extend(&trec2);
         assert!(open_err(edited.clone()).contains("previous manifest's digest"));
         // Opening reads the whole chain, so it finds the older manifest's
         // header digest under another hash.
@@ -5608,7 +5786,7 @@ mod tests {
             m.previous = Some(mo);
             m.previous_digest = Some(Digest::of(HashAlgorithm::Sha2_256, b"x"));
             let new_mo = mo + recs.len() as u64;
-            let mrec = encode_record(RecordKind::Manifest, &m).expect("manifest");
+            let mrec = manifest_record(&m).expect("manifest");
             bytes.extend(&mrec);
             bytes.extend(
                 Trailer::record(new_mo, Digest::of(HashAlgorithm::Sha2_256, &mrec)).expect("t"),
@@ -6616,7 +6794,8 @@ mod tests {
         .expect("key");
         let mut ct = Vec::new();
         let mut w = crate::crypt::SealWriter::new(&mut ct, s.aead, &rk, &aad, 4096).expect("w");
-        w.write_all(&m.to_der().expect("manifest")).expect("seal");
+        w.write_all(&pack_manifest(&m, 1).expect("manifest"))
+            .expect("seal");
         w.finish().expect("finish");
         let sealed = Sealed {
             epoch: s.epoch,

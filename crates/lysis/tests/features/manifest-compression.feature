@@ -24,12 +24,12 @@ Feature: Compressed manifests
     Then the archive opens and lists 200 files
 
   Scenario: A manifest record that isn't a zstd frame is refused
-    Given an archive holding the file "a.txt" containing "hello"
+    Given an archive holding "a.txt" containing "hello"
     When the newest manifest record is replaced by its DER, with a trailer that matches
     Then opening the archive fails, saying "the manifest doesn't decode"
 
   Scenario: Octets after the manifest's frame are refused
-    Given an archive holding the file "a.txt" containing "hello"
+    Given an archive holding "a.txt" containing "hello"
     When the newest manifest record gets 3 octets after its frame, with a trailer that matches
     Then opening the archive fails, saying "octets after the manifest"
 

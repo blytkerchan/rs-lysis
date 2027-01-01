@@ -20,7 +20,7 @@ use lysis::crypt::{
 };
 use lysis::format::{
     ArchiveHeader, Codec, CodecInfo, Content, Digest, FileEntry, FolderEntry, LinkEntry, Manifest,
-    PrepStep, RecordKind, StepId, Trailer, TransformUse, VERSION_V1, encode_record,
+    PrepStep, RecordKind, StepId, Trailer, TransformUse, VERSION_V1, wrap_record,
 };
 use lysis::format::{Argon2idParams, KeyEpoch, KeySlot, PasswordSlot};
 use lysis::limits::ReaderLimits;
@@ -522,7 +522,7 @@ fn archive_with_path(world: &mut LibWorld, path: String) {
     let mut m: Manifest = r.manifest().clone();
     m.files[0].path = path;
     let hash = r.header().digest_algorithm;
-    let rec = encode_record(RecordKind::Manifest, &m).expect("manifest");
+    let rec = lysis::container::manifest_record(&m).expect("manifest");
     let mut bytes = world.archive[..usize::try_from(offset).expect("small")].to_vec();
     bytes.extend(&rec);
     bytes.extend(Trailer::record(offset, Digest::of(hash, &rec)).expect("trailer"));
@@ -646,10 +646,10 @@ fn rewrite_newest(world: &mut LibWorld, f: impl FnOnce(&mut Manifest)) {
     let offset = t.manifest_offset;
     let rec = &world.archive[usize::try_from(offset).expect("small")
         ..usize::try_from(t.trailer_offset).expect("small")];
-    let mut m = Manifest::from_der(record_value(rec)).expect("manifest");
+    let mut m = lysis::container::unpack_manifest(record_value(rec), 1 << 30).expect("manifest");
     let hash = m.header_digest.check_plain("header digest").expect("plain");
     f(&mut m);
-    let rec = encode_record(RecordKind::Manifest, &m).expect("manifest");
+    let rec = lysis::container::manifest_record(&m).expect("manifest");
     let mut bytes = world.archive[..usize::try_from(offset).expect("small")].to_vec();
     bytes.extend(&rec);
     bytes.extend(Trailer::record(offset, Digest::of(hash, &rec)).expect("trailer"));
@@ -671,7 +671,7 @@ fn first_manifest_digest(world: &LibWorld) -> Digest {
     let s = first_span(world, RecordKind::Manifest);
     let rec = &world.archive[usize::try_from(s.offset).expect("small")
         ..usize::try_from(s.offset + s.len).expect("small")];
-    let m = Manifest::from_der(record_value(rec)).expect("manifest");
+    let m = lysis::container::unpack_manifest(record_value(rec), 1 << 30).expect("manifest");
     Digest::of(m.header_digest.check_plain("h").expect("plain"), rec)
 }
 
@@ -729,7 +729,7 @@ fn first_has_none(world: &mut LibWorld) {
     let s = first_span(world, RecordKind::Manifest);
     let rec = &world.archive[usize::try_from(s.offset).expect("small")
         ..usize::try_from(s.offset + s.len).expect("small")];
-    let m = Manifest::from_der(record_value(rec)).expect("manifest");
+    let m = lysis::container::unpack_manifest(record_value(rec), 1 << 30).expect("manifest");
     assert!(m.previous.is_none() && m.previous_digest.is_none());
 }
 
@@ -833,12 +833,12 @@ fn change_first_header_digest(world: &mut LibWorld) {
     } else {
         2 + usize::from(rec[1] & 0x7f)
     };
-    let mut m = Manifest::from_der(&rec[value_at..]).expect("manifest");
+    let mut m = lysis::container::unpack_manifest(&rec[value_at..], 1 << 30).expect("manifest");
     let hash = m.header_digest.check_plain("header digest").expect("plain");
     let mut bytes = m.header_digest.bytes().to_vec();
     bytes[0] ^= 1;
     m.header_digest = Digest::from_bytes(hash, bytes);
-    let new_rec = encode_record(RecordKind::Manifest, &m).expect("manifest");
+    let new_rec = lysis::container::manifest_record(&m).expect("manifest");
     assert_eq!(new_rec.len(), rec.len());
     let new_trailer = Trailer::record(ms.offset, Digest::of(hash, &new_rec)).expect("trailer");
     assert_eq!(new_trailer.len() as u64, ts.len);
@@ -1506,7 +1506,7 @@ fn craft(world: &mut LibWorld) {
             c.prepped_size = f.prepped_size;
             c.original_size = c.original_size.saturating_add_signed(f.size_off);
         }
-        let rec = encode_record(RecordKind::Manifest, &m).expect("manifest");
+        let rec = lysis::container::manifest_record(&m).expect("manifest");
         let mut out = bytes[..usize::try_from(offset).expect("small")].to_vec();
         out.extend(&rec);
         out.extend(Trailer::record(offset, Digest::of(hash, &rec)).expect("trailer"));
@@ -3856,7 +3856,7 @@ fn first_manifest(world: &LibWorld) -> Manifest {
     let s = first_span(world, RecordKind::Manifest);
     let rec = &world.archive[usize::try_from(s.offset).expect("small")
         ..usize::try_from(s.offset + s.len).expect("small")];
-    Manifest::from_der(record_value(rec)).expect("manifest")
+    lysis::container::unpack_manifest(record_value(rec), 1 << 30).expect("manifest")
 }
 
 /// Append `f` applied to a container writer opened on the archive.
@@ -4339,9 +4339,14 @@ fn open_with_manifests_limit(world: &mut LibWorld, n: u64) {
     expr = "opening the archive with a manifest limit just above the newest manifest fails, saying {string}"
 )]
 fn open_with_manifest_limit_fails(world: &mut LibWorld, want: String) {
-    let t = read_trailer(&mut Cursor::new(world.archive.clone())).expect("trailer");
+    // Each manifest counts by the DER it decodes to.
+    let newest = lysis::container::unpack_manifest(&newest_value(world), 1 << 30)
+        .expect("manifest")
+        .to_der()
+        .expect("der")
+        .len() as u64;
     let limits = ReaderLimits {
-        max_manifest: t.trailer_offset - t.manifest_offset,
+        max_manifest: newest + 1,
         ..ReaderLimits::default()
     };
     let err = ContainerReader::open_with_limits(Cursor::new(world.archive.clone()), &limits)
@@ -4497,7 +4502,7 @@ fn newest_lists_no_files(world: &mut LibWorld) {
     let t = read_trailer(&mut Cursor::new(world.archive.clone())).expect("trailer");
     let rec = &world.archive[usize::try_from(t.manifest_offset).expect("small")
         ..usize::try_from(t.trailer_offset).expect("small")];
-    let m = Manifest::from_der(record_value(rec)).expect("manifest");
+    let m = lysis::container::unpack_manifest(record_value(rec), 1 << 30).expect("manifest");
     assert!(m.files.is_empty(), "{:?}", m.files);
 }
 
@@ -4892,4 +4897,193 @@ fn also_lists_link_with_meta(world: &mut LibWorld, path: String, target: String,
         });
         v.sort_by(|a, b| a.path.cmp(&b.path));
     });
+}
+
+/// `n` paths like `like`, its last run of digits counting up from 1.
+fn numbered(like: &str, n: usize) -> Vec<String> {
+    let end = like.rfind(|c: char| c.is_ascii_digit()).expect("a number") + 1;
+    let start = like[..end]
+        .rfind(|c: char| !c.is_ascii_digit())
+        .map_or(0, |i| i + 1);
+    let width = end - start;
+    (1..=n)
+        .map(|i| format!("{}{i:0width$}{}", &like[..start], &like[end..]))
+        .collect()
+}
+
+/// An archive of `n` small files named like `like`, with `opts`.
+fn many_files(opts: Options, n: usize, like: &str) -> Vec<u8> {
+    let mut w = ArchiveWriter::create(Cursor::new(Vec::new()), opts).expect("create");
+    for (i, path) in numbered(like, n).iter().enumerate() {
+        w.add_reader(
+            path,
+            &mut format!("file {i}").as_bytes(),
+            FileMeta::default(),
+        )
+        .expect("add");
+    }
+    w.finish().expect("finish").0.into_inner()
+}
+
+#[given(expr = "an archive holding {int} files named like {string}")]
+fn archive_of_many(world: &mut LibWorld, n: usize, like: String) {
+    world.archive = many_files(Options::default(), n, &like);
+}
+
+#[given(
+    expr = "an archive holding {int} files named like {string}, written at manifest level {int}"
+)]
+fn archive_of_many_at(world: &mut LibWorld, n: usize, like: String, level: u32) {
+    let mut opts = Options::default();
+    opts.codec_settings.manifest_zstd_level = level;
+    world.archive = many_files(opts, n, &like);
+}
+
+#[given(expr = "an encrypted archive holding {int} files named like {string}")]
+fn encrypted_of_many(world: &mut LibWorld, n: usize, like: String) {
+    let opts = Options {
+        encryption: Some(encryption(&["pw"])),
+        ..Options::default()
+    };
+    world.archive = many_files(opts, n, &like);
+    world.password = Some("pw".into());
+}
+
+#[given(expr = "{int} appends of {int} files named like {string}")]
+fn appends_of_many(world: &mut LibWorld, appends: usize, n: usize, like: String) {
+    for a in 0..appends {
+        let mut w = ArchiveWriter::append(Cursor::new(world.archive.clone()), Options::default())
+            .expect("append");
+        for path in numbered(&like, n) {
+            w.add_reader(
+                &format!("{a}/{path}"),
+                &mut &b"data"[..],
+                FileMeta::default(),
+            )
+            .expect("add");
+        }
+        world.archive = w.finish().expect("finish").0.into_inner();
+    }
+}
+
+/// The newest manifest record's value, as stored.
+fn newest_value(world: &LibWorld) -> Vec<u8> {
+    let t = read_trailer(&mut Cursor::new(world.archive.clone())).expect("trailer");
+    let rec = &world.archive[usize::try_from(t.manifest_offset).expect("small")
+        ..usize::try_from(t.trailer_offset).expect("small")];
+    record_value(rec).to_vec()
+}
+
+#[then("the newest manifest record holds a zstd frame")]
+fn newest_is_zstd(world: &mut LibWorld) {
+    let value = newest_value(world);
+    let frame = lysis::container::manifest_frame(&value).expect("an octet string");
+    assert!(frame.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]));
+}
+
+#[then("the newest manifest record is smaller than the manifest's DER")]
+fn newest_is_smaller(world: &mut LibWorld) {
+    let packed = newest_value(world).len();
+    let der = container(world).manifest().to_der().expect("der").len();
+    assert!(packed < der, "{packed} octets stored for {der} of DER");
+}
+
+#[then("the sealed manifest is smaller than the manifest's DER")]
+fn sealed_is_smaller(world: &mut LibWorld) {
+    let sealed = newest_value(world).len();
+    let der = container(world).manifest().to_der().expect("der").len();
+    assert!(sealed < der, "{sealed} octets sealed for {der} of DER");
+}
+
+#[then(expr = "the archive opens and lists {int} files")]
+fn opens_and_lists(world: &mut LibWorld, n: usize) {
+    assert_eq!(container(world).manifest().files.len(), n);
+}
+
+/// Put `value` in place of the newest manifest record's, with a trailer
+/// that matches it.
+fn replace_newest_value(world: &mut LibWorld, value: &[u8]) {
+    let t = read_trailer(&mut Cursor::new(world.archive.clone())).expect("trailer");
+    let offset = t.manifest_offset;
+    let hash = container(world).header().digest_algorithm;
+    let rec = wrap_record(RecordKind::Manifest, value);
+    let mut bytes = world.archive[..usize::try_from(offset).expect("small")].to_vec();
+    bytes.extend(&rec);
+    bytes.extend(Trailer::record(offset, Digest::of(hash, &rec)).expect("trailer"));
+    world.archive = bytes;
+}
+
+#[when("the newest manifest record is replaced by its DER, with a trailer that matches")]
+fn newest_as_der(world: &mut LibWorld) {
+    let der = container(world).manifest().to_der().expect("der");
+    replace_newest_value(world, &der);
+}
+
+#[when(
+    expr = "the newest manifest record gets {int} octets after its frame, with a trailer that matches"
+)]
+fn newest_with_tail(world: &mut LibWorld, n: usize) {
+    let value = newest_value(world);
+    let mut frame = lysis::container::manifest_frame(&value)
+        .expect("an octet string")
+        .to_vec();
+    frame.extend(std::iter::repeat_n(0u8, n));
+    let value = lysis::der::asn1::OctetString::new(frame)
+        .expect("octets")
+        .to_der()
+        .expect("der");
+    replace_newest_value(world, &value);
+}
+
+/// `world`'s archive opened with `max_manifest`.
+fn open_with_max(
+    world: &LibWorld,
+    max_manifest: u64,
+) -> lysis::Result<ContainerReader<Cursor<Vec<u8>>>> {
+    let limits = ReaderLimits {
+        max_manifest,
+        ..ReaderLimits::default()
+    };
+    ContainerReader::open_decrypting(
+        Cursor::new(world.archive.clone()),
+        &limits,
+        &decryption(world),
+    )
+}
+
+#[then(expr = "opening the archive with max-manifest {int} KiB fails, saying {string}")]
+fn open_max_fails(world: &mut LibWorld, kib: u64, want: String) {
+    let err = open_with_max(world, kib * 1024).err().expect("should fail");
+    contains(&err.to_string(), &want);
+}
+
+/// The DER size of every manifest of the chain together.
+fn chain_der_size(world: &LibWorld) -> u64 {
+    walk_records(&mut Cursor::new(world.archive.clone()))
+        .expect("walk")
+        .into_iter()
+        .filter(|s| s.kind == RecordKind::Manifest)
+        .map(|s| {
+            let rec = &world.archive[usize::try_from(s.offset).expect("small")
+                ..usize::try_from(s.offset + s.len).expect("small")];
+            let m =
+                lysis::container::unpack_manifest(record_value(rec), 1 << 30).expect("manifest");
+            m.to_der().expect("der").len() as u64
+        })
+        .sum()
+}
+
+#[then(
+    expr = "opening the archive with max-manifest just under the chain's decoded size fails, saying {string}"
+)]
+fn open_under_chain_fails(world: &mut LibWorld, want: String) {
+    let size = chain_der_size(world);
+    let err = open_with_max(world, size - 1).err().expect("should fail");
+    contains(&err.to_string(), &want);
+}
+
+#[then("opening the archive with max-manifest of the chain's decoded size succeeds")]
+fn open_at_chain_succeeds(world: &mut LibWorld) {
+    let size = chain_der_size(world);
+    open_with_max(world, size).expect("opens");
 }

@@ -138,6 +138,9 @@ pub struct SettingArgs {
     /// The level of the second zstd candidate, with long-distance matching.
     #[arg(long, value_name = "LEVEL")]
     pub zstd_ultra_level: Option<u32>,
+    /// The zstd level every manifest is compressed at.
+    #[arg(long, value_name = "LEVEL")]
+    pub manifest_zstd_level: Option<u32>,
     /// The largest zstd window the writer uses, as a power of two.
     #[arg(long, value_name = "LOG")]
     pub zstd_window_log_max: Option<u32>,
@@ -493,6 +496,7 @@ struct FileSettings {
     experimental_margin: Option<PercentValue>,
     zstd_level: Option<u32>,
     zstd_ultra_level: Option<u32>,
+    manifest_zstd_level: Option<u32>,
     zstd_window_log_max: Option<u32>,
     xz_preset: Option<PresetValue>,
     xz_dict_max: Option<SizeValue>,
@@ -692,6 +696,8 @@ pub struct Settings {
     pub zstd_level: Setting<u32>,
     /// `zstd-ultra-level`.
     pub zstd_ultra_level: Setting<u32>,
+    /// `manifest-zstd-level`.
+    pub manifest_zstd_level: Setting<u32>,
     /// `zstd-window-log-max`.
     pub zstd_window_log_max: Setting<u32>,
     /// `xz-preset`.
@@ -744,6 +750,7 @@ impl Default for Settings {
             experimental_margin: Setting::default(o.experimental_margin),
             zstd_level: Setting::default(c.zstd_level),
             zstd_ultra_level: Setting::default(c.zstd_ultra_level),
+            manifest_zstd_level: Setting::default(c.manifest_zstd_level),
             zstd_window_log_max: Setting::default(c.zstd_window_log_max),
             xz_preset: Setting::default(c.xz_preset),
             xz_dict_max: Setting::default(u64::from(c.xz_dict_max)),
@@ -818,6 +825,7 @@ impl Settings {
             .set(f.experimental_margin.map(|v| v.0), &src);
         self.zstd_level.set(f.zstd_level, &src);
         self.zstd_ultra_level.set(f.zstd_ultra_level, &src);
+        self.manifest_zstd_level.set(f.manifest_zstd_level, &src);
         self.zstd_window_log_max.set(f.zstd_window_log_max, &src);
         self.xz_preset.set(f.xz_preset.map(|v| v.0), &src);
         self.xz_dict_max.set(f.xz_dict_max.map(|v| v.0), &src);
@@ -860,6 +868,7 @@ impl Settings {
         self.experimental_margin.set(a.experimental_margin, &src);
         self.zstd_level.set(a.zstd_level, &src);
         self.zstd_ultra_level.set(a.zstd_ultra_level, &src);
+        self.manifest_zstd_level.set(a.manifest_zstd_level, &src);
         self.zstd_window_log_max.set(a.zstd_window_log_max, &src);
         self.xz_preset.set(a.xz_preset, &src);
         self.xz_dict_max.set(a.xz_dict_max, &src);
@@ -908,6 +917,7 @@ impl Settings {
             codec_settings: CodecSettings {
                 zstd_level: self.zstd_level.value,
                 zstd_ultra_level: self.zstd_ultra_level.value,
+                manifest_zstd_level: self.manifest_zstd_level.value,
                 zstd_window_log_max: self.zstd_window_log_max.value,
                 xz_preset: self.xz_preset.value,
                 xz_dict_max: u32::try_from(self.xz_dict_max.value).unwrap_or(u32::MAX),
@@ -981,6 +991,11 @@ impl Settings {
                 "zstd-ultra-level",
                 self.zstd_ultra_level.value.to_string(),
                 &self.zstd_ultra_level.source,
+            ),
+            line(
+                "manifest-zstd-level",
+                self.manifest_zstd_level.value.to_string(),
+                &self.manifest_zstd_level.source,
             ),
             line(
                 "zstd-window-log-max",
