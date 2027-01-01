@@ -892,6 +892,7 @@ fn accessed_1969(world: &mut CliWorld, path: String) {
 
 #[cfg(unix)]
 #[given(regex = r#"^"([^"]+)" has the mode 0o([0-7]+)$"#)]
+#[when(regex = r#"^"([^"]+)" has the mode 0o([0-7]+)$"#)]
 fn has_mode_given(world: &mut CliWorld, path: String, mode: String) {
     use std::os::unix::fs::PermissionsExt;
     let mode = u32::from_str_radix(&mode, 8).expect("octal");
