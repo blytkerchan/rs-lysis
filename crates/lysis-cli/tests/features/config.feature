@@ -79,3 +79,18 @@ Feature: The configuration file
     Then it succeeds
     And the output mentions "argon2-profile: owasp-12mib (config file"
     And the output mentions "argon2-max-iterations: 8 (config file"
+
+  Scenario: The manifest's zstd level shows in config
+    Given a config file holding "manifest-zstd-level: 7"
+    When I run lysis with "config"
+    Then it succeeds
+    And the output mentions "manifest-zstd-level: 7"
+
+  Scenario: The manifest's zstd level can be set for one run
+    When I run lysis with "create --no-config --manifest-zstd-level 3 -o out.lys in"
+    Then it succeeds
+
+  Scenario: A manifest zstd level out of range is refused
+    When I run lysis with "create --no-config --manifest-zstd-level 23 -o out.lys in"
+    Then it fails with exit code 2
+    And the error output mentions "manifest-zstd-level"
