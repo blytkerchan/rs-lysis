@@ -1,3 +1,4 @@
+@unix
 Feature: Every folder's metadata on the command line
   As someone backing up a folder tree
   I want each folder's time, mode and attributes kept, not only an empty one's
