@@ -1052,6 +1052,73 @@ fn owned_by_me(world: &mut CliWorld, path: String) {
     assert_eq!((meta.uid(), meta.gid()), (uid, gid), "{path}");
 }
 
+#[cfg(unix)]
+#[given(expr = "{string} has the extended attribute {string} set to {string}")]
+fn has_xattr_given(world: &mut CliWorld, path: String, name: String, value: String) {
+    let p = world.dir().join(path);
+    rustix::fs::setxattr(
+        &p,
+        name.as_str(),
+        value.as_bytes(),
+        rustix::fs::XattrFlags::empty(),
+    )
+    .expect("setxattr");
+}
+
+/// The value of the extended attribute `name` of `path`, if it has one.
+#[cfg(unix)]
+fn xattr_of(path: &Path, name: &str) -> Option<Vec<u8>> {
+    let mut buf = vec![0u8; 65536];
+    let n = rustix::fs::getxattr(path, name, &mut buf).ok()?;
+    buf.truncate(n);
+    Some(buf)
+}
+
+#[cfg(unix)]
+#[then(expr = "{string} has the extended attribute {string} set to {string}")]
+fn has_xattr(world: &mut CliWorld, path: String, name: String, value: String) {
+    let got = xattr_of(&world.dir().join(&path), &name);
+    assert_eq!(got.as_deref(), Some(value.as_bytes()), "{path} {name}");
+}
+
+#[cfg(unix)]
+#[then(expr = "{string} has no extended attribute {string}")]
+fn has_no_xattr(world: &mut CliWorld, path: String, name: String) {
+    let p = world.dir().join(&path);
+    assert!(p.exists(), "{path} isn't there");
+    assert_eq!(xattr_of(&p, &name), None, "{path} {name}");
+}
+
+#[cfg(unix)]
+#[given(expr = "an archive {string} holding {string} with the file capability attribute")]
+fn archive_with_capability(world: &mut CliWorld, archive: String, path: String) {
+    let (uid, gid) = current_user(world);
+    let me = |id: u32| lysis::format::Principal {
+        id: Some(u64::from(id)),
+        name: None,
+    };
+    // A version 2 capability set with nothing in it: well formed, and
+    // harmless if it were ever set.
+    let mut cap = vec![0u8; 20];
+    cap[..4].copy_from_slice(&0x0200_0000u32.to_le_bytes());
+    let meta = lysis::archive::FileMeta {
+        mode: Some(0o755),
+        owner: Some(me(uid)),
+        group: Some(me(gid)),
+        xattrs: vec![(b"security.capability".to_vec(), cap)],
+        ..lysis::archive::FileMeta::default()
+    };
+    let mut w = lysis::archive::ArchiveWriter::create(
+        Cursor::new(Vec::new()),
+        lysis::archive::Options::default(),
+    )
+    .expect("create");
+    w.add_reader(&path, &mut &b"crafted"[..], meta)
+        .expect("add");
+    let (cur, _) = w.finish().expect("finish");
+    fs::write(world.dir().join(archive), cur.into_inner()).expect("write");
+}
+
 #[tokio::main]
 async fn main() {
     CliWorld::cucumber()

@@ -7,8 +7,11 @@ Feature: Times, owners and modes
   mode, and metadata with its access, creation and change times, its owner
   and group (each an id and, when known, a name) and its Windows
   attributes. Every time is a GeneralizedTime with a fraction of a second,
-  down to the nanosecond (Windows keeps 100 ns), with no trailing zeros. record-metadata says
-  which of times, owner, names, mode and win-attributes are kept.
+  down to the nanosecond (Windows keeps 100 ns), with no trailing zeros.
+  Extended attributes are kept sorted by name, POSIX ACLs among them, and a
+  Windows security descriptor in its self-relative form. record-metadata
+  says which of times, owner, names, mode, win-attributes, xattrs and
+  win-security are kept.
 
   Scenario: An entry's times and owners are kept to the nanosecond
     Given a new archive with the default options
@@ -20,6 +23,8 @@ Feature: Times, owners and modes
     And the archive lists "a.txt" owned by 1000 "ron" in the group 100 "users"
     And the archive lists "a.txt" with the mode 0o4755
     And the archive lists "l" owned by 1000 "ron" in the group 100 "users"
+    And the archive lists "a.txt" with the extended attributes "user.a=1 user.b=2"
+    And the archive lists "a.txt" with its security descriptor
 
   Scenario: An entry with nothing to record carries no metadata
     Given a new archive with the default options
@@ -34,6 +39,7 @@ Feature: Times, owners and modes
     Then the archive lists "a.txt" with no times
     And the archive lists "a.txt" owned by 1000 in the group 100, with no names
     And the archive lists "a.txt" with the mode 0o4755
+    And the archive lists "a.txt" with no extended attributes or security descriptor
 
   Scenario: record-metadata can keep the names and drop the ids
     Given a new archive recording only "names"
@@ -48,6 +54,20 @@ Feature: Times, owners and modes
     And I finish the new archive
     Then the archive lists "a.txt" owned by 7, with no name and no access time
     And the report says 2 times or names were left out, the first "the access time"
+
+  Scenario: An extended attribute past max-xattr-size is left out and counted
+    Given a new archive with the default options
+    When I add the file "a.txt" with an extended attribute of 65537 octets
+    And I finish the new archive
+    Then the archive lists "a.txt" with the extended attributes "user.small=s"
+    And the report says 1 times or names were left out, the first "user.big"
+
+  Scenario: The reader holds extended attributes to its limits
+    Given a new archive with the default options
+    When I add the file "a.txt" with an extended attribute of 2000 octets
+    And I finish the new archive
+    Then opening the archive with max-xattrs of 1 fails, saying "more than max-xattrs (1)"
+    And opening the archive with max-xattr-size of 1024 fails, saying "past max-xattr-size (1024 octets)"
 
   Scenario: An append that only reads files lists none of them again
     Given a new archive with the default options
@@ -71,6 +91,13 @@ Feature: Times, owners and modes
       | an owner whose name has a line break   | a control character          |
       | an owner with an empty name            | is empty                     |
       | an owner with the id 4294967295        | which no system gives out    |
+      | two extended attributes out of order   | not sorted and unique        |
+      | the same extended attribute twice      | not sorted and unique        |
+      | an empty list of extended attributes   | are there but empty          |
+      | an extended attribute with an empty name | its name is empty          |
+      | an extended attribute whose name holds a NUL | holds a NUL            |
+      | a security descriptor cut short        | runs past its end            |
+      | a security descriptor with an audit list | an audit list              |
 
   Scenario: A link's metadata is checked when opened
     Given an archive holding the file "a.txt" and the link "l" to "a.txt"
