@@ -565,6 +565,46 @@ fn reopened(file: &File, rights: u32) -> std::io::Result<Token> {
 /// `InvalidData` when `sd` is malformed, and the system's error when the
 /// access list can't be set.
 pub fn set_security(file: &File, sd: &[u8]) -> std::io::Result<Option<std::io::Error>> {
+    apply_security(file, sd, false)
+}
+
+/// As [`set_security`], but the descriptor is set exactly as recorded,
+/// its inherited entries included, and nothing spreads to what the folder
+/// or file holds: for a folder with entries already in it, whose own
+/// recorded descriptors must stay theirs.
+///
+/// # Errors
+/// As [`set_security`].
+pub fn set_security_exactly(file: &File, sd: &[u8]) -> std::io::Result<Option<std::io::Error>> {
+    apply_security(file, sd, true)
+}
+
+/// The volume serial number and file index of the open `file`: which file
+/// it is, so one swapped in at its path is told from it.
+///
+/// # Errors
+/// The system's error when they can't be read.
+pub fn file_id(file: &File) -> std::io::Result<(u32, u64)> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+    // SAFETY: all-zero is a valid value of this plain struct of integers
+    // and times.
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: the handle `file` owns and a valid out pointer.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &raw mut info) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+    Ok((info.dwVolumeSerialNumber, index))
+}
+
+/// [`set_security`], or with `exactly` [`set_security_exactly`].
+fn apply_security(
+    file: &File,
+    sd: &[u8],
+    exactly: bool,
+) -> std::io::Result<Option<std::io::Error>> {
     use windows_sys::Win32::Foundation::{
         ERROR_ACCESS_DENIED, ERROR_INVALID_OWNER, ERROR_INVALID_PRIMARY_GROUP,
     };
@@ -572,7 +612,7 @@ pub fn set_security(file: &File, sd: &[u8]) -> std::io::Result<Option<std::io::E
     use windows_sys::Win32::Security::{
         GetSecurityDescriptorControl, GetSecurityDescriptorDacl, GetSecurityDescriptorGroup,
         GetSecurityDescriptorOwner, IsValidSecurityDescriptor, PROTECTED_DACL_SECURITY_INFORMATION,
-        SE_DACL_PROTECTED, UNPROTECTED_DACL_SECURITY_INFORMATION,
+        SE_DACL_PROTECTED, SetKernelObjectSecurity, UNPROTECTED_DACL_SECURITY_INFORMATION,
     };
     use windows_sys::Win32::Storage::FileSystem::{READ_CONTROL, WRITE_DAC, WRITE_OWNER};
     if let Some(why) = crate::winsd::problem(sd) {
@@ -624,6 +664,17 @@ pub fn set_security(file: &File, sd: &[u8]) -> std::io::Result<Option<std::io::E
     };
     let _privilege = RestorePrivilege::enable();
     let set = |handle: &Token, what: u32, owner: PSID, group: PSID| {
+        if exactly {
+            // SAFETY: an open handle with the rights `what` needs, and a
+            // descriptor in `buf`, which is still alive and which `winsd`
+            // and Windows found whole.
+            let ok = unsafe { SetKernelObjectSecurity(handle.0, what, psd) };
+            if ok != 0 {
+                return ERROR_SUCCESS;
+            }
+            // SAFETY: reads this thread's last error.
+            return unsafe { GetLastError() };
+        }
         // SAFETY: an open handle with the rights `what` needs, and parts
         // that point into `buf`, which is still alive, or are null where
         // `what` leaves them out.
@@ -688,6 +739,15 @@ mod tests {
             .open(&b)
             .expect("open b");
         assert!(set_security(&target, &sd).expect("set").is_none());
+        assert!(
+            set_security_exactly(&target, &sd)
+                .expect("set exactly")
+                .is_none()
+        );
+        security_descriptor_of(&target).expect("read back");
+        let id = file_id(&target).expect("id");
+        assert_eq!(file_id(&File::open(&b).expect("b again")).expect("id"), id);
+        assert_ne!(file_id(&file).expect("a's id"), id);
         let refused = set_security(&target, &[1, 2, 3]).expect_err("malformed");
         assert_eq!(refused.kind(), std::io::ErrorKind::InvalidData);
     }

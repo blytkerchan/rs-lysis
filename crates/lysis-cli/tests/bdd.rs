@@ -1090,8 +1090,8 @@ fn has_no_xattr(world: &mut CliWorld, path: String, name: String) {
     assert_eq!(xattr_of(&p, &name), None, "{path} {name}");
 }
 
-/// Write `archive` holding `path` with the extended attributes `xattrs`,
-/// mode 0755, owned by the current user or, with `someone_else`, by the
+/// Write `archive` holding `path` with the extended attributes `xattrs`
+/// and `mode`, owned by the current user or, with `someone_else`, by the
 /// next uid.
 #[cfg(unix)]
 fn crafted_xattrs(
@@ -1099,6 +1099,7 @@ fn crafted_xattrs(
     archive: &str,
     path: &str,
     xattrs: Vec<(Vec<u8>, Vec<u8>)>,
+    mode: u32,
     someone_else: bool,
 ) {
     let (uid, gid) = current_user(world);
@@ -1108,7 +1109,7 @@ fn crafted_xattrs(
         name: None,
     };
     let meta = lysis::archive::FileMeta {
-        mode: Some(0o755),
+        mode: Some(mode),
         owner: Some(id(uid)),
         group: Some(id(gid)),
         xattrs,
@@ -1132,7 +1133,7 @@ fn archive_with_capability(world: &mut CliWorld, archive: String, path: String) 
     let mut cap = vec![0u8; 20];
     cap[..4].copy_from_slice(&0x0200_0000u32.to_le_bytes());
     let xattrs = vec![(b"security.capability".to_vec(), cap)];
-    crafted_xattrs(world, &archive, &path, xattrs, false);
+    crafted_xattrs(world, &archive, &path, xattrs, 0o755, false);
 }
 
 #[cfg(unix)]
@@ -1153,7 +1154,7 @@ fn archive_with_xattrs(
             (name.as_bytes().to_vec(), value.as_bytes().to_vec())
         })
         .collect();
-    crafted_xattrs(world, &archive, &path, xattrs, who == "someone else");
+    crafted_xattrs(world, &archive, &path, xattrs, 0o755, who == "someone else");
 }
 
 #[cfg(unix)]
@@ -1172,7 +1173,9 @@ fn archive_with_acl(world: &mut CliWorld, archive: String, path: String) {
         acl.extend(NO_ID.to_le_bytes());
     }
     let xattrs = vec![(b"system.posix_acl_access".to_vec(), acl)];
-    crafted_xattrs(world, &archive, &path, xattrs, false);
+    // The mode an access list of just these three entries gives, as a
+    // writer records it.
+    crafted_xattrs(world, &archive, &path, xattrs, 0o646, false);
 }
 
 #[cfg(unix)]

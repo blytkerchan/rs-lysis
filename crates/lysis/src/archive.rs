@@ -1063,8 +1063,9 @@ impl<F: Read + Write + Seek> ArchiveWriter<F> {
     pub fn add_folder(&mut self, path: &str, meta: FileMeta) -> Result<()> {
         let meta = self.core.opts.record.keep(meta);
         let entry = folder_entry(path, &meta, &self.core.opts, &mut self.core.report)?;
-        let bare = entry.modified.is_none() && entry.mode.is_none() && entry.meta.is_none();
-        if bare && self.inner.holds_under(path) && !self.inner.is_folder(path) {
+        if needless(&entry, self.inner.is_folder(path), || {
+            self.inner.holds_under(path)
+        }) {
             return Ok(());
         }
         self.inner.add_folder(entry)
@@ -2602,7 +2603,7 @@ impl<R: Read + Seek> ArchiveReader<R> {
         &self.inner.manifest().files
     }
 
-    /// Every empty folder, sorted by path.
+    /// Every folder, sorted by path.
     #[must_use]
     pub fn folders(&self) -> &[FolderEntry] {
         self.inner.manifest().folders.as_deref().unwrap_or_default()
@@ -2739,7 +2740,14 @@ fn open_checked(source: &Path, identity: Option<(u64, u64)>) -> Result<File> {
     Ok(file)
 }
 
-/// The entry for an empty folder at `path`.
+/// Whether the folder `entry` needs no entry: nothing of it is recorded,
+/// it has none yet (`listed` says), and the entries under it (`holds`
+/// says) make it anyway.
+fn needless(entry: &FolderEntry, listed: bool, holds: impl FnOnce() -> bool) -> bool {
+    entry.modified.is_none() && entry.mode.is_none() && entry.meta.is_none() && !listed && holds()
+}
+
+/// The entry for a folder at `path`.
 fn folder_entry(
     path: &str,
     meta: &FileMeta,

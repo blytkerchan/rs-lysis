@@ -1406,8 +1406,10 @@ fn append_to(
                 for parent in parents {
                     if w.is_folder(parent) && !w.holds_under(parent) {
                         w.remove(parent)?;
+                        gone.push(parent.to_owned());
                     }
                 }
+                gone.sort();
             } else {
                 // Not a folder that was itself named, or one inside it.
                 let parents: std::collections::BTreeSet<&str> = roots

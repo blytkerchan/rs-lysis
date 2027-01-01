@@ -3029,14 +3029,13 @@ impl WriterState {
     }
 
     fn holds_under(&self, path: &str) -> bool {
-        [
-            tree_at(&self.files, path),
-            tree_at(&self.folders, path),
-            tree_at(&self.links, path),
-        ]
-        .iter()
-        .flatten()
-        .any(|p| p != path)
+        let under = format!("{path}/");
+        let first = |keys: &mut dyn Iterator<Item = &String>| {
+            keys.next().is_some_and(|k| k.starts_with(&under))
+        };
+        first(&mut self.files.range(under.clone()..).map(|(k, _)| k))
+            || first(&mut self.folders.range(under.clone()..).map(|(k, _)| k))
+            || first(&mut self.links.range(under.clone()..).map(|(k, _)| k))
     }
 
     fn rename(&mut self, old: &str, new: &str) -> Result<Vec<(String, String)>> {

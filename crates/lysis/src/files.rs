@@ -808,6 +808,7 @@ fn extract_to(
         .filter(|e| picked(&e.path))
         .map(|e| Ok((e.clone(), renamed(&e.path, &opts.renames)?)))
         .collect::<Result<_>>()?;
+    let mut folders_on_the_way = Vec::new();
     let mut folders: Vec<(FolderEntry, String)> = reader
         .folders()
         .iter()
@@ -825,20 +826,16 @@ fn extract_to(
             .collect::<Result<_>>()?
     };
     if !wanted.is_empty() {
-        // A folder on the way to what lands is made anyway, so it gets its
-        // own metadata too, where it lands after any rename.
-        let landing: Vec<String> = entries
-            .iter()
-            .map(|(_, to)| to.clone())
-            .chain(folders.iter().map(|(_, to)| to.clone()))
-            .chain(links.iter().map(|(_, to)| to.clone()))
-            .collect();
-        for f in reader.folders().iter().filter(|f| !picked(&f.path)) {
-            let to = renamed(&f.path, &opts.renames)?;
-            if landing.iter().any(|l| l != &to && under(l, &to)) {
-                folders.push((f.clone(), to));
-            }
-        }
+        on_the_way(
+            reader.folders(),
+            &entries,
+            &folders,
+            &links,
+            &picked,
+            opts,
+            &mut folders_on_the_way,
+        );
+        folders.append(&mut folders_on_the_way);
     }
     let paths: Vec<&str> = entries
         .iter()
@@ -921,6 +918,52 @@ fn extract_to(
     result
 }
 
+/// The folders not picked that lie on the way to a picked path, with
+/// where they land, into `out`: made anyway, they get their own metadata
+/// too. One whose renamed path is already a picked folder's, whose rename
+/// fails, or under which nothing lands after the renames, is left out.
+fn on_the_way(
+    all: &[FolderEntry],
+    entries: &[(FileEntry, String)],
+    folders: &[(FolderEntry, String)],
+    links: &[(LinkEntry, String)],
+    picked: &dyn Fn(&str) -> bool,
+    opts: &ExtractOptions,
+    out: &mut Vec<(FolderEntry, String)>,
+) {
+    let sources: std::collections::HashSet<&str> = entries
+        .iter()
+        .map(|(e, _)| e.path.as_str())
+        .chain(folders.iter().map(|(f, _)| f.path.as_str()))
+        .chain(links.iter().map(|(l, _)| l.path.as_str()))
+        .flat_map(|p| p.match_indices('/').map(|(i, _)| &p[..i]))
+        .collect();
+    let landing: std::collections::BTreeSet<&str> = entries
+        .iter()
+        .map(|(_, to)| to.as_str())
+        .chain(folders.iter().map(|(_, to)| to.as_str()))
+        .chain(links.iter().map(|(_, to)| to.as_str()))
+        .collect();
+    let taken: std::collections::HashSet<&str> =
+        folders.iter().map(|(_, to)| to.as_str()).collect();
+    for f in all
+        .iter()
+        .filter(|f| sources.contains(f.path.as_str()) && !picked(&f.path))
+    {
+        let Ok(to) = renamed(&f.path, &opts.renames) else {
+            continue;
+        };
+        let under = format!("{to}/");
+        let lands = landing
+            .range(under.as_str()..)
+            .next()
+            .is_some_and(|l| l.starts_with(&under));
+        if lands && !taken.contains(to.as_str()) {
+            out.push((f.clone(), to));
+        }
+    }
+}
+
 /// Stage every file and make every folder, then move the files into
 /// place, each file's metadata set before its move and its security
 /// descriptor right after. A folder's metadata waits for
@@ -977,8 +1020,8 @@ fn stage_and_commit(
 /// Set each folder's metadata, once every file and link is in place, so
 /// a read-only mode or an access list can't stop the rest and no entry
 /// moved in changes its time. Only a folder this extract made gets it,
-/// deepest first; then the security descriptors, shallowest first, so
-/// each folder inherits from its parent as it ends up.
+/// deepest first, its security descriptor set exactly as recorded, so
+/// nothing spreads to what it holds.
 fn finish_folders(
     place: &mut dyn Staging,
     folders: &[(FolderEntry, String)],
@@ -988,7 +1031,6 @@ fn finish_folders(
     let names = crate::names::Names::system();
     let mut order: Vec<&(FolderEntry, String)> = folders.iter().collect();
     order.sort_by_key(|(_, p)| std::cmp::Reverse(p.split('/').count()));
-    let mut descriptors = Vec::new();
     for (entry, p) in order {
         let parts: Vec<&str> = p.split('/').collect();
         let Some(dir) = place.made(&parts)? else {
@@ -1005,11 +1047,8 @@ fn finish_folders(
         let sd = want.win_security.take();
         crate::restore::apply(&dir, &want, tally)?;
         if let Some(sd) = sd {
-            descriptors.push((dir, sd));
+            crate::restore::apply_folder_security(&dir, &sd, tally);
         }
-    }
-    for (dir, sd) in descriptors.iter().rev() {
-        crate::restore::apply_security(dir, sd, tally);
     }
     Ok(())
 }
@@ -1052,6 +1091,9 @@ mod imp {
         staged: Vec<Option<(Vec<String>, String)>>,
         /// Folders this made, in the order made.
         made: Vec<Vec<String>>,
+        /// Each folder this made, with its device and inode as made, so
+        /// one swapped in later is never taken for it.
+        made_ids: std::collections::HashMap<Vec<String>, (u64, u64)>,
     }
 
     fn strs(v: &[String]) -> Vec<&str> {
@@ -1105,6 +1147,7 @@ mod imp {
                 root_path: dir.to_owned(),
                 staged: Vec::new(),
                 made: Vec::new(),
+                made_ids: std::collections::HashMap::new(),
             })
         }
 
@@ -1119,12 +1162,11 @@ mod imp {
             let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
             let mut at = openat(&self.root, ".", flags, Mode::empty()).map_err(io)?;
             for (i, &d) in dirs.iter().enumerate() {
+                let mut made = false;
                 let next = match openat(&at, d, flags, Mode::empty()) {
                     Err(Errno::NOENT) if make => {
                         match mkdirat(&at, d, Mode::from_raw_mode(0o777)) {
-                            Ok(()) => self
-                                .made
-                                .push(dirs[..=i].iter().map(|s| (*s).to_owned()).collect()),
+                            Ok(()) => made = true,
                             Err(Errno::EXIST) => {}
                             Err(e) => return Err(io(e)),
                         }
@@ -1132,6 +1174,13 @@ mod imp {
                     }
                     other => other,
                 };
+                if made && let Ok(fd) = &next {
+                    let path: Vec<String> = dirs[..=i].iter().map(|s| (*s).to_owned()).collect();
+                    if let Ok(st) = rustix::fs::fstat(fd) {
+                        self.made_ids.insert(path.clone(), (st.st_dev, st.st_ino));
+                    }
+                    self.made.push(path);
+                }
                 at = match next {
                     Ok(fd) => fd,
                     Err(Errno::LOOP | Errno::NOTDIR) => {
@@ -1172,14 +1221,17 @@ mod imp {
         }
 
         fn made(&mut self, dirs: &[&str]) -> Result<Option<File>> {
-            if !self.made.iter().any(|m| m == dirs) {
+            let key: Vec<String> = dirs.iter().map(|s| (*s).to_owned()).collect();
+            let Some(&id) = self.made_ids.get(&key) else {
                 return Ok(None);
-            }
+            };
             let at = self.descend(dirs, false)?;
-            // A folder swapped in after mkdirat isn't ours to change: one
-            // made here belongs to this process's user.
-            let ours = rustix::fs::fstat(&at)
-                .is_ok_and(|st| st.st_uid == rustix::process::geteuid().as_raw());
+            // A folder swapped in since mkdirat, another of this extract's
+            // own among them, isn't this one: it is the same device and
+            // inode, and belongs to this process's user.
+            let ours = rustix::fs::fstat(&at).is_ok_and(|st| {
+                (st.st_dev, st.st_ino) == id && st.st_uid == rustix::process::geteuid().as_raw()
+            });
             Ok(ours.then(|| File::from(at)))
         }
 
@@ -1330,6 +1382,9 @@ mod imp {
         root: PathBuf,
         staged: Vec<Option<(Vec<String>, TempPath)>>,
         made: Vec<PathBuf>,
+        /// Each folder this made, with its volume and file id as made, so
+        /// one swapped in later is never taken for it.
+        made_ids: std::collections::HashMap<PathBuf, (u32, u64)>,
     }
 
     impl Place {
@@ -1338,6 +1393,7 @@ mod imp {
                 root: dir.to_owned(),
                 staged: Vec::new(),
                 made: Vec::new(),
+                made_ids: std::collections::HashMap::new(),
             })
         }
 
@@ -1355,6 +1411,10 @@ mod imp {
                     Ok(_) => {}
                     Err(e) if make && e.kind() == std::io::ErrorKind::NotFound => {
                         fs::create_dir(&at)?;
+                        if let Ok(id) = open_folder(&at, 0).and_then(|f| lysis_winacl::file_id(&f))
+                        {
+                            self.made_ids.insert(at.clone(), id);
+                        }
                         self.made.push(at.clone());
                     }
                     Err(e) => return Err(e.into()),
@@ -1384,27 +1444,24 @@ mod imp {
         }
 
         fn made(&mut self, dirs: &[&str]) -> Result<Option<File>> {
-            use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
-            /// Lets `CreateFileW` open a folder.
-            const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+            use std::os::windows::fs::MetadataExt;
             /// Enough to set its times, and no more.
             const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
-            /// Opens a link or junction itself, not what it points at.
-            const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
             const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-            let owned: Vec<String> = dirs.iter().map(|s| (*s).to_owned()).collect();
-            let at = self.walk(&owned, false)?;
-            if !self.made.contains(&at) {
+            let mut at = self.root.clone();
+            at.extend(dirs);
+            let Some(&id) = self.made_ids.get(&at) else {
                 return Ok(None);
-            }
-            let dir = fs::OpenOptions::new()
-                .access_mode(FILE_WRITE_ATTRIBUTES)
-                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-                .open(&at)?;
-            // A junction swapped in after create_dir isn't ours to change.
+            };
+            let owned: Vec<String> = dirs.iter().map(|s| (*s).to_owned()).collect();
+            self.walk(&owned, false)?;
+            let dir = open_folder(&at, FILE_WRITE_ATTRIBUTES)?;
+            // A junction, or another folder, swapped in since create_dir
+            // isn't this one.
             let meta = dir.metadata()?;
             let plain = meta.is_dir() && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0;
-            Ok(plain.then_some(dir))
+            let same = lysis_winacl::file_id(&dir).is_ok_and(|got| got == id);
+            Ok((plain && same).then_some(dir))
         }
 
         fn commit(&mut self, slot: usize, name: &str, overwrite: bool) -> Result<()> {
@@ -1517,6 +1574,20 @@ mod imp {
                 let _ = fs::remove_dir(made);
             }
         }
+    }
+
+    /// The folder at `path`, opened for `access` as itself, never through
+    /// a link or junction at its last name.
+    fn open_folder(path: &Path, access: u32) -> std::io::Result<File> {
+        use std::os::windows::fs::OpenOptionsExt;
+        /// Lets `CreateFileW` open a folder.
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        /// Opens a link or junction itself, not what it points at.
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        fs::OpenOptions::new()
+            .access_mode(access)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
     }
 
     /// Take the read-only attribute off the file at `path`, if it is
@@ -1680,6 +1751,29 @@ mod tests {
         assert_eq!(why.len(), 2, "{why:?}");
         assert!(why.iter().any(|w| w.contains("regular")));
         assert!(why.iter().any(|w| w.contains("UTF-8")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_swapped_after_it_was_made_is_not_taken_for_it() {
+        let d = tempfile::tempdir().expect("dir");
+        let mut place = imp::Place::open(d.path()).expect("place");
+        place.folder(&["a"]).expect("a");
+        place.folder(&["b"]).expect("b");
+        assert!(place.made(&["a"]).expect("a").is_some());
+        assert!(place.made(&["c"]).expect("c").is_none(), "never made");
+        // Another of the extract's own folders moved onto a's name.
+        fs::rename(d.path().join("a"), d.path().join("old-a")).expect("move a");
+        fs::rename(d.path().join("b"), d.path().join("a")).expect("b onto a");
+        assert!(place.made(&["a"]).expect("a").is_none(), "b isn't a");
+        // A link in its place is refused outright.
+        fs::rename(d.path().join("a"), d.path().join("b")).expect("b back");
+        std::os::unix::fs::symlink("old-a", d.path().join("a")).expect("link");
+        assert!(place.made(&["a"]).is_err());
+        // An existing folder isn't the extract's own.
+        fs::create_dir(d.path().join("mine")).expect("mine");
+        place.folder(&["mine"]).expect("mine");
+        assert!(place.made(&["mine"]).expect("mine").is_none());
     }
 
     #[cfg(unix)]
