@@ -12,6 +12,8 @@ use der::{
 
 use crate::hash::HashAlgorithm;
 
+pub use lysis_der::Time;
+
 pub use crate::crypt::{
     Argon2idParams, BlobAad, CommitmentContext, KekContext, KekSlot, KeyEpoch, KeySlot,
     ManifestAad, PasswordKekSlot, PasswordSlot, PreviousRecord, Sealed, Sealing,
@@ -433,12 +435,15 @@ pub struct FileEntry {
     pub path: String,
     /// `original_digest` of a `Content` in the same manifest.
     pub content: Digest,
-    /// Modification time.
+    /// Modification time, to the nanosecond.
     #[asn1(optional = "true")]
-    pub modified: Option<GeneralizedTime>,
-    /// POSIX permission bits.
+    pub modified: Option<Time>,
+    /// The POSIX mode's low 12 bits: permissions, set-id and sticky.
     #[asn1(optional = "true")]
     pub mode: Option<u32>,
+    /// The rest of what a faithful restore needs.
+    #[asn1(context_specific = "0", optional = "true")]
+    pub meta: Option<EntryMetadata>,
 }
 
 /// A folder with nothing under it, kept so that extract gives back the
@@ -447,12 +452,15 @@ pub struct FileEntry {
 pub struct FolderEntry {
     /// Relative, '/'-separated, normalised path, by the file path rules.
     pub path: String,
-    /// Modification time.
+    /// Modification time, to the nanosecond.
     #[asn1(optional = "true")]
-    pub modified: Option<GeneralizedTime>,
-    /// POSIX permission bits.
+    pub modified: Option<Time>,
+    /// The POSIX mode's low 12 bits: permissions, set-id and sticky.
     #[asn1(optional = "true")]
     pub mode: Option<u32>,
+    /// The rest of what a faithful restore needs.
+    #[asn1(context_specific = "0", optional = "true")]
+    pub meta: Option<EntryMetadata>,
 }
 
 /// A symbolic link, stored as its target text and never followed. Its
@@ -463,9 +471,48 @@ pub struct LinkEntry {
     pub path: String,
     /// The target as the link holds it: relative, '/'-separated, NFC.
     pub target: String,
-    /// Modification time of the link itself.
+    /// Modification time of the link itself, to the nanosecond.
     #[asn1(optional = "true")]
-    pub modified: Option<GeneralizedTime>,
+    pub modified: Option<Time>,
+    /// The rest of what a faithful restore needs, of the link itself.
+    #[asn1(context_specific = "0", optional = "true")]
+    pub meta: Option<EntryMetadata>,
+}
+
+/// What a faithful restore needs beside a path's modification time and
+/// mode; every field is there only when the system recorded it.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Sequence)]
+pub struct EntryMetadata {
+    /// Last access time.
+    #[asn1(context_specific = "0", optional = "true")]
+    pub accessed: Option<Time>,
+    /// Creation (birth) time.
+    #[asn1(context_specific = "1", optional = "true")]
+    pub created: Option<Time>,
+    /// Last status change time (ctime): recorded, never restored.
+    #[asn1(context_specific = "2", optional = "true")]
+    pub changed: Option<Time>,
+    /// The owner.
+    #[asn1(context_specific = "3", optional = "true")]
+    pub owner: Option<Principal>,
+    /// The group.
+    #[asn1(context_specific = "4", optional = "true")]
+    pub group: Option<Principal>,
+    /// Windows' file attributes that a program can set: read-only (0x1),
+    /// hidden (0x2), system (0x4) and archive (0x20).
+    #[asn1(context_specific = "5", optional = "true")]
+    pub win_attributes: Option<u32>,
+}
+
+/// A user or a group: its numeric id, its name, or both.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Sequence)]
+pub struct Principal {
+    /// The uid or gid.
+    #[asn1(optional = "true")]
+    pub id: Option<u64>,
+    /// The name, 1 to 256 octets.
+    #[asn1(optional = "true")]
+    pub name: Option<String>,
 }
 
 /// Where a blob record sits in the file.
@@ -691,6 +738,10 @@ mod tests {
     use super::*;
     use der::asn1::ContextSpecificRef;
 
+    fn nanos(n: u32) -> Time {
+        Time::from_unix_duration(std::time::Duration::new(1_766_102_400, n)).expect("time")
+    }
+
     fn time() -> GeneralizedTime {
         GeneralizedTime::from_unix_duration(std::time::Duration::from_secs(1_766_102_400))
             .expect("valid time")
@@ -880,8 +931,22 @@ mod tests {
             files: vec![FileEntry {
                 path: "a.txt".into(),
                 content: key,
-                modified: Some(time()),
-                mode: Some(0o644),
+                modified: Some(nanos(5)),
+                mode: Some(0o4644),
+                meta: Some(EntryMetadata {
+                    accessed: Some(nanos(123_456_789)),
+                    created: Some(nanos(0)),
+                    changed: Some(nanos(1)),
+                    owner: Some(Principal {
+                        id: Some(1000),
+                        name: Some("ron".into()),
+                    }),
+                    group: Some(Principal {
+                        id: Some(100),
+                        name: None,
+                    }),
+                    win_attributes: Some(0x22),
+                }),
             }],
             transforms_used: Some(vec![TransformUse {
                 id: ObjectIdentifier::new_unwrap("1.3.6.1.4.1.49974.1.0.1.2.1.2.1"),
@@ -889,6 +954,7 @@ mod tests {
                 implementation: "lysis-preflate 0.1.0; preflate-rs 0.7.6".into(),
             }]),
             empty_folders: Some(vec![FolderEntry {
+                meta: None,
                 path: "e".into(),
                 modified: None,
                 mode: Some(0o755),
@@ -896,6 +962,7 @@ mod tests {
             removed: Some(vec!["gone.txt".into()]),
             previous_digest: Some(Digest::of(hash, b"previous manifest")),
             links: Some(vec![LinkEntry {
+                meta: None,
                 path: "l".into(),
                 target: "e".into(),
                 modified: None,

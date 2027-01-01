@@ -1373,6 +1373,92 @@ mod tests {
         }
     }
 
+    fn metadata_archive(opts: &lysis::archive::Options) -> Vec<u8> {
+        use lysis::archive::{ArchiveWriter, FileMeta};
+        use lysis::format::Principal;
+        use std::time::{Duration, UNIX_EPOCH};
+        let at = |s, n| Some(UNIX_EPOCH + Duration::new(s, n));
+        let who = |id, name: &str| {
+            Some(Principal {
+                id: Some(id),
+                name: Some(name.into()),
+            })
+        };
+        let meta = |mode| FileMeta {
+            modified: at(1_750_000_000, 123_456_789),
+            mode,
+            accessed: at(1_750_000_001, 5),
+            created: at(1_700_000_000, 0),
+            changed: at(1_750_000_002, 100),
+            owner: who(1000, "ron"),
+            group: who(100, "users"),
+            win_attributes: Some(0x21),
+        };
+        let mut w = ArchiveWriter::create(Cursor::new(Vec::new()), opts.clone()).expect("create");
+        w.add_reader("a.txt", &mut &b"alpha alpha alpha"[..], meta(Some(0o4755)))
+            .expect("add");
+        w.add_folder("e", meta(Some(0o2775))).expect("folder");
+        w.add_link("l", "a.txt", meta(None)).expect("link");
+        let (out, _) = w.finish().expect("finish");
+        let mut w = ArchiveWriter::append(out, opts.clone()).expect("append");
+        let names_only = FileMeta {
+            owner: Some(Principal {
+                id: None,
+                name: Some("nobody".into()),
+            }),
+            ..meta(Some(0o600))
+        };
+        w.add_reader("a.txt", &mut &b"alpha alpha alpha"[..], names_only)
+            .expect("same bytes, new owner");
+        let (out, _) = w.finish().expect("finish");
+        out.into_inner()
+    }
+
+    fn metadata_seeds() -> [(&'static str, Vec<u8>); 2] {
+        let plain = lysis::archive::Options::default();
+        let sealed = lysis::archive::Options {
+            encryption: Some(lysis::crypt::Encryption::new(vec![tiny_spec(b"fuzz")])),
+            ..lysis::archive::Options::default()
+        };
+        [
+            ("archives/metadata.lys", metadata_archive(&plain)),
+            ("encrypted/metadata.lys", metadata_archive(&sealed)),
+        ]
+    }
+
+    /// Write the seeds with times, owners and modes: `cargo test -p
+    /// lysis-fuzz -- --ignored write_metadata_seeds`.
+    #[test]
+    #[ignore = "rewrites the checked-in seeds"]
+    fn write_metadata_seeds() {
+        for (name, bytes) in metadata_seeds() {
+            let path = format!("{}/seeds/{name}", env!("CARGO_MANIFEST_DIR"));
+            std::fs::write(path, bytes).expect("write seed");
+        }
+    }
+
+    #[test]
+    fn the_metadata_seeds_hold_metadata() {
+        for (name, _) in metadata_seeds() {
+            let path = format!("{}/seeds/{name}", env!("CARGO_MANIFEST_DIR"));
+            let bytes = std::fs::read(path).expect("seed");
+            let dec = if name.starts_with("encrypted") {
+                fuzz_decryption()
+            } else {
+                lysis::crypt::Decryption::default()
+            };
+            let r = ContainerReader::open_decrypting(Cursor::new(&bytes[..]), &fuzz_limits(), &dec)
+                .expect("open");
+            assert_eq!(r.history().len(), 2, "{name}");
+            let a = &r.manifest().files[0];
+            assert_eq!(a.mode, Some(0o600), "{name}");
+            assert!(a.meta.as_ref().is_some_and(|m| m.owner.is_some()), "{name}");
+            open_archive(&bytes);
+            encrypted_archive(&bytes);
+            extract(&bytes);
+        }
+    }
+
     /// Write the encrypted seed with master key slots: `cargo test -p
     /// lysis-fuzz -- --ignored write_master_key_seed`.
     #[test]

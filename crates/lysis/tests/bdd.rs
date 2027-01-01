@@ -259,6 +259,7 @@ fn try_add_stored_with(
         })?;
     }
     w.add_file(FileEntry {
+        meta: None,
         path: path.into(),
         content: key,
         modified: None,
@@ -391,6 +392,7 @@ fn append_folder_and_file(world: &mut LibWorld, folder: String, path: String, da
     let mut w = ContainerWriter::append(cur).expect("append");
     add_stored(&mut w, &path, data.as_bytes());
     w.add_folder(FolderEntry {
+        meta: None,
         path: folder,
         modified: None,
         mode: None,
@@ -877,6 +879,7 @@ fn add_entry_other_hash(world: &mut LibWorld, hash: String) {
     let octets = Digest::of(w.hash(), &world.last_data).bytes().to_vec();
     world.error = w
         .add_file(FileEntry {
+            meta: None,
             path: "other.txt".into(),
             content: Digest::from_bytes(hash_named(&hash), octets),
             modified: None,
@@ -1413,6 +1416,7 @@ fn bomb_archive(world: &mut LibWorld, size: u64, times: usize) {
     })
     .expect("content");
     w.add_file(FileEntry {
+        meta: None,
         path: "bomb".into(),
         content: original,
         modified: None,
@@ -1468,6 +1472,7 @@ fn craft(world: &mut LibWorld) {
             })
             .expect("content");
             w.add_file(FileEntry {
+                meta: None,
                 path: f.path.clone(),
                 content: original,
                 modified: None,
@@ -1925,6 +1930,7 @@ fn archive_plugin_blob(world: &mut LibWorld, bytes: String) {
     })
     .expect("content");
     w.add_file(FileEntry {
+        meta: None,
         path: "orig.bin".into(),
         content: original,
         modified: None,
@@ -3976,6 +3982,7 @@ fn archive_with_folder(world: &mut LibWorld, file: String, folder: String) {
         .expect("create");
     add_stored(&mut w, &file, file.as_bytes());
     w.add_folder(FolderEntry {
+        meta: None,
         path: folder,
         modified: None,
         mode: None,
@@ -3986,6 +3993,7 @@ fn archive_with_folder(world: &mut LibWorld, file: String, folder: String) {
 
 fn link(path: &str, target: &str) -> LinkEntry {
     LinkEntry {
+        meta: None,
         path: path.to_owned(),
         target: target.to_owned(),
         modified: None,
@@ -4072,6 +4080,7 @@ fn also_lists_folder(world: &mut LibWorld, path: String) {
     rewrite_newest(world, |m| {
         let v = m.empty_folders.get_or_insert_with(Vec::new);
         v.push(FolderEntry {
+            meta: None,
             path,
             modified: None,
             mode: None,
@@ -4086,6 +4095,7 @@ fn also_lists_folders(world: &mut LibWorld, a: String, b: String) {
         m.empty_folders
             .get_or_insert_with(Vec::new)
             .extend([a, b].map(|path| FolderEntry {
+                meta: None,
                 path,
                 modified: None,
                 mode: None,
@@ -4181,6 +4191,7 @@ fn file_without_content(world: &mut LibWorld, path: String) {
     rewrite_newest(world, |m| {
         let hash = m.header_digest.check_plain("h").expect("plain");
         m.files.push(FileEntry {
+            meta: None,
             path,
             content: Digest::of(hash, b"listed nowhere"),
             modified: None,
@@ -4248,4 +4259,309 @@ fn open_with_manifest_limit_fails(world: &mut LibWorld, want: String) {
     let err = ContainerReader::open_with_limits(Cursor::new(world.archive.clone()), &limits)
         .expect_err("the chain is over the limit");
     contains(&err.to_string(), &want);
+}
+
+// Times, owners and modes.
+
+/// The time `iso` names, such as "2025-06-01T12:00:00.5Z".
+fn at(iso: &str) -> lysis::format::Time {
+    let text: Vec<u8> = iso.bytes().filter(|b| !b"-:T".contains(b)).collect();
+    let mut der = vec![0x18, u8::try_from(text.len()).expect("short")];
+    der.extend(&text);
+    lysis::format::Time::from_der(&der).expect("time")
+}
+
+fn principal(id: u64, name: &str) -> lysis::format::Principal {
+    lysis::format::Principal {
+        id: Some(id),
+        name: Some(name.into()),
+    }
+}
+
+/// Everything the writer can record, for "with times, owners and a mode".
+fn full_meta() -> FileMeta {
+    FileMeta {
+        modified: Some(at("2025-06-01T12:00:00.1234567Z").to_system_time()),
+        mode: Some(0o4755),
+        accessed: Some(at("2025-06-02T08:30:00.5Z").to_system_time()),
+        created: Some(at("2020-01-01T00:00:00Z").to_system_time()),
+        changed: Some(at("2025-06-03T00:00:00.0000001Z").to_system_time()),
+        owner: Some(principal(1000, "ron")),
+        group: Some(principal(100, "users")),
+        win_attributes: None,
+    }
+}
+
+#[given(expr = "a new archive recording only {string}")]
+fn new_recording(world: &mut LibWorld, list: String) {
+    let options = Options {
+        record: list.parse().expect("record-metadata"),
+        ..Options::default()
+    };
+    world.archive_writer =
+        Some(ArchiveWriter::create(Cursor::new(Vec::new()), options).expect("create"));
+}
+
+#[when(expr = "I add the file {string} with times, owners and a mode")]
+fn add_with_meta(world: &mut LibWorld, path: String) {
+    world
+        .archive_writer
+        .as_mut()
+        .expect("no archive open")
+        .add_reader(&path, &mut &b"data"[..], full_meta())
+        .expect("add");
+}
+
+#[when(expr = "I add the file {string} with no times, owners or mode")]
+fn add_without_meta(world: &mut LibWorld, path: String) {
+    add_bytes(world, &path, b"data".to_vec());
+}
+
+#[when(expr = "I add the link {string} to {string} with times and owners")]
+fn add_link_with_meta(world: &mut LibWorld, path: String, target: String) {
+    let meta = FileMeta {
+        mode: None,
+        ..full_meta()
+    };
+    world
+        .archive_writer
+        .as_mut()
+        .expect("no archive open")
+        .add_link(&path, &target, meta)
+        .expect("link");
+}
+
+#[when(
+    expr = "I add the file {string} owned by {int} with a name of {int} letters and accessed in 1969"
+)]
+fn add_odd_meta(world: &mut LibWorld, path: String, id: u64, n: usize) {
+    let meta = FileMeta {
+        owner: Some(principal(id, &"a".repeat(n))),
+        accessed: Some(std::time::UNIX_EPOCH - std::time::Duration::from_secs(86_400)),
+        ..FileMeta::default()
+    };
+    world
+        .archive_writer
+        .as_mut()
+        .expect("no archive open")
+        .add_reader(&path, &mut &b"data"[..], meta)
+        .expect("add");
+}
+
+#[then(expr = "the archive lists {string} owned by {int}, with no name and no access time")]
+fn lists_odd_meta(world: &mut LibWorld, path: String, id: u64) {
+    let m = listed_meta(world, &path);
+    assert_eq!(
+        m.owner,
+        Some(lysis::format::Principal {
+            id: Some(id),
+            name: None
+        })
+    );
+    assert_eq!(m.accessed, None);
+}
+
+#[then(expr = "the report says {int} times or names were left out, the first {string}")]
+fn report_left_out(world: &mut LibWorld, n: usize, first: String) {
+    let (count, why) = &world.report.as_ref().expect("report").left_out;
+    assert_eq!(*count, n);
+    let why = why.as_deref().expect("a reason");
+    assert!(why.contains(&first), "{why}");
+}
+
+#[when(expr = "I append {string} again, accessed and changed later but otherwise the same")]
+fn append_same_later(world: &mut LibWorld, path: String) {
+    let mut cur = Cursor::new(world.archive.clone());
+    cur.seek(SeekFrom::End(0)).expect("seek");
+    let mut w = ArchiveWriter::append(cur, Options::default()).expect("append");
+    let meta = FileMeta {
+        accessed: Some(at("2026-01-01T00:00:00Z").to_system_time()),
+        changed: Some(at("2026-01-02T00:00:00Z").to_system_time()),
+        ..full_meta()
+    };
+    w.add_reader(&path, &mut &b"data"[..], meta).expect("add");
+    let (cur, report) = w.finish().expect("finish");
+    world.archive = cur.into_inner();
+    world.report = Some(report);
+}
+
+#[then("the newest manifest lists no files")]
+fn newest_lists_no_files(world: &mut LibWorld) {
+    let t = read_trailer(&mut Cursor::new(world.archive.clone())).expect("trailer");
+    let rec = &world.archive[usize::try_from(t.manifest_offset).expect("small")
+        ..usize::try_from(t.trailer_offset).expect("small")];
+    let m = Manifest::from_der(record_value(rec)).expect("manifest");
+    assert!(m.files.is_empty(), "{:?}", m.files);
+}
+
+/// The modification time, mode and metadata listed for `path`, whether a
+/// file, an empty folder or a link.
+fn listed(
+    world: &LibWorld,
+    path: &str,
+) -> (
+    Option<lysis::format::Time>,
+    Option<u32>,
+    Option<lysis::format::EntryMetadata>,
+) {
+    let r = container(world);
+    let m = r.manifest();
+    if let Some(f) = m.files.iter().find(|f| f.path == path) {
+        return (f.modified, f.mode, f.meta.clone());
+    }
+    if let Some(f) = m.empty_folders.iter().flatten().find(|f| f.path == path) {
+        return (f.modified, f.mode, f.meta.clone());
+    }
+    let l = m
+        .links
+        .iter()
+        .flatten()
+        .find(|l| l.path == path)
+        .unwrap_or_else(|| panic!("{path:?} isn't listed"));
+    (l.modified, None, l.meta.clone())
+}
+
+fn listed_meta(world: &LibWorld, path: &str) -> lysis::format::EntryMetadata {
+    listed(world, path).2.expect("metadata")
+}
+
+#[then(expr = "the archive lists {string} modified at {string}")]
+fn lists_modified(world: &mut LibWorld, path: String, iso: String) {
+    assert_eq!(listed(world, &path).0, Some(at(&iso)));
+}
+
+#[then(expr = "the archive lists {string} accessed at {string}")]
+fn lists_accessed(world: &mut LibWorld, path: String, iso: String) {
+    assert_eq!(listed_meta(world, &path).accessed, Some(at(&iso)));
+}
+
+#[then(expr = "the archive lists {string} owned by {int} {string} in the group {int} {string}")]
+fn lists_owner(
+    world: &mut LibWorld,
+    path: String,
+    uid: u64,
+    user: String,
+    gid: u64,
+    group: String,
+) {
+    let m = listed_meta(world, &path);
+    assert_eq!(m.owner, Some(principal(uid, &user)));
+    assert_eq!(m.group, Some(principal(gid, &group)));
+}
+
+#[then(expr = "the archive lists {string} owned by {int} in the group {int}, with no names")]
+fn lists_owner_ids(world: &mut LibWorld, path: String, uid: u64, gid: u64) {
+    let m = listed_meta(world, &path);
+    let id = |id| lysis::format::Principal {
+        id: Some(id),
+        name: None,
+    };
+    assert_eq!(m.owner, Some(id(uid)));
+    assert_eq!(m.group, Some(id(gid)));
+}
+
+#[then(expr = "the archive lists {string} owned by {string} in the group {string}, with no ids")]
+fn lists_owner_names(world: &mut LibWorld, path: String, user: String, group: String) {
+    let m = listed_meta(world, &path);
+    let named = |n: &str| lysis::format::Principal {
+        id: None,
+        name: Some(n.into()),
+    };
+    assert_eq!(m.owner, Some(named(&user)));
+    assert_eq!(m.group, Some(named(&group)));
+}
+
+#[then(regex = r"^the archive lists (.+) with the mode 0o([0-7]+)$")]
+fn lists_mode(world: &mut LibWorld, path: String, mode: String) {
+    let path = path.trim_matches('"');
+    let want = u32::from_str_radix(&mode, 8).expect("octal");
+    assert_eq!(listed(world, path).1, Some(want));
+}
+
+#[then(expr = "the archive lists {string} with no mode")]
+fn lists_no_mode(world: &mut LibWorld, path: String) {
+    assert_eq!(listed(world, &path).1, None);
+}
+
+#[then(expr = "the archive lists {string} with no metadata")]
+fn lists_no_meta(world: &mut LibWorld, path: String) {
+    let (modified, mode, meta) = listed(world, &path);
+    assert_eq!((modified, mode, meta), (None, None, None));
+}
+
+#[then(expr = "the archive lists {string} with no times")]
+fn lists_no_times(world: &mut LibWorld, path: String) {
+    let (modified, _, meta) = listed(world, &path);
+    assert_eq!(modified, None);
+    let meta = meta.unwrap_or_default();
+    assert_eq!(
+        (meta.accessed, meta.created, meta.changed),
+        (None, None, None)
+    );
+}
+
+/// The metadata a `gives` step puts on an entry.
+fn crafted_meta(what: &str) -> (Option<u32>, Option<lysis::format::EntryMetadata>) {
+    use lysis::format::{EntryMetadata, Principal};
+    let owner = |p: Principal| EntryMetadata {
+        owner: Some(p),
+        ..EntryMetadata::default()
+    };
+    let named = |n: &str| Principal {
+        id: None,
+        name: Some(n.into()),
+    };
+    match what {
+        "the mode 0o17777" => (Some(0o17777), None),
+        "metadata with nothing in it" => (None, Some(EntryMetadata::default())),
+        "the Windows attributes 0x10" => (
+            None,
+            Some(EntryMetadata {
+                win_attributes: Some(0x10),
+                ..EntryMetadata::default()
+            }),
+        ),
+        "an owner with neither an id nor a name" => (
+            None,
+            Some(owner(Principal {
+                id: None,
+                name: None,
+            })),
+        ),
+        "an owner whose name has a line break" => (None, Some(owner(named("a\nb")))),
+        "an owner with an empty name" => (None, Some(owner(named("")))),
+        "an owner with the id 4294967295" => (
+            None,
+            Some(owner(Principal {
+                id: Some(4_294_967_295),
+                name: None,
+            })),
+        ),
+        other => panic!("no such crafted metadata: {other}"),
+    }
+}
+
+#[when(regex = r#"^the newest manifest gives "([^"]+)" (.+)$"#)]
+fn gives_meta(world: &mut LibWorld, path: String, what: String) {
+    let (mode, meta) = crafted_meta(&what);
+    rewrite_newest(world, |m| {
+        let f = m.files.iter_mut().find(|f| f.path == path).expect("listed");
+        if mode.is_some() {
+            f.mode = mode;
+        }
+        f.meta = meta;
+    });
+}
+
+#[when(expr = "the newest manifest also lists the link {string} to {string}, with {}")]
+fn also_lists_link_with_meta(world: &mut LibWorld, path: String, target: String, what: String) {
+    let (_, meta) = crafted_meta(&what);
+    rewrite_newest(world, |m| {
+        let v = m.links.get_or_insert_with(Vec::new);
+        v.push(LinkEntry {
+            meta,
+            ..link(&path, &target)
+        });
+        v.sort_by(|a, b| a.path.cmp(&b.path));
+    });
 }

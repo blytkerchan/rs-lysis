@@ -352,6 +352,7 @@ mod tests {
         links
             .iter()
             .map(|(p, t)| LinkEntry {
+                meta: None,
                 path: (*p).to_owned(),
                 target: (*t).to_owned(),
                 modified: None,
@@ -511,6 +512,7 @@ mod tests {
         let links: Vec<LinkEntry> = pairs
             .iter()
             .map(|(p, t)| LinkEntry {
+                meta: None,
                 path: p.clone(),
                 target: t.clone(),
                 modified: None,

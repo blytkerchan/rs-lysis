@@ -14,11 +14,12 @@ use std::time::Duration;
 
 use clap::Args;
 use lysis::HashAlgorithm;
-use lysis::archive::{ChunkSizes, Chunking, Options};
+use lysis::archive::{ChunkSizes, Chunking, Options, Record};
 use lysis::codec::{CodecSettings, XzPreset};
 use lysis::crypt::{Aead, Argon2Profile};
 use lysis::format::Codec;
 use lysis::limits::{self, LimitSpec, ReaderLimits};
+use lysis::restore::{OwnerBy, Restore};
 use serde::{Deserialize, Deserializer};
 
 use crate::crypt::{CryptArgs, CryptFile, CryptSettings, parse_aead, parse_profile};
@@ -159,6 +160,40 @@ pub struct SettingArgs {
     /// `--outside-links skip`.
     #[arg(long, conflicts_with = "outside_links")]
     pub no_follow_links: bool,
+    /// What `create` and `append` record of each entry: a list of times,
+    /// owner, names, mode and win-attributes, or none.
+    #[arg(long, value_name = "LIST", value_parser = parse_record)]
+    pub record_metadata: Option<Record>,
+    /// What `extract` sets back: a list of times, mode and win-attributes,
+    /// or none.
+    #[arg(long, value_name = "LIST", value_parser = parse_restore)]
+    pub restore_metadata: Option<Restore>,
+    /// Set back the set-id and sticky bits too, the set-id bits only for
+    /// an entry that ends up owned by its recorded owner or group.
+    #[arg(long, conflicts_with = "no_preserve_setid")]
+    pub preserve_setid: bool,
+    /// Leave the set-id and sticky bits off, whatever the config file says.
+    #[arg(long)]
+    pub no_preserve_setid: bool,
+    /// Set the recorded permission bits exactly, without the umask, as
+    /// `extract` does by default when run as root.
+    #[arg(long, conflicts_with = "no_same_permissions")]
+    pub same_permissions: bool,
+    /// Take the umask's bits away from the recorded permission bits, even
+    /// as root.
+    #[arg(long)]
+    pub no_same_permissions: bool,
+    /// Set back each entry's owner and group, as `extract` does by default
+    /// when run as root.
+    #[arg(long, conflicts_with = "no_same_owner")]
+    pub same_owner: bool,
+    /// Leave owners and groups as they are, even as root.
+    #[arg(long)]
+    pub no_same_owner: bool,
+    /// Find an owner or group by its recorded name, then by its id
+    /// (`name`), or by its id alone (`id`).
+    #[arg(long, value_name = "name|id", value_parser = parse_owner_by)]
+    pub owner_by: Option<OwnerBy>,
     /// How many candidates run at once.
     #[arg(long, value_name = "N")]
     pub jobs: Option<usize>,
@@ -331,6 +366,29 @@ file_value!(PresetValue, XzPreset, parse_preset);
 file_value!(HashValue, HashAlgorithm, parse_hash);
 file_value!(InsideLinksValue, bool, parse_inside_links);
 file_value!(OutsideLinksValue, OutsideLinks, parse_outside_links);
+file_value!(OwnerByValue, OwnerBy, parse_owner_by);
+
+fn parse_record(s: &str) -> Result<Record, String> {
+    s.parse()
+}
+
+fn parse_restore(s: &str) -> Result<Restore, String> {
+    s.parse()
+}
+
+fn parse_owner_by(s: &str) -> Result<OwnerBy, String> {
+    s.parse()
+}
+
+/// A config file list of names, such as `[times, mode]`, as the
+/// comma-separated list a flag takes; an empty list is `none`.
+fn list_text(l: &[String]) -> String {
+    if l.is_empty() {
+        "none".into()
+    } else {
+        l.join(",")
+    }
+}
 
 /// What `create` and `append` do with a symbolic link that leads out of the
 /// archive: `outside-links`.
@@ -423,6 +481,12 @@ struct FileSettings {
     xz_dict_max: Option<SizeValue>,
     inside_links: Option<InsideLinksValue>,
     outside_links: Option<OutsideLinksValue>,
+    record_metadata: Option<NameList>,
+    restore_metadata: Option<NameList>,
+    preserve_setid: Option<bool>,
+    same_permissions: Option<bool>,
+    same_owner: Option<bool>,
+    owner_by: Option<OwnerByValue>,
     jobs: Option<usize>,
     temp_dir: Option<PathBuf>,
     chunking: Option<ChunkingFile>,
@@ -616,6 +680,21 @@ pub struct Settings {
     pub inside_links: Setting<bool>,
     /// `outside-links`: what becomes of a link out of the archive.
     pub outside_links: Setting<OutsideLinks>,
+    /// `record-metadata`: what `create` and `append` record.
+    pub record_metadata: Setting<Record>,
+    /// `restore-metadata`: what `extract` sets back.
+    pub restore_metadata: Setting<Restore>,
+    /// `preserve-setid`: whether `extract` sets back the set-id and sticky
+    /// bits.
+    pub preserve_setid: Setting<bool>,
+    /// `same-permissions`: whether `extract` sets the permission bits
+    /// exactly, without the umask; `None` means when run as root.
+    pub same_permissions: Setting<Option<bool>>,
+    /// `same-owner`: whether `extract` sets back owners; `None` means when
+    /// run as root.
+    pub same_owner: Setting<Option<bool>>,
+    /// `owner-by`: how `extract` finds an owner here.
+    pub owner_by: Setting<OwnerBy>,
     /// `jobs`.
     pub jobs: Setting<usize>,
     /// `temp-dir`.
@@ -646,6 +725,12 @@ impl Default for Settings {
             xz_dict_max: Setting::default(u64::from(c.xz_dict_max)),
             inside_links: Setting::default(true),
             outside_links: Setting::default(OutsideLinks::Copy),
+            record_metadata: Setting::default(o.record),
+            restore_metadata: Setting::default(Restore::default()),
+            preserve_setid: Setting::default(false),
+            same_permissions: Setting::default(None),
+            same_owner: Setting::default(None),
+            owner_by: Setting::default(OwnerBy::Name),
             jobs: Setting::default(o.jobs),
             temp_dir: Setting::default(None),
             chunking: ChunkSettings::default(),
@@ -713,6 +798,20 @@ impl Settings {
         self.xz_dict_max.set(f.xz_dict_max.map(|v| v.0), &src);
         self.inside_links.set(f.inside_links.map(|v| v.0), &src);
         self.outside_links.set(f.outside_links.map(|v| v.0), &src);
+        let bad = |what: &'static str| move |e: String| format!("{}: {what}: {e}", path.display());
+        let record = f.record_metadata.map(|l| list_text(&l.0).parse::<Record>());
+        self.record_metadata
+            .set(record.transpose().map_err(bad("record-metadata"))?, &src);
+        let restore = f
+            .restore_metadata
+            .map(|l| list_text(&l.0).parse::<Restore>());
+        self.restore_metadata
+            .set(restore.transpose().map_err(bad("restore-metadata"))?, &src);
+        self.preserve_setid.set(f.preserve_setid, &src);
+        self.same_permissions
+            .set(f.same_permissions.map(Some), &src);
+        self.same_owner.set(f.same_owner.map(Some), &src);
+        self.owner_by.set(f.owner_by.map(|v| v.0), &src);
         self.jobs.set(f.jobs, &src);
         self.temp_dir.set(f.temp_dir.map(Some), &src);
         let c = f.chunking.unwrap_or_default();
@@ -741,6 +840,17 @@ impl Settings {
         self.inside_links.set(a.inside_links, &src);
         let no_follow = a.no_follow_links.then_some(OutsideLinks::Skip);
         self.outside_links.set(a.outside_links.or(no_follow), &src);
+        self.record_metadata.set(a.record_metadata, &src);
+        self.restore_metadata.set(a.restore_metadata, &src);
+        self.preserve_setid
+            .set(on_off(a.preserve_setid, a.no_preserve_setid), &src);
+        self.same_permissions.set(
+            on_off(a.same_permissions, a.no_same_permissions).map(Some),
+            &src,
+        );
+        self.same_owner
+            .set(on_off(a.same_owner, a.no_same_owner).map(Some), &src);
+        self.owner_by.set(a.owner_by, &src);
         self.jobs.set(a.jobs, &src);
         self.temp_dir.set(a.temp_dir.clone().map(Some), &src);
         let sized = [a.chunk_threshold, a.chunk_min, a.chunk_avg, a.chunk_max]
@@ -789,6 +899,21 @@ impl Settings {
                 .min(limits::MAX_LINK_HOPS.default),
             chunking: self.chunking.options(),
             encryption: None,
+            record: self.record_metadata.value,
+        }
+    }
+
+    /// What `extract` sets back, `root` saying whether it runs as root and
+    /// `umask` giving its umask.
+    #[must_use]
+    pub fn restore(&self, root: bool, umask: u32) -> Restore {
+        let owner = self.same_owner.value.unwrap_or(root);
+        Restore {
+            setid: self.preserve_setid.value,
+            owner: owner.then_some(self.owner_by.value),
+            same_permissions: self.same_permissions.value.unwrap_or(root),
+            umask,
+            ..self.restore_metadata.value
         }
     }
 
@@ -854,6 +979,36 @@ impl Settings {
                 self.outside_links.value.name().into(),
                 &self.outside_links.source,
             ),
+            line(
+                "record-metadata",
+                show_names(&self.record_metadata.value.names()),
+                &self.record_metadata.source,
+            ),
+            line(
+                "restore-metadata",
+                show_names(&self.restore_metadata.value.names()),
+                &self.restore_metadata.source,
+            ),
+            line(
+                "preserve-setid",
+                self.preserve_setid.value.to_string(),
+                &self.preserve_setid.source,
+            ),
+            line(
+                "same-permissions",
+                when_root(self.same_permissions.value),
+                &self.same_permissions.source,
+            ),
+            line(
+                "same-owner",
+                when_root(self.same_owner.value),
+                &self.same_owner.source,
+            ),
+            line(
+                "owner-by",
+                self.owner_by.value.name().into(),
+                &self.owner_by.source,
+            ),
             line("jobs", self.jobs.value.to_string(), &self.jobs.source),
             line(
                 "temp-dir",
@@ -871,6 +1026,51 @@ impl Settings {
         out.extend(self.plugins.lines());
         out.extend(self.crypt.lines());
         out
+    }
+}
+
+/// A setting that is on by default as root, for `config`.
+fn when_root(value: Option<bool>) -> String {
+    value.map_or_else(|| "when run as root".into(), |v| v.to_string())
+}
+
+/// The setting a pair of flags such as `--same-owner` and
+/// `--no-same-owner` gives, if either is there.
+const fn on_off(on: bool, off: bool) -> Option<bool> {
+    if on {
+        Some(true)
+    } else if off {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// A config file list of names: a YAML list, or one name on its own such
+/// as `none`.
+struct NameList(Vec<String>);
+
+impl<'de> Deserialize<'de> for NameList {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum OneOrMany {
+            One(String),
+            Many(Vec<String>),
+        }
+        Ok(Self(match OneOrMany::deserialize(d)? {
+            OneOrMany::One(s) => vec![s],
+            OneOrMany::Many(v) => v,
+        }))
+    }
+}
+
+/// A list of names for `config`, or `none`.
+fn show_names(names: &[&str]) -> String {
+    if names.is_empty() {
+        "none".into()
+    } else {
+        names.join(", ")
     }
 }
 

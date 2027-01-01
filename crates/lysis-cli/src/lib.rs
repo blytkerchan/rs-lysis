@@ -346,13 +346,14 @@ fn dispatch(command: Command, env: &dyn Env, out: &mut dyn Write, err: &mut dyn 
             password,
             settings,
         } => {
+            let (s, dec) = opening(&settings, &password)?;
             let opts = ExtractOptions {
                 paths,
                 overwrite,
                 renames,
                 skip_links: links == LinksOnExtract::Skip,
+                restore: s.restore(running_as_root(), umask()),
             };
-            let (s, dec) = opening(&settings, &password)?;
             extract(&s, &dec, &archive, &directory, &opts, out, err)
         }
         Command::Verify {
@@ -483,6 +484,18 @@ fn create(
     let chunks = chunk_counts(&report.files).map_or_else(String::new, |(stored, reused)| {
         format!(" ({stored} chunks stored, {reused} reused)")
     });
+    if let (n, Some(first)) = &report.left_out {
+        let what = if *n == 1 {
+            "1 time or name".into()
+        } else {
+            format!("{n} times or names")
+        };
+        writeln!(
+            err,
+            "lysis: note: left out {what} the archive can't hold; the first: {first}"
+        )
+        .map_err(failed)?;
+    }
     for path in &report.stored_whole {
         writeln!(
             err,
@@ -568,12 +581,12 @@ fn write_archive(
     }
     for f in &found.files {
         writer
-            .add_file(&f.archive_path, &f.path, f.meta)
+            .add_file(&f.archive_path, &f.path, f.meta.clone())
             .map_err(|e| failed(format!("{}: {e}", f.path.display())))?;
     }
     for f in &found.folders {
         writer
-            .add_folder(&f.archive_path, f.meta)
+            .add_folder(&f.archive_path, f.meta.clone())
             .map_err(|e| failed(format!("{}: {e}", f.archive_path)))?;
     }
     let links = put_links(
@@ -765,7 +778,7 @@ const fn pseudo_file(_path: &Path) -> bool {
 
 /// The folder `link` was found in, if it was walked.
 fn folder_of(link: &files::SourceLink) -> Option<(String, lysis::archive::FileMeta)> {
-    let meta = link.folder?;
+    let meta = link.folder.clone()?;
     let (parent, _) = link.archive_path.rsplit_once('/')?;
     Some((parent.to_owned(), meta))
 }
@@ -912,7 +925,7 @@ fn put_links<F: std::io::Read + Write + std::io::Seek>(
     let (copied, mut folders) =
         store_copies(copies, &mut |at, r, meta| w.add_reader(at, r, meta), err)?;
     for l in &add {
-        w.add_link(&l.archive_path, &l.target, l.meta)
+        w.add_link(&l.archive_path, &l.target, l.meta.clone())
             .map_err(|e| failed(format!("{}: {e}", l.path.display())))?;
     }
     let dropped = w.drop_bad_links();
@@ -1328,14 +1341,14 @@ fn append_to(
                 }
             }
             for f in &found.files {
-                w.add_file(&f.archive_path, &f.path, f.meta)
+                w.add_file(&f.archive_path, &f.path, f.meta.clone())
                     .map_err(|e| lysis::Error::Usage(format!("{}: {e}", f.path.display())))?;
             }
             // A folder empty on disk that still holds files in the archive
             // (without --mirror) isn't empty there, so it gets no entry.
             let mut folders = 0usize;
             for f in &found.folders {
-                if w.keep_folder(&f.archive_path, f.meta)? {
+                if w.keep_folder(&f.archive_path, f.meta.clone())? {
                     folders += 1;
                 }
             }
@@ -1520,6 +1533,9 @@ fn extract(
     let report = r.extract_to(dir, opts).map_err(failed);
     say_notes(&notes, err)?;
     let report = report?;
+    for n in &report.notes {
+        writeln!(err, "lysis: note: {n}").map_err(failed)?;
+    }
     writeln!(
         out,
         "extracted {} files{}{}, {} bytes",
@@ -1529,6 +1545,34 @@ fn extract(
         report.bytes
     )
     .map_err(failed)
+}
+
+/// Whether this runs as root, which sets back owners by default.
+#[cfg(unix)]
+fn running_as_root() -> bool {
+    rustix::process::geteuid().is_root()
+}
+
+/// Windows has no root; owners are set back only when asked.
+#[cfg(not(unix))]
+const fn running_as_root() -> bool {
+    false
+}
+
+/// This process's umask. Reading it means setting it and setting it back,
+/// which is safe here: extract runs it before any other thread.
+#[cfg(unix)]
+fn umask() -> u32 {
+    use rustix::fs::Mode;
+    let old = rustix::process::umask(Mode::from_raw_mode(0o022));
+    rustix::process::umask(old);
+    old.bits()
+}
+
+/// Windows has no umask.
+#[cfg(not(unix))]
+const fn umask() -> u32 {
+    0
 }
 
 fn verify(

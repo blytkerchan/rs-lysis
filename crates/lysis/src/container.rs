@@ -13,8 +13,8 @@ use crate::crypt::{
 };
 use crate::error::{Error, Result, format_err};
 use crate::format::{
-    ArchiveHeader, BlobLocation, Codec, CodecInfo, Content, Digest, FileEntry, FolderEntry,
-    ID_LYSIS_ARCHIVE, LinkEntry, Manifest, RecordKind, StepId, Trailer, TransformUse,
+    ArchiveHeader, BlobLocation, Codec, CodecInfo, Content, Digest, EntryMetadata, FileEntry,
+    FolderEntry, ID_LYSIS_ARCHIVE, LinkEntry, Manifest, RecordKind, StepId, Trailer, TransformUse,
     encode_length, encode_record, wrap_record,
 };
 use crate::hash::Digester;
@@ -428,6 +428,7 @@ fn check_manifest(
     for f in &m.files {
         check_path(&f.path)?;
         check_content_digest(&f.content, keyed, "a file entry")?;
+        check_meta(&f.path, f.mode, f.meta.as_ref())?;
     }
     if let Some(folders) = &m.empty_folders {
         if folders.is_empty() {
@@ -440,6 +441,7 @@ fn check_manifest(
         }
         for f in folders {
             check_path(&f.path)?;
+            check_meta(&f.path, f.mode, f.meta.as_ref())?;
         }
     }
     if let Some(links) = &m.links {
@@ -454,6 +456,7 @@ fn check_manifest(
         for l in links {
             check_path(&l.path)?;
             crate::links::check_target(&l.target)?;
+            check_meta(&l.path, None, l.meta.as_ref())?;
         }
     }
     if let Some(removed) = &m.removed {
@@ -558,6 +561,104 @@ fn tree_at<T>(files: &BTreeMap<String, T>, path: &str) -> Vec<String> {
                 .map(|(k, _)| k.clone()),
         )
         .collect()
+}
+
+/// What of `meta` a delta compares: all but the access and change times,
+/// which move when a file is only read (the append's own hashing does
+/// it) or its link count changes, so an append that compared them would
+/// list every entry again.
+fn lasting(meta: Option<&EntryMetadata>) -> Option<EntryMetadata> {
+    let m = EntryMetadata {
+        accessed: None,
+        changed: None,
+        ..meta?.clone()
+    };
+    (m != EntryMetadata::default()).then_some(m)
+}
+
+/// Whether a delta can leave out `new` because the base lists `base`.
+fn same_file(base: &FileEntry, new: &FileEntry) -> bool {
+    base.content == new.content
+        && base.modified == new.modified
+        && base.mode == new.mode
+        && lasting(base.meta.as_ref()) == lasting(new.meta.as_ref())
+}
+
+/// Whether a delta can leave out `new` because the base lists `base`.
+fn same_folder(base: &FolderEntry, new: &FolderEntry) -> bool {
+    base.modified == new.modified
+        && base.mode == new.mode
+        && lasting(base.meta.as_ref()) == lasting(new.meta.as_ref())
+}
+
+/// Whether a delta can leave out `new` because the base lists `base`.
+fn same_link(base: &LinkEntry, new: &LinkEntry) -> bool {
+    base.target == new.target
+        && base.modified == new.modified
+        && lasting(base.meta.as_ref()) == lasting(new.meta.as_ref())
+}
+
+/// Refuse the mode and metadata of the entry at `path` when the writer
+/// couldn't have written them: a mode past 12 bits, metadata with nothing
+/// in it, Windows attributes a program can't set, or a bad owner or group
+/// name.
+fn check_meta(path: &str, mode: Option<u32>, meta: Option<&EntryMetadata>) -> Result<()> {
+    if mode.is_some_and(|m| m > 0o7777) {
+        return format_err(format!("the mode of {path:?} has more than 12 bits"));
+    }
+    let Some(meta) = meta else {
+        return Ok(());
+    };
+    if *meta == EntryMetadata::default() {
+        return format_err(format!("the metadata of {path:?} is there but empty"));
+    }
+    if meta
+        .win_attributes
+        .is_some_and(|a| a & !crate::files::WIN_ATTRIBUTES != 0)
+    {
+        return format_err(format!(
+            "the Windows attributes of {path:?} aren't ones a program can set"
+        ));
+    }
+    match [&meta.owner, &meta.group]
+        .into_iter()
+        .flatten()
+        .find_map(principal_problem)
+    {
+        Some(why) => format_err(format!("{path:?}: {why}")),
+        None => Ok(()),
+    }
+}
+
+/// What is wrong with an owner or group, in words: neither an id nor a
+/// name, or a name that is empty,
+/// longer than [`crate::archive::MAX_PRINCIPAL_NAME`] octets or holds a
+/// control character.
+pub(crate) fn principal_problem(p: &crate::format::Principal) -> Option<String> {
+    if p.id.is_none() && p.name.is_none() {
+        return Some("an owner or group has neither an id nor a name".into());
+    }
+    if p.id.is_some_and(|id| id >= u64::from(u32::MAX)) {
+        return Some(format!(
+            "an owner or group id is past {}, which no system gives out",
+            u32::MAX - 1
+        ));
+    }
+    let name = p.name.as_deref()?;
+    if name.is_empty() {
+        Some("an owner or group name is empty".into())
+    } else if name.len() > crate::archive::MAX_PRINCIPAL_NAME {
+        Some(format!(
+            "an owner or group name is longer than {} octets",
+            crate::archive::MAX_PRINCIPAL_NAME
+        ))
+    } else if name.chars().any(char::is_control) {
+        Some(format!(
+            "the owner or group name {name:?} has a control character"
+        ))
+    } else {
+        None
+    }
 }
 
 /// The folders `path` lies in, nearest first.
@@ -3009,17 +3110,17 @@ impl WriterState {
                         .collect(),
                     self.files
                         .into_iter()
-                        .filter(|(p, f)| base.files.get(p) != Some(f))
+                        .filter(|(p, f)| !base.files.get(p).is_some_and(|b| same_file(b, f)))
                         .map(|(_, f)| f)
                         .collect(),
                     self.folders
                         .into_iter()
-                        .filter(|(p, f)| base.folders.get(p) != Some(f))
+                        .filter(|(p, f)| !base.folders.get(p).is_some_and(|b| same_folder(b, f)))
                         .map(|(_, f)| f)
                         .collect(),
                     self.links
                         .into_iter()
-                        .filter(|(p, l)| base.links.get(p) != Some(l))
+                        .filter(|(p, l)| !base.links.get(p).is_some_and(|b| same_link(b, l)))
                         .map(|(_, l)| l)
                         .collect(),
                     (!removed.is_empty()).then_some(removed),
@@ -3793,6 +3894,7 @@ mod tests {
             .expect("content");
         }
         w.add_file(FileEntry {
+            meta: None,
             path: path.into(),
             content: key,
             modified: None,
@@ -4000,6 +4102,7 @@ mod tests {
         let key = Digest::of(HashAlgorithm::Sha2_256, b"x");
         assert!(
             w.add_file(FileEntry {
+                meta: None,
                 path: "x".into(),
                 content: key.clone(),
                 modified: None,
@@ -4962,6 +5065,7 @@ mod tests {
         })
         .expect("empty content");
         w.add_file(FileEntry {
+            meta: None,
             path: "empty".into(),
             content: empty,
             modified: None,
@@ -5480,6 +5584,7 @@ mod tests {
         })
         .expect("content");
         w.add_file(FileEntry {
+            meta: None,
             path: "p.bin".into(),
             content: key.clone(),
             modified: None,
@@ -5557,6 +5662,7 @@ mod tests {
 
     fn folder(path: &str) -> FolderEntry {
         FolderEntry {
+            meta: None,
             path: path.into(),
             modified: None,
             mode: Some(0o700),
@@ -5579,6 +5685,7 @@ mod tests {
         w.add_folder(folder("h/i")).expect("h/i");
         let key = w.digester().digest(b"world");
         let file = |path: &str| FileEntry {
+            meta: None,
             path: path.into(),
             content: key.clone(),
             modified: None,
@@ -5630,6 +5737,7 @@ mod tests {
 
     fn link(path: &str, target: &str) -> LinkEntry {
         LinkEntry {
+            meta: None,
             path: path.into(),
             target: target.into(),
             modified: None,
@@ -5652,6 +5760,7 @@ mod tests {
         assert!(bad(w.add_folder(folder("d"))).contains("isn't empty"));
         let key = w.digester().digest(b"world");
         let file = |path: &str| FileEntry {
+            meta: None,
             path: path.into(),
             content: key.clone(),
             modified: None,
@@ -6610,5 +6719,109 @@ mod tests {
             .expect_err("moved")
             .to_string();
         assert!(err.contains("isn't the one before it"), "{err}");
+    }
+
+    #[test]
+    fn a_delta_compares_entries_without_their_access_and_change_times() {
+        use crate::format::{EntryMetadata, Time};
+        let t = |s| Time::from_unix_duration(std::time::Duration::from_secs(s)).expect("t");
+        let meta = |accessed, mode_owner: Option<u64>| {
+            Some(EntryMetadata {
+                accessed: Some(t(accessed)),
+                changed: Some(t(accessed)),
+                owner: mode_owner.map(|id| crate::format::Principal {
+                    id: Some(id),
+                    name: None,
+                }),
+                ..EntryMetadata::default()
+            })
+        };
+        let file = FileEntry {
+            path: "a".into(),
+            content: Digest::of(HashAlgorithm::default(), b"a"),
+            modified: Some(t(1)),
+            mode: Some(0o644),
+            meta: meta(1, None),
+        };
+        let later = FileEntry {
+            meta: meta(2, None),
+            ..file.clone()
+        };
+        assert!(same_file(&file, &later), "only the access time moved");
+        assert_eq!(lasting(later.meta.as_ref()), None);
+        for other in [
+            FileEntry {
+                modified: Some(t(3)),
+                ..file.clone()
+            },
+            FileEntry {
+                mode: Some(0o600),
+                ..file.clone()
+            },
+            FileEntry {
+                meta: meta(1, Some(5)),
+                ..file.clone()
+            },
+        ] {
+            assert!(!same_file(&file, &other), "{other:?}");
+        }
+        let folder = FolderEntry {
+            path: "e".into(),
+            modified: Some(t(1)),
+            mode: Some(0o755),
+            meta: meta(1, None),
+        };
+        assert!(same_folder(
+            &folder,
+            &FolderEntry {
+                meta: meta(9, None),
+                ..folder.clone()
+            }
+        ));
+        for other in [
+            FolderEntry {
+                modified: None,
+                ..folder.clone()
+            },
+            FolderEntry {
+                mode: None,
+                ..folder.clone()
+            },
+            FolderEntry {
+                meta: meta(1, Some(1)),
+                ..folder.clone()
+            },
+        ] {
+            assert!(!same_folder(&folder, &other), "{other:?}");
+        }
+        let link = LinkEntry {
+            path: "l".into(),
+            target: "a".into(),
+            modified: Some(t(1)),
+            meta: meta(1, None),
+        };
+        assert!(same_link(
+            &link,
+            &LinkEntry {
+                meta: meta(7, None),
+                ..link.clone()
+            }
+        ));
+        for other in [
+            LinkEntry {
+                target: "b".into(),
+                ..link.clone()
+            },
+            LinkEntry {
+                modified: None,
+                ..link.clone()
+            },
+            LinkEntry {
+                meta: meta(1, Some(2)),
+                ..link.clone()
+            },
+        ] {
+            assert!(!same_link(&link, &other), "{other:?}");
+        }
     }
 }

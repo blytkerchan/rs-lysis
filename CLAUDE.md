@@ -13,7 +13,8 @@ checks that they match.
 The workspace forbids `unsafe`, except in these named crates:
 
 - `crates/lysis-winacl`, the Windows half of the config file's permission
-  check, which needs the Win32 security API;
+  check, which needs the Win32 security API, and the Windows file
+  attributes that extract sets back;
 - `crates/lysis-spawn`, the plugin host's loop over a plugin's pipes and
   the plugin sandbox. Its Windows module needs overlapped I/O, and its
   `exec` module runs between fork and exec on Unix (closing inherited

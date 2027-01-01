@@ -103,8 +103,12 @@ fn entries(hash: HashAlgorithm, path: &str, spec: &FileSpec) -> (Content, FileEn
     let file = FileEntry {
         path: path.into(),
         content: original,
-        modified: spec.modified.map(time),
+        modified: spec.modified.map(|secs| {
+            lysis::format::Time::from_unix_duration(std::time::Duration::from_secs(secs))
+                .expect("time")
+        }),
         mode: spec.mode,
+        meta: None,
     };
     (content, file)
 }
@@ -251,7 +255,7 @@ fn any_specs() -> impl Strategy<Value = Specs> {
             any_codec(),
             any_prep(),
             prop::option::of(0u64..4_102_444_800),
-            prop::option::of(any::<u32>()),
+            prop::option::of(0u32..=0o7777),
         );
         prop::collection::btree_map("[a-z]{1,6}(/[a-z0-9._-]{1,6}){0,2}", spec, 0..8).prop_map(
             move |picks| {

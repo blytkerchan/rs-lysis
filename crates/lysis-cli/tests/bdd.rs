@@ -186,6 +186,27 @@ fn run_lysis_named(world: &mut CliWorld, args: String) {
     world.run_with(&args.split_whitespace().collect::<Vec<_>>(), Some(&config));
 }
 
+#[cfg(unix)]
+#[when(expr = "I run lysis with {string} under the umask {word}")]
+fn run_lysis_umask(world: &mut CliWorld, args: String, umask: String) {
+    let dir = world.dir();
+    let home = world.home();
+    fs::create_dir_all(&home).expect("home");
+    let line = format!("umask {umask} && exec \"$0\" \"$@\"");
+    let out = Command::new("sh")
+        .arg("-c")
+        .arg(line)
+        .arg(env!("CARGO_BIN_EXE_lysis"))
+        .args(args.split_whitespace())
+        .current_dir(&dir)
+        .env("HOME", &home)
+        .env_remove("LYSIS_CONFIG")
+        .env_remove("LYSIS_HOME")
+        .output()
+        .expect("failed to start lysis");
+    world.output = Some(out);
+}
+
 #[when("I run lysis with no arguments")]
 fn run_lysis_bare(world: &mut CliWorld) {
     world.run(&[]);
@@ -542,6 +563,7 @@ fn craft(
     })
     .expect("content");
     w.add_file(FileEntry {
+        meta: None,
         path: path.into(),
         content: key,
         modified: None,
@@ -801,6 +823,233 @@ fn preflate_installed(world: &mut CliWorld) {
 fn holds_crafted(world: &mut CliWorld, name: String) {
     let got = fs::read(world.dir().join(&name)).expect("read");
     assert_eq!(got, world.crafted);
+}
+
+// Times, owners and modes.
+
+/// The time `iso` names, such as "2025-06-01T12:00:00.5Z".
+fn at(iso: &str) -> std::time::SystemTime {
+    use der::Decode;
+    let text: Vec<u8> = iso.bytes().filter(|b| !b"-:T".contains(b)).collect();
+    let mut der = vec![0x18, u8::try_from(text.len()).expect("short")];
+    der.extend(&text);
+    lysis::format::Time::from_der(&der)
+        .expect("time")
+        .to_system_time()
+}
+
+#[cfg(unix)]
+fn timestamp(t: std::time::SystemTime) -> rustix::fs::Timespec {
+    let d = t.duration_since(std::time::UNIX_EPOCH).expect("after 1970");
+    rustix::fs::Timespec {
+        tv_sec: i64::try_from(d.as_secs()).expect("fits"),
+        tv_nsec: d.subsec_nanos().into(),
+    }
+}
+
+/// Set the times of `path`, or of the link itself with `link`.
+#[cfg(unix)]
+fn touch(path: &Path, modified: &str, accessed: &str, link: bool) {
+    let times = rustix::fs::Timestamps {
+        last_access: timestamp(at(accessed)),
+        last_modification: timestamp(at(modified)),
+    };
+    let flags = if link {
+        rustix::fs::AtFlags::SYMLINK_NOFOLLOW
+    } else {
+        rustix::fs::AtFlags::empty()
+    };
+    rustix::fs::utimensat(rustix::fs::CWD, path, &times, flags).expect("set times");
+}
+
+#[cfg(unix)]
+#[given(expr = "{string} was modified at {string} and accessed at {string}")]
+fn was_touched(world: &mut CliWorld, path: String, modified: String, accessed: String) {
+    touch(&world.dir().join(path), &modified, &accessed, false);
+}
+
+#[cfg(unix)]
+#[given(expr = "the link {string} was modified at {string}")]
+fn link_touched(world: &mut CliWorld, path: String, modified: String) {
+    touch(&world.dir().join(path), &modified, &modified, true);
+}
+
+#[cfg(unix)]
+#[given(expr = "{string} was accessed in 1969")]
+fn accessed_1969(world: &mut CliWorld, path: String) {
+    let p = world.dir().join(path);
+    let modified = fs::metadata(&p).expect("there").modified().expect("time");
+    let times = rustix::fs::Timestamps {
+        last_access: rustix::fs::Timespec {
+            tv_sec: -86_400,
+            tv_nsec: 0,
+        },
+        last_modification: timestamp(modified),
+    };
+    rustix::fs::utimensat(rustix::fs::CWD, &p, &times, rustix::fs::AtFlags::empty())
+        .expect("set times");
+}
+
+#[cfg(unix)]
+#[given(regex = r#"^"([^"]+)" has the mode 0o([0-7]+)$"#)]
+fn has_mode_given(world: &mut CliWorld, path: String, mode: String) {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = u32::from_str_radix(&mode, 8).expect("octal");
+    fs::set_permissions(world.dir().join(path), fs::Permissions::from_mode(mode)).expect("chmod");
+}
+
+#[cfg(unix)]
+#[then(regex = r#"^"([^"]+)" has the mode 0o([0-7]+)$"#)]
+fn has_mode(world: &mut CliWorld, path: String, mode: String) {
+    use std::os::unix::fs::PermissionsExt;
+    let want = u32::from_str_radix(&mode, 8).expect("octal");
+    let got = fs::metadata(world.dir().join(&path))
+        .expect("there")
+        .permissions()
+        .mode()
+        & 0o7777;
+    assert_eq!(got, want, "{path}: {got:o}, not {want:o}");
+}
+
+#[then(expr = "{string} was modified at {string}")]
+fn was_modified(world: &mut CliWorld, path: String, iso: String) {
+    let meta = fs::metadata(world.dir().join(&path)).expect("there");
+    assert_eq!(meta.modified().expect("time"), at(&iso), "{path}");
+}
+
+#[then(expr = "{string} was not modified at {string}")]
+fn was_not_modified(world: &mut CliWorld, path: String, iso: String) {
+    let meta = fs::metadata(world.dir().join(&path)).expect("there");
+    assert_ne!(meta.modified().expect("time"), at(&iso), "{path}");
+}
+
+#[then(expr = "{string} was accessed at {string}")]
+fn was_accessed(world: &mut CliWorld, path: String, iso: String) {
+    let meta = fs::metadata(world.dir().join(&path)).expect("there");
+    assert_eq!(meta.accessed().expect("time"), at(&iso), "{path}");
+}
+
+#[then(expr = "the link {string} was modified at {string}")]
+fn link_was_modified(world: &mut CliWorld, path: String, iso: String) {
+    let meta = fs::symlink_metadata(world.dir().join(&path)).expect("there");
+    assert!(meta.file_type().is_symlink(), "{path} isn't a link");
+    assert_eq!(meta.modified().expect("time"), at(&iso), "{path}");
+}
+
+/// The uid and gid of the user running the tests: the owner of a file it
+/// makes.
+#[cfg(unix)]
+fn current_user(world: &mut CliWorld) -> (u32, u32) {
+    use std::os::unix::fs::MetadataExt;
+    let probe = world.dir().join(".owner-probe");
+    fs::write(&probe, b"").expect("probe");
+    let meta = fs::metadata(&probe).expect("probe");
+    fs::remove_file(&probe).expect("probe");
+    (meta.uid(), meta.gid())
+}
+
+/// The metadata `archive` lists for the file `path`.
+fn archive_meta(world: &mut CliWorld, archive: &str, path: &str) -> lysis::format::FileEntry {
+    let bytes = fs::read(world.dir().join(archive)).expect("archive");
+    let r = ContainerReader::open(Cursor::new(bytes)).expect("open");
+    r.manifest()
+        .files
+        .iter()
+        .find(|f| f.path == path)
+        .unwrap_or_else(|| panic!("{path} isn't listed"))
+        .clone()
+}
+
+#[then(expr = "the archive {string} lists {string} with no times")]
+fn archive_no_times(world: &mut CliWorld, archive: String, path: String) {
+    let f = archive_meta(world, &archive, &path);
+    assert_eq!(f.modified, None);
+    let m = f.meta.unwrap_or_default();
+    assert_eq!((m.accessed, m.created, m.changed), (None, None, None));
+}
+
+#[then(expr = "the archive {string} lists {string} with an owner")]
+fn archive_has_owner(world: &mut CliWorld, archive: String, path: String) {
+    let m = archive_meta(world, &archive, &path).meta.expect("metadata");
+    assert!(m.owner.is_some() && m.group.is_some(), "{m:?}");
+}
+
+#[cfg(unix)]
+#[then(expr = "the archive {string} lists {string} owned by the current user")]
+fn archive_owned_by_me(world: &mut CliWorld, archive: String, path: String) {
+    let (uid, gid) = current_user(world);
+    let m = archive_meta(world, &archive, &path).meta.expect("metadata");
+    assert_eq!(m.owner.and_then(|p| p.id), Some(u64::from(uid)));
+    assert_eq!(m.group.and_then(|p| p.id), Some(u64::from(gid)));
+}
+
+#[cfg(unix)]
+#[given(
+    expr = "an archive {string} holding {string} owned by the current user's id with the name {string}"
+)]
+fn archive_owned_by_name(world: &mut CliWorld, archive: String, path: String, name: String) {
+    let (uid, gid) = current_user(world);
+    let meta = lysis::archive::FileMeta {
+        owner: Some(lysis::format::Principal {
+            id: Some(uid.into()),
+            name: Some(name),
+        }),
+        group: Some(lysis::format::Principal {
+            id: Some(gid.into()),
+            name: None,
+        }),
+        ..lysis::archive::FileMeta::default()
+    };
+    let mut w = lysis::archive::ArchiveWriter::create(
+        Cursor::new(Vec::new()),
+        lysis::archive::Options::default(),
+    )
+    .expect("create");
+    w.add_reader(&path, &mut &b"crafted"[..], meta)
+        .expect("add");
+    let (cur, _) = w.finish().expect("finish");
+    fs::write(world.dir().join(archive), cur.into_inner()).expect("write");
+}
+
+#[cfg(unix)]
+#[given(
+    regex = r#"^an archive "([^"]+)" holding "([^"]+)" with the mode 0o([0-7]+), owned by someone else$"#
+)]
+fn archive_someone_elses(world: &mut CliWorld, archive: String, path: String, mode: String) {
+    let (uid, gid) = current_user(world);
+    let other = |id: u32| lysis::format::Principal {
+        // An id that isn't the current user's.
+        id: Some(u64::from(if id == 4_242_424_u32 {
+            4_242_425_u32
+        } else {
+            4_242_424_u32
+        })),
+        name: None,
+    };
+    let meta = lysis::archive::FileMeta {
+        mode: Some(u32::from_str_radix(&mode, 8).expect("octal")),
+        owner: Some(other(uid)),
+        group: Some(other(gid)),
+        ..lysis::archive::FileMeta::default()
+    };
+    let mut w = lysis::archive::ArchiveWriter::create(
+        Cursor::new(Vec::new()),
+        lysis::archive::Options::default(),
+    )
+    .expect("create");
+    w.add_reader(&path, &mut &b"crafted"[..], meta)
+        .expect("add");
+    let (cur, _) = w.finish().expect("finish");
+    fs::write(world.dir().join(archive), cur.into_inner()).expect("write");
+}
+
+#[cfg(unix)]
+#[then(expr = "{string} is owned by the current user")]
+fn owned_by_me(world: &mut CliWorld, path: String) {
+    use std::os::unix::fs::MetadataExt;
+    let (uid, gid) = current_user(world);
+    let meta = fs::metadata(world.dir().join(&path)).expect("there");
+    assert_eq!((meta.uid(), meta.gid()), (uid, gid), "{path}");
 }
 
 #[tokio::main]

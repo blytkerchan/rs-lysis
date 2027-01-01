@@ -38,6 +38,10 @@ getrandom = "0.4.4"
 # Extract walks folders relative to open handles, never through a link.
 rustix = { workspace = true, features = ["fs"] }
 
+[target.'cfg(windows)'.dependencies]
+# Extract sets Windows' file attributes through the Win32 API.
+lysis-winacl.workspace = true
+
 [dev-dependencies]
 serde_json.workspace = true
 proptest.workspace = true
