@@ -43,6 +43,46 @@ pub struct Restore {
     /// runs the extract. It also gives a file the archive records no mode
     /// for its bits, 0o666 without these.
     pub umask: u32,
+    /// Which extended attributes come back: `--xattrs`.
+    pub xattrs: Xattrs,
+}
+
+/// Which extended attributes extract sets back: `--xattrs`.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum Xattrs {
+    /// None.
+    None,
+    /// The `user.` namespace only: the default.
+    User,
+    /// Every one, `security.`, `trusted.` and `system.` too, which hold
+    /// ACLs, SELinux labels and file capabilities. A file capability comes
+    /// back only as the set-id bits do.
+    All,
+}
+
+impl Xattrs {
+    /// The setting's name in the config file.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::User => "user",
+            Self::All => "all",
+        }
+    }
+}
+
+impl std::str::FromStr for Xattrs {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, String> {
+        match s.trim() {
+            "none" => Ok(Self::None),
+            "user" => Ok(Self::User),
+            "all" => Ok(Self::All),
+            _ => Err(format!("{s:?} isn't user, all or none")),
+        }
+    }
 }
 
 impl Default for Restore {
@@ -55,6 +95,7 @@ impl Default for Restore {
             win_attributes: true,
             same_permissions: false,
             umask: 0o022,
+            xattrs: Xattrs::User,
         }
     }
 }
@@ -171,6 +212,15 @@ pub(crate) struct Wanted {
     pub created: Option<SystemTime>,
     #[cfg_attr(not(windows), allow(dead_code))]
     pub win_attributes: Option<u32>,
+    /// The extended attributes to set, in order.
+    pub xattrs: Vec<(String, Vec<u8>)>,
+    /// Whether a file capability among them comes back at all: only with
+    /// the set-id bits, and then only for an entry owned by its recorded
+    /// owner.
+    pub capability_allowed: bool,
+    /// The security descriptor to apply, on Windows with `--same-owner`.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub win_security: Option<Vec<u8>>,
 }
 
 /// What went unset across a run, for one note each.
@@ -182,6 +232,11 @@ pub(crate) struct Tally {
     owners_unset: usize,
     first_error: Option<String>,
     setid_dropped: usize,
+    /// Extended attributes the system refused, and the first reason.
+    xattrs_unset: usize,
+    first_xattr_error: Option<String>,
+    /// File capabilities left off, as set-id bits are.
+    capabilities_dropped: usize,
 }
 
 impl Tally {
@@ -219,11 +274,33 @@ impl Tally {
                 "the set-id bits of {n} {entries} were left off, as {its} owner or group isn't the recorded one"
             )
         });
+        let xattrs = self.first_xattr_error.as_ref().map(|why| {
+            let n = self.xattrs_unset;
+            let what = if n == 1 {
+                "1 extended attribute".to_owned()
+            } else {
+                format!("{n} extended attributes")
+            };
+            format!("{what} couldn't be set: {why}")
+        });
+        let caps = (self.capabilities_dropped > 0).then(|| {
+            let n = self.capabilities_dropped;
+            let what = if n == 1 {
+                "1 file capability was".to_owned()
+            } else {
+                format!("{n} file capabilities were")
+            };
+            format!(
+                "{what} left off: a capability comes back only with --preserve-setid, for an entry owned by its recorded owner"
+            )
+        });
         [
             names(self.unknown_owners.len(), "owner"),
             names(self.unknown_groups.len(), "group"),
             unset,
             dropped,
+            xattrs,
+            caps,
         ]
         .into_iter()
         .flatten()
@@ -266,6 +343,22 @@ pub(crate) fn wanted(
             .win_attributes
             .filter(|_| restore.win_attributes)
             .map(|a| a & crate::files::WIN_ATTRIBUTES),
+        xattrs: meta
+            .xattrs
+            .iter()
+            .flatten()
+            .filter(|x| match restore.xattrs {
+                Xattrs::None => false,
+                Xattrs::User => crate::xattrs::is_user(&x.name),
+                Xattrs::All => true,
+            })
+            .map(|x| (x.name.clone(), x.value.as_bytes().to_vec()))
+            .collect(),
+        capability_allowed: restore.setid,
+        win_security: meta
+            .win_security
+            .filter(|_| restore.owner.is_some())
+            .map(|sd| sd.as_bytes().to_vec()),
     }
 }
 
@@ -337,12 +430,51 @@ pub(crate) fn apply(file: &fs::File, want: &Wanted, tally: &mut Tally) -> Result
         }
         set_mode(file, kept)?;
     }
+    set_xattrs(file, want, tally)?;
+    if let Some(sd) = &want.win_security
+        && let Err(e) = set_win_security(file, sd)
+    {
+        tally.unset(e.to_string());
+    }
     if let Some(times) = file_times(want) {
         file.set_times(times)?;
     }
     if let Some(a) = want.win_attributes {
         set_win_attributes(file, a)?;
     }
+    Ok(())
+}
+
+/// Set `want`'s extended attributes on `file`, each the system refuses
+/// counted in `tally`. A file capability is set only when allowed and the
+/// file is owned by its recorded owner, as a set-uid bit is kept.
+fn set_xattrs(file: &fs::File, want: &Wanted, tally: &mut Tally) -> Result<()> {
+    if want.xattrs.is_empty() {
+        return Ok(());
+    }
+    let owned = matches!(want.setid_for.0, Some(uid) if uid == owner_of(file)?.0);
+    for (name, value) in &want.xattrs {
+        if name == crate::xattrs::CAPABILITY && !(want.capability_allowed && owned) {
+            tally.capabilities_dropped += 1;
+            continue;
+        }
+        if let Err(e) = crate::xattrs::set(file, name, value) {
+            tally.xattrs_unset += 1;
+            tally
+                .first_xattr_error
+                .get_or_insert_with(|| format!("{name}: {e}"));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn set_win_security(file: &fs::File, sd: &[u8]) -> std::io::Result<()> {
+    lysis_winacl::set_security(file, sd)
+}
+
+#[cfg(not(windows))]
+const fn set_win_security(_file: &fs::File, _sd: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 

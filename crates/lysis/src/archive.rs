@@ -166,6 +166,11 @@ pub struct FileMeta {
     pub group: Option<Principal>,
     /// Windows' file attributes that a program can set.
     pub win_attributes: Option<u32>,
+    /// Extended attributes, as names and values, in any order. A name
+    /// that isn't UTF-8 is left out when recorded.
+    pub xattrs: Vec<(Vec<u8>, Vec<u8>)>,
+    /// A Windows security descriptor, self-relative.
+    pub win_security: Option<Vec<u8>>,
 }
 
 /// The longest owner or group name recorded, in octets.
@@ -213,9 +218,79 @@ pub fn recorded(
             .win_attributes
             .map(|a| a & crate::files::WIN_ATTRIBUTES)
             .filter(|a| *a != 0),
+        xattrs: xattrs(path, &meta.xattrs, report),
+        win_security: win_security(path, meta.win_security.as_deref(), report),
     };
     let rest = (rest != EntryMetadata::default()).then_some(rest);
     Ok((modified, rest))
+}
+
+/// `list` as it can be recorded, sorted by name: an attribute a default
+/// reader would refuse (a bad name, a value past `max-xattr-size`) is left
+/// out and counted in `report`, and so is any past `max-xattrs`.
+fn xattrs(
+    path: &str,
+    list: &[(Vec<u8>, Vec<u8>)],
+    report: &mut Report,
+) -> Option<Vec<crate::format::ExtendedAttribute>> {
+    let max_size = limits::MAX_XATTR_SIZE.default;
+    let max_count = usize::try_from(limits::MAX_XATTRS.default).unwrap_or(usize::MAX);
+    let mut kept: Vec<crate::format::ExtendedAttribute> = Vec::new();
+    for (raw, value) in list {
+        let Ok(name) = std::str::from_utf8(raw) else {
+            let shown = String::from_utf8_lossy(raw);
+            report.left_out(format!(
+                "the extended attribute {shown:?} of {path:?}: its name isn't UTF-8"
+            ));
+            continue;
+        };
+        let why = crate::container::xattr_name_problem(name).or_else(|| {
+            (value.len() as u64 > max_size).then(|| format!("its value is past {max_size} octets"))
+        });
+        if let Some(why) = why {
+            report.left_out(format!(
+                "the extended attribute {name:?} of {path:?}: {why}"
+            ));
+            continue;
+        }
+        let Ok(value) = der::asn1::OctetString::new(value.clone()) else {
+            report.left_out(format!("the extended attribute {name:?} of {path:?}"));
+            continue;
+        };
+        kept.push(crate::format::ExtendedAttribute {
+            name: name.to_owned(),
+            value,
+        });
+    }
+    kept.sort_by(|a, b| a.name.as_bytes().cmp(b.name.as_bytes()));
+    kept.dedup_by(|a, b| a.name == b.name);
+    if kept.len() > max_count {
+        report.left_out(format!(
+            "{} extended attributes of {path:?}, past {max_count}",
+            kept.len() - max_count
+        ));
+        kept.truncate(max_count);
+    }
+    (!kept.is_empty()).then_some(kept)
+}
+
+/// `sd` as it can be recorded: one a reader would refuse, or past
+/// `max-xattr-size`, is left out and counted in `report`.
+fn win_security(
+    path: &str,
+    sd: Option<&[u8]>,
+    report: &mut Report,
+) -> Option<der::asn1::OctetString> {
+    let sd = sd?;
+    let max = limits::MAX_XATTR_SIZE.default;
+    let why = crate::winsd::problem(sd)
+        .map(str::to_owned)
+        .or_else(|| (sd.len() as u64 > max).then(|| format!("it is past {max} octets")));
+    if let Some(why) = why {
+        report.left_out(format!("the security descriptor of {path:?}: {why}"));
+        return None;
+    }
+    der::asn1::OctetString::new(sd.to_vec()).ok()
 }
 
 /// `p` as it can be recorded: a name a reader would refuse is left out
@@ -255,6 +330,10 @@ pub struct Record {
     pub mode: bool,
     /// Windows' read-only, hidden, system and archive attributes.
     pub win_attributes: bool,
+    /// Extended attributes, POSIX ACLs among them.
+    pub xattrs: bool,
+    /// Windows' security descriptor: owner, group and access list.
+    pub win_security: bool,
 }
 
 /// A way to reach one of [`Record`]'s settings.
@@ -268,18 +347,22 @@ impl Default for Record {
             names: true,
             mode: true,
             win_attributes: true,
+            xattrs: true,
+            win_security: true,
         }
     }
 }
 
 impl Record {
     /// Each setting's name, in order, with a way to reach it.
-    const NAMES: [(&'static str, RecordField); 5] = [
+    const NAMES: [(&'static str, RecordField); 7] = [
         ("times", |r| &mut r.times),
         ("owner", |r| &mut r.owner),
         ("names", |r| &mut r.names),
         ("mode", |r| &mut r.mode),
         ("win-attributes", |r| &mut r.win_attributes),
+        ("xattrs", |r| &mut r.xattrs),
+        ("win-security", |r| &mut r.win_security),
     ];
 
     /// The names of what is recorded, in order, as in the config file.
@@ -313,6 +396,8 @@ impl Record {
             owner: principal(meta.owner),
             group: principal(meta.group),
             win_attributes: meta.win_attributes.filter(|_| self.win_attributes),
+            xattrs: if self.xattrs { meta.xattrs } else { Vec::new() },
+            win_security: meta.win_security.filter(|_| self.win_security),
         }
     }
 }
@@ -329,13 +414,17 @@ impl std::str::FromStr for Record {
             names: false,
             mode: false,
             win_attributes: false,
+            xattrs: false,
+            win_security: false,
         };
         for word in s.split(',').map(str::trim).filter(|w| *w != "none") {
             let (_, field) = Self::NAMES
                 .iter()
                 .find(|(name, _)| *name == word)
                 .ok_or_else(|| {
-                    format!("{word:?} isn't times, owner, names, mode, win-attributes or none")
+                    format!(
+                        "{word:?} isn't times, owner, names, mode, win-attributes, xattrs, win-security or none"
+                    )
                 })?;
             *field(&mut r) = true;
         }

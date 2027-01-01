@@ -856,7 +856,8 @@ fn store_copies(
         });
         match opened {
             Ok((file, meta)) if meta.is_file() => {
-                add(&c.at, &mut file.take(meta.len()), files::meta_of(&meta))
+                let recorded = files::meta_of_open(&file, &meta);
+                add(&c.at, &mut file.take(meta.len()), recorded)
                     .map_err(|e| failed(format!("{}: {e}", c.source.display())))?;
                 writeln!(
                     err,

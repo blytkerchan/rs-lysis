@@ -7,7 +7,8 @@
 //! list needs the Win32 security API, and setting attributes the file
 //! information calls, and the safe wrappers on
 //! crates.io have had no release since 2021. Every `unsafe` block says why
-//! it is sound. On other systems the crate is empty.
+//! it is sound. On other systems the crate is empty. It also reads and sets
+//! the security descriptor extract records and applies (step 9f).
 
 #![cfg(windows)]
 #![deny(unsafe_op_in_unsafe_fn, clippy::undocumented_unsafe_blocks)]
@@ -25,9 +26,10 @@ use windows_sys::Win32::Security::Authorization::{
 };
 use windows_sys::Win32::Security::{
     ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION, AclSizeInformation,
-    DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetAclInformation, GetTokenInformation,
-    INHERIT_ONLY_ACE, IsWellKnownSid, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
-    TOKEN_QUERY, TOKEN_USER, TokenUser, WinBuiltinAdministratorsSid, WinLocalSystemSid,
+    DACL_SECURITY_INFORMATION, EqualSid, GROUP_SECURITY_INFORMATION, GetAce, GetAclInformation,
+    GetSecurityDescriptorLength, GetTokenInformation, INHERIT_ONLY_ACE, IsWellKnownSid,
+    OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, TOKEN_QUERY, TOKEN_USER, TokenUser,
+    WinBuiltinAdministratorsSid, WinLocalSystemSid,
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
@@ -70,7 +72,7 @@ impl Drop for Local {
 struct Token(HANDLE);
 impl Drop for Token {
     fn drop(&mut self) {
-        // SAFETY: a handle from OpenProcessToken.
+        // SAFETY: a handle from OpenProcessToken or ReOpenFile, closed once.
         unsafe { CloseHandle(self.0) };
     }
 }
@@ -379,9 +381,182 @@ pub fn set_attributes(file: &File, mask: u32, attributes: u32) -> std::io::Resul
     Ok(())
 }
 
+/// What of a security descriptor lysis records and sets back.
+const RECORDED: u32 =
+    OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
+
+/// The self-relative security descriptor (owner, group and access list)
+/// of the file or folder at `path`.
+///
+/// # Errors
+/// The system's error when it can't be read.
+pub fn security_descriptor_at(path: &Path) -> std::io::Result<Vec<u8>> {
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
+    // SAFETY: a NUL-terminated path and a valid out pointer; the parts
+    // aren't asked for, so their out pointers may be null.
+    let rc = unsafe {
+        GetNamedSecurityInfoW(
+            wide.as_ptr(),
+            SE_FILE_OBJECT,
+            RECORDED,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &raw mut sd,
+        )
+    };
+    copied(rc, sd)
+}
+
+/// The self-relative security descriptor (owner, group and access list)
+/// of the open `file`, which must be open with read access to it.
+///
+/// # Errors
+/// The system's error when it can't be read.
+pub fn security_descriptor_of(file: &File) -> std::io::Result<Vec<u8>> {
+    let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
+    // SAFETY: the handle `file` owns and a valid out pointer.
+    let rc = unsafe {
+        GetSecurityInfo(
+            file.as_raw_handle(),
+            SE_FILE_OBJECT,
+            RECORDED,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &raw mut sd,
+        )
+    };
+    copied(rc, sd)
+}
+
+/// The octets of the self-relative descriptor `sd` that a `Get...Info`
+/// call gave with `rc`, freed after.
+fn copied(rc: u32, sd: PSECURITY_DESCRIPTOR) -> std::io::Result<Vec<u8>> {
+    if rc != ERROR_SUCCESS {
+        return Err(std::io::Error::from_raw_os_error(rc.cast_signed()));
+    }
+    let owned = Local(sd);
+    // SAFETY: a valid self-relative descriptor from the call.
+    let len = unsafe { GetSecurityDescriptorLength(owned.0) } as usize;
+    // SAFETY: the descriptor is `len` bytes long and lives until `owned`
+    // drops, after the copy.
+    Ok(unsafe { std::slice::from_raw_parts(owned.0.cast::<u8>(), len) }.to_vec())
+}
+
+/// Set the owner, group and access list of the open `file` from the
+/// self-relative descriptor `sd`, the access list protected from
+/// inheritance or not as `sd` says. The file is opened again for the
+/// rights this needs.
+///
+/// # Errors
+/// `InvalidData` when Windows finds `sd` malformed, and the system's error
+/// when it can't be set, such as an owner this user may not give.
+pub fn set_security(file: &File, sd: &[u8]) -> std::io::Result<()> {
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Security::Authorization::SetSecurityInfo;
+    use windows_sys::Win32::Security::{
+        GetSecurityDescriptorControl, GetSecurityDescriptorDacl, GetSecurityDescriptorGroup,
+        GetSecurityDescriptorOwner, IsValidSecurityDescriptor, PROTECTED_DACL_SECURITY_INFORMATION,
+        SE_DACL_PROTECTED, UNPROTECTED_DACL_SECURITY_INFORMATION,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        READ_CONTROL, ReOpenFile, WRITE_DAC, WRITE_OWNER,
+    };
+    // A u64 buffer, so the descriptor at its start is aligned.
+    let mut buf = vec![0u64; sd.len().div_ceil(8)];
+    // SAFETY: the buffer holds at least `sd.len()` bytes and doesn't
+    // overlap `sd`.
+    unsafe { ptr::copy_nonoverlapping(sd.as_ptr(), buf.as_mut_ptr().cast::<u8>(), sd.len()) };
+    let psd: PSECURITY_DESCRIPTOR = buf.as_mut_ptr().cast();
+    // SAFETY: `psd` points to `sd.len()` readable bytes that live as long
+    // as `buf`; Windows reads the descriptor only within them once it is
+    // valid.
+    if unsafe { IsValidSecurityDescriptor(psd) } == 0
+        // SAFETY: as above.
+        || unsafe { GetSecurityDescriptorLength(psd) } as usize > sd.len()
+    {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
+    let mut owner: PSID = ptr::null_mut();
+    let mut group: PSID = ptr::null_mut();
+    let mut dacl: *mut ACL = ptr::null_mut();
+    let mut control = 0u16;
+    let (mut revision, mut present, mut defaulted) = (0u32, 0, 0);
+    // SAFETY: a valid descriptor and valid out pointers; the parts point
+    // into `buf`, which outlives their use below.
+    let read = unsafe {
+        GetSecurityDescriptorOwner(psd, &raw mut owner, &raw mut defaulted) != 0
+            && GetSecurityDescriptorGroup(psd, &raw mut group, &raw mut defaulted) != 0
+            && GetSecurityDescriptorDacl(psd, &raw mut present, &raw mut dacl, &raw mut defaulted)
+                != 0
+            && GetSecurityDescriptorControl(psd, &raw mut control, &raw mut revision) != 0
+    };
+    if !read {
+        return Err(std::io::Error::last_os_error());
+    }
+    let inheritance = if control & SE_DACL_PROTECTED != 0 {
+        PROTECTED_DACL_SECURITY_INFORMATION
+    } else {
+        UNPROTECTED_DACL_SECURITY_INFORMATION
+    };
+    // SAFETY: the handle `file` owns; the new handle is closed below.
+    let h = unsafe {
+        ReOpenFile(
+            file.as_raw_handle(),
+            WRITE_DAC | WRITE_OWNER | READ_CONTROL,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            FILE_FLAG_BACKUP_SEMANTICS,
+        )
+    };
+    if h == INVALID_HANDLE_VALUE {
+        return Err(std::io::Error::last_os_error());
+    }
+    let reopened = Token(h);
+    // SAFETY: an open handle with the rights asked for, and parts that
+    // point into `buf`, which is still alive.
+    let rc = unsafe {
+        SetSecurityInfo(
+            reopened.0,
+            SE_FILE_OBJECT,
+            RECORDED | inheritance,
+            owner,
+            group,
+            dacl,
+            ptr::null(),
+        )
+    };
+    if rc != ERROR_SUCCESS {
+        return Err(std::io::Error::from_raw_os_error(rc.cast_signed()));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_descriptor_read_is_set_back_on_another_file() {
+        let d = tempfile::tempdir().expect("dir");
+        let a = d.path().join("a.txt");
+        let b = d.path().join("b.txt");
+        std::fs::write(&a, "a").expect("a");
+        std::fs::write(&b, "b").expect("b");
+        let sd = security_descriptor_at(&a).expect("read by path");
+        let file = File::open(&a).expect("open");
+        assert_eq!(security_descriptor_of(&file).expect("read by handle"), sd);
+        let target = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&b)
+            .expect("open b");
+        set_security(&target, &sd).expect("set");
+        assert!(set_security(&target, &[1, 2, 3]).is_err());
+    }
 
     #[test]
     fn attributes_are_set_and_cleared() {

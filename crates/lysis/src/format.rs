@@ -502,6 +502,24 @@ pub struct EntryMetadata {
     /// hidden (0x2), system (0x4) and archive (0x20).
     #[asn1(context_specific = "5", optional = "true")]
     pub win_attributes: Option<u32>,
+    /// Extended attributes, sorted by name and unique. POSIX ACLs travel as
+    /// theirs (`system.posix_acl_access`, `system.posix_acl_default`).
+    #[asn1(context_specific = "6", optional = "true")]
+    pub xattrs: Option<Vec<ExtendedAttribute>>,
+    /// A Windows security descriptor, self-relative: owner, group and
+    /// access list.
+    #[asn1(context_specific = "7", optional = "true")]
+    pub win_security: Option<OctetString>,
+}
+
+/// One extended attribute: its name, with its namespace (such as
+/// `user.mime_type`), and its value.
+#[derive(Clone, Debug, Eq, PartialEq, Sequence)]
+pub struct ExtendedAttribute {
+    /// 1 to 255 octets, no NUL.
+    pub name: String,
+    /// Its value, up to `max-xattr-size` octets.
+    pub value: OctetString,
 }
 
 /// A user or a group: its numeric id, its name, or both.
@@ -946,6 +964,11 @@ mod tests {
                         name: None,
                     }),
                     win_attributes: Some(0x22),
+                    xattrs: Some(vec![ExtendedAttribute {
+                        name: "user.mime_type".into(),
+                        value: OctetString::new(b"text/plain".to_vec()).expect("octets"),
+                    }]),
+                    win_security: Some(OctetString::new(vec![1, 0, 0, 0x80]).expect("octets")),
                 }),
             }],
             transforms_used: Some(vec![TransformUse {

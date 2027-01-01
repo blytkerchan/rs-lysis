@@ -158,6 +158,7 @@ fn walk(
             .and_then(Iterator::collect::<std::io::Result<_>>)
             .map_err(|e| at(path, &e))?;
         children.sort_by_key(fs::DirEntry::file_name);
+        let own = meta_at(path, meta);
         for child in children {
             let child_path = child.path();
             let Some(child_name) = child.file_name().to_str().map(str::to_owned) else {
@@ -172,7 +173,7 @@ fn walk(
                 format!("{name}/{child_name}")
             };
             let child_meta = fs::symlink_metadata(&child_path).map_err(|e| at(&child_path, &e))?;
-            walk(&child_path, full, &child_meta, Some(meta_of(meta)), found)?;
+            walk(&child_path, full, &child_meta, Some(own.clone()), found)?;
         }
         // Nothing went in under it: an empty folder, kept as one.
         if found.files.len() + found.folders.len() + found.links.len() == before && !name.is_empty()
@@ -180,7 +181,7 @@ fn walk(
             match check_path(&name) {
                 Ok(()) => found.folders.push(SourceFolder {
                     archive_path: name,
-                    meta: meta_of(meta),
+                    meta: own,
                 }),
                 Err(e) => found.skipped.push((path.to_owned(), e.to_string())),
             }
@@ -198,7 +199,7 @@ fn walk(
                 archive_path: name,
                 path: path.to_owned(),
                 target,
-                meta: meta_of(meta),
+                meta: meta_at(path, meta),
                 folder,
             }),
             None => found.skipped.push((
@@ -222,7 +223,7 @@ fn walk(
     found.files.push(SourceFile {
         archive_path: name,
         path: path.to_owned(),
-        meta: meta_of(meta),
+        meta: meta_at(path, meta),
     });
     Ok(())
 }
@@ -242,6 +243,32 @@ fn link_text(target: &Path) -> Option<String> {
     target.to_str().map(|t| t.replace('\\', "/"))
 }
 
+/// What is recorded for the file, folder or link at `path`, which `meta`
+/// describes, never following a link: [`meta_of`] and its extended
+/// attributes, or on Windows its security descriptor.
+#[must_use]
+pub fn meta_at(path: &Path, meta: &fs::Metadata) -> FileMeta {
+    let (xattrs, win_security) = crate::xattrs::at(path, meta.file_type().is_symlink());
+    FileMeta {
+        xattrs,
+        win_security,
+        ..meta_of(meta)
+    }
+}
+
+/// What is recorded for the open file `file`, which `meta` describes:
+/// [`meta_of`] and its extended attributes, or on Windows its security
+/// descriptor.
+#[must_use]
+pub fn meta_of_open(file: &fs::File, meta: &fs::Metadata) -> FileMeta {
+    let (xattrs, win_security) = crate::xattrs::of(file);
+    FileMeta {
+        xattrs,
+        win_security,
+        ..meta_of(meta)
+    }
+}
+
 /// What is recorded for what `meta` describes, where the system has it:
 /// its times, its mode, its owner and group with their names, and
 /// Windows' attributes.
@@ -257,6 +284,8 @@ pub fn meta_of(meta: &fs::Metadata) -> FileMeta {
         owner,
         group,
         win_attributes: win_attributes_of(meta),
+        xattrs: Vec::new(),
+        win_security: None,
     }
 }
 
