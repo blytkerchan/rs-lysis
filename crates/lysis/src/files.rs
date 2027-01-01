@@ -1817,6 +1817,8 @@ mod tests {
         let report = reader(bytes)
             .extract_to(kept.path(), &setid)
             .expect("extract");
+        #[cfg(not(unix))]
+        drop(report);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

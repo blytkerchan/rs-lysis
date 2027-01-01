@@ -533,7 +533,7 @@ mod tests {
             .write(true)
             .open(&path)
             .expect("open");
-        let when = std::time::UNIX_EPOCH + std::time::Duration::new(1_700_000_000, 5);
+        let when = std::time::UNIX_EPOCH + std::time::Duration::new(1_700_000_000, 500);
         let want = Wanted {
             accessed: Some(when),
             win_attributes: Some(0x20),

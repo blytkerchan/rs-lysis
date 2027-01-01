@@ -7,7 +7,7 @@ Feature: Times, owners and modes
   mode, and metadata with its access, creation and change times, its owner
   and group (each an id and, when known, a name) and its Windows
   attributes. Every time is a GeneralizedTime with a fraction of a second,
-  down to the nanosecond, with no trailing zeros. record-metadata says
+  down to the nanosecond (Windows keeps 100 ns), with no trailing zeros. record-metadata says
   which of times, owner, names, mode and win-attributes are kept.
 
   Scenario: An entry's times and owners are kept to the nanosecond
@@ -15,7 +15,7 @@ Feature: Times, owners and modes
     When I add the file "a.txt" with times, owners and a mode
     And I add the link "l" to "a.txt" with times and owners
     And I finish the new archive
-    Then the archive lists "a.txt" modified at "2025-06-01T12:00:00.123456789Z"
+    Then the archive lists "a.txt" modified at "2025-06-01T12:00:00.1234567Z"
     And the archive lists "a.txt" accessed at "2025-06-02T08:30:00.5Z"
     And the archive lists "a.txt" owned by 1000 "ron" in the group 100 "users"
     And the archive lists "a.txt" with the mode 0o4755

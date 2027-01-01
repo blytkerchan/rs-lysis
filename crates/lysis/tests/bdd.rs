@@ -4281,11 +4281,11 @@ fn principal(id: u64, name: &str) -> lysis::format::Principal {
 /// Everything the writer can record, for "with times, owners and a mode".
 fn full_meta() -> FileMeta {
     FileMeta {
-        modified: Some(at("2025-06-01T12:00:00.123456789Z").to_system_time()),
+        modified: Some(at("2025-06-01T12:00:00.1234567Z").to_system_time()),
         mode: Some(0o4755),
         accessed: Some(at("2025-06-02T08:30:00.5Z").to_system_time()),
         created: Some(at("2020-01-01T00:00:00Z").to_system_time()),
-        changed: Some(at("2025-06-03T00:00:00.000000001Z").to_system_time()),
+        changed: Some(at("2025-06-03T00:00:00.0000001Z").to_system_time()),
         owner: Some(principal(1000, "ron")),
         group: Some(principal(100, "users")),
         win_attributes: None,

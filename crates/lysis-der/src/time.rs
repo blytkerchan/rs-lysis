@@ -164,11 +164,12 @@ mod tests {
             assert_eq!(&der[2..], text.as_bytes());
             assert_eq!(der[0], 0x18);
             assert_eq!(Time::from_der(&der).expect("decode"), t);
-            assert_eq!(
-                Time::from_system_time(t.to_system_time()).expect("system"),
-                t
-            );
+            assert_eq!(Time::from_unix_duration(t.to_unix_duration()), Ok(t));
         }
+        // Windows keeps a time to 100 ns, so a SystemTime round trip is
+        // checked at that grain.
+        let t = at(1_766_102_400, 123_456_700);
+        assert_eq!(Time::from_system_time(t.to_system_time()), Ok(t));
     }
 
     #[test]
