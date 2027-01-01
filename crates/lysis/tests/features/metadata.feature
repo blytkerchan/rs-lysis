@@ -53,14 +53,34 @@ Feature: Times, owners and modes
     When I add the file "a.txt" owned by 7 with a name of 257 letters and accessed in 1969
     And I finish the new archive
     Then the archive lists "a.txt" owned by 7, with no name and no access time
-    And the report says 2 times or names were left out, the first "the access time"
+    And the report says 2 metadata items were left out, the first "the access time"
 
   Scenario: An extended attribute past max-xattr-size is left out and counted
     Given a new archive with the default options
     When I add the file "a.txt" with an extended attribute of 65537 octets
     And I finish the new archive
     Then the archive lists "a.txt" with the extended attributes "user.small=s"
-    And the report says 1 times or names were left out, the first "user.big"
+    And the report says 1 metadata items were left out, the first "user.big"
+
+  Scenario: An extended attribute whose name has a control character is left out and counted
+    Given a new archive with the default options
+    When I add the file "a.txt" with the extended attributes "user.a", "user.b" and one whose name holds an escape
+    And I finish the new archive
+    Then the archive lists "a.txt" with the extended attributes "user.a=1 user.b=1"
+    And the report says 1 metadata items were left out, the first "a control character"
+
+  Scenario: Extended attributes past the writer's max-xattrs are left out and counted
+    Given a new archive that records at most 1 extended attribute per entry
+    When I add the file "a.txt" with the extended attributes "user.a", "user.b" and "user.c"
+    And I finish the new archive
+    Then the archive lists "a.txt" with the extended attributes "user.a=1"
+    And the report says 2 metadata items were left out, the first "past 1"
+
+  Scenario: Attributes that couldn't be read are counted
+    Given a new archive with the default options
+    When I add the file "a.txt" whose extended attributes couldn't be read
+    And I finish the new archive
+    Then the report says 1 metadata items were left out, the first "couldn't be read"
 
   Scenario: The reader holds extended attributes to its limits
     Given a new archive with the default options
@@ -98,6 +118,17 @@ Feature: Times, owners and modes
       | an extended attribute whose name holds a NUL | holds a NUL            |
       | a security descriptor cut short        | runs past its end            |
       | a security descriptor with an audit list | an audit list              |
+      | an extended attribute whose name holds an escape | a control character |
+      | a security descriptor with no owner    | has no owner                 |
+      | a security descriptor with no group    | has no group                 |
+      | a security descriptor with no access list | has no access list        |
+      | a security descriptor with a null access list | null access list      |
+
+  Scenario: A link's security descriptor is refused when opened
+    Given an archive holding the file "a.txt" and the link "l" to "a.txt"
+    When I append the file "b.txt" containing "b"
+    And the newest manifest also lists the link "m" to "a.txt", with a security descriptor
+    Then opening the archive fails, saying "a link has no security descriptor"
 
   Scenario: A link's metadata is checked when opened
     Given an archive holding the file "a.txt" and the link "l" to "a.txt"

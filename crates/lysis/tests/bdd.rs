@@ -4377,7 +4377,7 @@ fn lists_odd_meta(world: &mut LibWorld, path: String, id: u64) {
     assert_eq!(m.accessed, None);
 }
 
-#[then(expr = "the report says {int} times or names were left out, the first {string}")]
+#[then(expr = "the report says {int} metadata items were left out, the first {string}")]
 fn report_left_out(world: &mut LibWorld, n: usize, first: String) {
     let (count, why) = &world.report.as_ref().expect("report").left_out;
     assert_eq!(*count, n);
@@ -4558,6 +4558,67 @@ fn add_big_xattr(world: &mut LibWorld, path: String, n: usize) {
         .expect("add");
 }
 
+/// Add `path` with `meta` to the open writer.
+fn add_with_meta(world: &mut LibWorld, path: &str, meta: FileMeta) {
+    world
+        .archive_writer
+        .as_mut()
+        .expect("no archive open")
+        .add_reader(path, &mut &b"data"[..], meta)
+        .expect("add");
+}
+
+#[when(
+    expr = "I add the file {string} with the extended attributes {string}, {string} and one whose name holds an escape"
+)]
+fn add_escaped_xattr(world: &mut LibWorld, path: String, a: String, b: String) {
+    let xattrs = [a.as_str(), "user.\u{1b}[31m", b.as_str()]
+        .map(|n| (n.as_bytes().to_vec(), b"1".to_vec()))
+        .to_vec();
+    add_with_meta(
+        world,
+        &path,
+        FileMeta {
+            xattrs,
+            ..FileMeta::default()
+        },
+    );
+}
+
+#[when(
+    expr = "I add the file {string} with the extended attributes {string}, {string} and {string}"
+)]
+fn add_three_xattrs(world: &mut LibWorld, path: String, a: String, b: String, c: String) {
+    let xattrs = [a, b, c].map(|n| (n.into_bytes(), b"1".to_vec())).to_vec();
+    add_with_meta(
+        world,
+        &path,
+        FileMeta {
+            xattrs,
+            ..FileMeta::default()
+        },
+    );
+}
+
+#[when(expr = "I add the file {string} whose extended attributes couldn't be read")]
+fn add_unread_xattrs(world: &mut LibWorld, path: String) {
+    let meta = FileMeta {
+        unread: Some("Permission denied (os error 13)".into()),
+        ..FileMeta::default()
+    };
+    add_with_meta(world, &path, meta);
+}
+
+#[given(expr = "a new archive that records at most {int} extended attribute per entry")]
+fn new_max_xattrs(world: &mut LibWorld, n: u64) {
+    let opts = Options {
+        max_xattrs: n,
+        ..Options::default()
+    };
+    world.archive_writer =
+        Some(ArchiveWriter::create(Cursor::new(Vec::new()), opts).expect("create"));
+}
+
 #[then(expr = "opening the archive with {word} of {int} fails, saying {string}")]
 fn open_with_limit_fails(world: &mut LibWorld, limit: String, value: u64, want: String) {
     let mut limits = ReaderLimits::default();
@@ -4649,6 +4710,45 @@ fn crafted_meta(what: &str) -> (Option<u32>, Option<lysis::format::EntryMetadata
                 ..EntryMetadata::default()
             }),
         ),
+        "an extended attribute whose name holds an escape" => (
+            None,
+            Some(EntryMetadata {
+                xattrs: Some(vec![xattr("user.\u{1b}[2J", b"1")]),
+                ..EntryMetadata::default()
+            }),
+        ),
+        "a security descriptor" => (
+            None,
+            Some(EntryMetadata {
+                win_security: Some(octets(&SECURITY_DESCRIPTOR)),
+                ..EntryMetadata::default()
+            }),
+        ),
+        "a security descriptor with no owner"
+        | "a security descriptor with no group"
+        | "a security descriptor with no access list"
+        | "a security descriptor with a null access list" => {
+            let mut sd = SECURITY_DESCRIPTOR.to_vec();
+            match what {
+                // The owner's or group's offset, zeroed.
+                "a security descriptor with no owner" => sd[4..8].fill(0),
+                "a security descriptor with no group" => sd[8..12].fill(0),
+                // The access list's offset zeroed, and its present bit
+                // cleared or kept.
+                "a security descriptor with no access list" => {
+                    sd[16..20].fill(0);
+                    sd[2] &= !0x04;
+                }
+                _ => sd[16..20].fill(0),
+            }
+            (
+                None,
+                Some(EntryMetadata {
+                    win_security: Some(octets(&sd)),
+                    ..EntryMetadata::default()
+                }),
+            )
+        }
         "a security descriptor cut short" => (
             None,
             Some(EntryMetadata {

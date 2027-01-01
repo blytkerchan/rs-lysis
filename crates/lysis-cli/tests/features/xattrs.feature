@@ -5,10 +5,13 @@ Feature: Extended attributes on the command line
   So that tags, ACLs and labels come back, and no archive plants privileges
 
   Every extended attribute is recorded. Extract sets back the user.
-  namespace by default, every namespace with --xattrs all, and none with
-  --xattrs none. A file capability (security.capability) comes back only
-  with --xattrs all and --preserve-setid, for a file owned by its recorded
-  owner, as a set-uid bit does.
+  namespace by default, more with --xattrs all, and none with --xattrs
+  none. An access list (system.posix_acl_access and _default) comes back
+  only with the exact permission bits, as it sets them too. An attribute
+  that grants privileges (a file capability, trusted. and most of
+  security.) comes back only with --xattrs all and --preserve-setid, for a
+  file owned by its recorded owner, as a set-uid bit does. An overlay
+  file system's own attributes never come back.
 
   Background:
     Given a folder "in" holding "a.txt" with 20000 bytes of text and "sub/b.bin" with 3000 random bytes
@@ -46,8 +49,43 @@ Feature: Extended attributes on the command line
     Given an archive "crafted.lys" holding "x" with the file capability attribute
     When I run lysis with "extract --no-config --xattrs all crafted.lys -C restored"
     Then it succeeds
-    And the error output mentions "1 file capability was left off"
+    And the error output mentions "1 extended attribute that grants privileges was left off"
     And "restored/x" has no extended attribute "security.capability"
+
+  Scenario: An attribute that grants privileges is left off for a file owned by someone else
+    Given an archive "crafted.lys" holding "x" with the extended attributes "trusted.lysis=v", owned by someone else
+    When I run lysis with "extract --no-config --xattrs all --preserve-setid --no-same-owner crafted.lys -C restored"
+    Then it succeeds
+    And the error output mentions "1 extended attribute that grants privileges was left off"
+    And "restored/x" has no extended attribute "trusted.lysis"
+
+  Scenario: Attributes the system refuses are counted in one note
+    Given an archive "crafted.lys" holding "x" with the extended attributes "nowhere.a=1,nowhere.b=2", owned by me
+    When I run lysis with "extract --no-config --xattrs all --preserve-setid crafted.lys -C restored"
+    Then it succeeds
+    And the error output mentions "2 extended attributes couldn't be set"
+    And the error output mentions "nowhere.a"
+
+  Scenario: An overlay file system's attribute never comes back
+    Given an archive "crafted.lys" holding "x" with the extended attributes "user.overlay.opaque=y,trusted.overlay.opaque=y", owned by me
+    When I run lysis with "extract --no-config --xattrs all --preserve-setid crafted.lys -C restored"
+    Then it succeeds
+    And the error output mentions "2 overlay attributes were left off"
+    And "restored/x" has no extended attribute "user.overlay.opaque"
+
+  Scenario: An access list is left off without the exact permission bits
+    Given an archive "crafted.lys" holding "x" with an access list that lets anyone write, owned by me
+    When I run lysis with "extract --no-config --xattrs all --no-same-permissions crafted.lys -C restored"
+    Then it succeeds
+    And the error output mentions "1 access list was left off"
+    And others can't write "restored/x"
+
+  Scenario: An access list comes back with the exact permission bits
+    Given an archive "crafted.lys" holding "x" with an access list that lets anyone write, owned by me
+    When I run lysis with "extract --no-config --xattrs all --same-permissions crafted.lys -C restored"
+    Then it succeeds
+    And others can write "restored/x"
+
 
   Scenario: The xattrs setting shows in config
     Given a config file holding "xattrs: all\nrecord-metadata: [xattrs]"
