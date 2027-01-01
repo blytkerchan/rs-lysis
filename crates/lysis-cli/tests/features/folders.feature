@@ -55,3 +55,22 @@ Feature: Every folder's metadata on the command line
     And I run lysis with "remove --no-config out.lys in/sub/b.bin"
     And I run lysis with "list --no-config out.lys"
     Then the output doesn't mention "in/sub/"
+
+  Scenario: Removing the last file two folders down drops both folders, and says so
+    Given a folder "in" holding the empty folder "deep/er"
+    And a folder "in" holding "deep/er/x.txt" that starts with "x"
+    When I run lysis with "create --no-config -o out.lys in"
+    And I run lysis with "remove --no-config out.lys in/deep/er/x.txt"
+    Then it succeeds
+    And the output mentions "removed 3 paths"
+    When I run lysis with "list --no-config out.lys"
+    Then the output doesn't mention "in/deep/"
+    And the output mentions "in/sub/"
+
+  Scenario: A folder extracted under another name gets its own metadata, not the old name's
+    Given "in/sub" has the mode 0o750
+    When I run lysis with "create --no-config -o out.lys in"
+    And I run lysis with "extract --no-config --same-permissions out.lys in/sub --as in/sub=in/moved -C restored"
+    Then it succeeds
+    And "restored/in/moved" has the mode 0o750
+    And "restored/in/sub" doesn't exist

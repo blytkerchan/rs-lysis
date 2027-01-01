@@ -52,6 +52,15 @@ Feature: Extended attributes on the command line
     Then it succeeds
     And "restored/in/sub" has the extended attribute "user.note" set to "sub"
 
+  Scenario: A read-only folder gets its attributes back
+    Given "in/sub" has the extended attribute "user.note" set to "sub"
+    And "in/sub" has the mode 0o555
+    When I run lysis with "create --no-config -o out.lys in"
+    And I run lysis with "extract --no-config --same-permissions out.lys -C restored"
+    Then it succeeds
+    And "restored/in/sub" has the extended attribute "user.note" set to "sub"
+    And the error output doesn't mention "couldn't be set"
+
   Scenario: A file capability is left off without --preserve-setid
     Given an archive "crafted.lys" holding "x" with the file capability attribute
     When I run lysis with "extract --no-config --xattrs all crafted.lys -C restored"

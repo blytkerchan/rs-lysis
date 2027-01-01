@@ -54,6 +54,7 @@ Feature: Folders
     When I append the file "b.txt" containing "b"
     And the newest manifest also lists "e/c.txt" with the content of "b.txt"
     Then the archive lists the folder "e"
+    And the archive lists 3 files
 
   Scenario: A folder under a file is refused
     Given an archive holding the file "a.txt" and the empty folder "e"
