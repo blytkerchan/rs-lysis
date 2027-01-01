@@ -19,7 +19,8 @@ Feature: Extended attributes on the command line
   Scenario: A user attribute comes back by default
     Given "in/a.txt" has the extended attribute "user.mime_type" set to "text/plain"
     When I run lysis with "create --no-config -o out.lys in"
-    And I run lysis with "extract --no-config out.lys -C restored"
+    Then the archive "out.lys" lists "in/a.txt" with the extended attribute "user.mime_type"
+    When I run lysis with "extract --no-config out.lys -C restored"
     Then it succeeds
     And "restored/in/a.txt" has the extended attribute "user.mime_type" set to "text/plain"
 
@@ -33,9 +34,31 @@ Feature: Extended attributes on the command line
   Scenario: record-metadata can leave them out of the archive
     Given "in/a.txt" has the extended attribute "user.mime_type" set to "text/plain"
     When I run lysis with "create --no-config --record-metadata times,mode -o out.lys in"
-    And I run lysis with "extract --no-config out.lys -C restored"
+    Then it succeeds
+    And the archive "out.lys" lists "in/a.txt" with no extended attributes
+    When I run lysis with "extract --no-config out.lys -C restored"
     Then it succeeds
     And "restored/in/a.txt" has no extended attribute "user.mime_type"
+
+  Scenario: record-metadata in the config file leaves them out of the archive
+    Given "in/a.txt" has the extended attribute "user.mime_type" set to "text/plain"
+    And "in/sub" has the extended attribute "user.note" set to "folder"
+    And a config file holding "record-metadata: [times, mode]"
+    When I run lysis with "create -o out.lys in"
+    Then it succeeds
+    And the archive "out.lys" lists "in/a.txt" with no extended attributes
+    And the archive "out.lys" lists "in/sub" with no extended attributes
+    When I run lysis with "extract --no-config out.lys -C restored"
+    Then it succeeds
+    And "restored/in/a.txt" has no extended attribute "user.mime_type"
+    And "restored/in/sub" has no extended attribute "user.note"
+
+  Scenario: record-metadata on the command line wins over the config file
+    Given "in/a.txt" has the extended attribute "user.mime_type" set to "text/plain"
+    And a config file holding "record-metadata: [times, mode]"
+    When I run lysis with "create --record-metadata times,xattrs -o out.lys in"
+    Then it succeeds
+    And the archive "out.lys" lists "in/a.txt" with the extended attribute "user.mime_type"
 
   Scenario: An empty folder's attributes come back
     Given a folder "in" holding the empty folder "e"

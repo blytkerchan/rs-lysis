@@ -961,6 +961,56 @@ fn archive_meta(world: &mut CliWorld, archive: &str, path: &str) -> lysis::forma
         .clone()
 }
 
+/// The metadata `archive` lists for the file, folder or link `path`.
+fn entry_meta(world: &mut CliWorld, archive: &str, path: &str) -> lysis::format::EntryMetadata {
+    let bytes = fs::read(world.dir().join(archive)).expect("archive");
+    let r = ContainerReader::open(Cursor::new(bytes)).expect("open");
+    let m = r.manifest();
+    let file = m.files.iter().find(|f| f.path == path).map(|f| &f.meta);
+    let folder = || {
+        m.folders
+            .iter()
+            .flatten()
+            .find(|f| f.path == path)
+            .map(|f| &f.meta)
+    };
+    let link = || {
+        m.links
+            .iter()
+            .flatten()
+            .find(|l| l.path == path)
+            .map(|l| &l.meta)
+    };
+    file.or_else(folder)
+        .or_else(link)
+        .unwrap_or_else(|| panic!("{path} isn't listed"))
+        .clone()
+        .unwrap_or_default()
+}
+
+#[then(expr = "the archive {string} lists {string} with the extended attribute {string}")]
+fn archive_has_xattr(world: &mut CliWorld, archive: String, path: String, name: String) {
+    let m = entry_meta(world, &archive, &path);
+    let names: Vec<_> = m.xattrs.iter().flatten().map(|x| x.name.as_str()).collect();
+    assert!(names.contains(&name.as_str()), "{names:?}");
+}
+
+#[then(expr = "the archive {string} lists {string} with no extended attributes")]
+fn archive_no_xattrs(world: &mut CliWorld, archive: String, path: String) {
+    let m = entry_meta(world, &archive, &path);
+    assert_eq!(m.xattrs, None);
+}
+
+#[then(expr = "the archive {string} lists {string} with a security descriptor")]
+fn archive_has_security(world: &mut CliWorld, archive: String, path: String) {
+    assert!(entry_meta(world, &archive, &path).win_security.is_some());
+}
+
+#[then(expr = "the archive {string} lists {string} with no security descriptor")]
+fn archive_no_security(world: &mut CliWorld, archive: String, path: String) {
+    assert_eq!(entry_meta(world, &archive, &path).win_security, None);
+}
+
 #[then(expr = "the archive {string} lists {string} with no times")]
 fn archive_no_times(world: &mut CliWorld, archive: String, path: String) {
     let f = archive_meta(world, &archive, &path);
@@ -1199,6 +1249,7 @@ async fn main() {
             // Plugins run sandboxed, which Lysis offers on Linux and Windows.
             let sandbox = cfg!(any(target_os = "linux", windows));
             (cfg!(unix) || !has("unix"))
+                && (cfg!(windows) || !has("windows"))
                 && (cfg!(target_os = "linux") || !has("linux"))
                 && (dev || !has("dev-build"))
                 && (!dev || !has("release-build"))

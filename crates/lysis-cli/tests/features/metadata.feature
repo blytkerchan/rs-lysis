@@ -109,6 +109,14 @@ Feature: Times, owners and modes on the command line
     And the archive "out.lys" lists "in/a.txt" with no times
     And the archive "out.lys" lists "in/a.txt" with an owner
 
+  Scenario: record-metadata in the config file can leave the times out of the archive
+    Given "in/a.txt" was modified at "2001-01-01T00:00:00Z" and accessed at "2001-01-01T00:00:00Z"
+    And a config file holding "record-metadata: [mode, owner, names]"
+    When I run lysis with "create -o out.lys in"
+    Then it succeeds
+    And the archive "out.lys" lists "in/a.txt" with no times
+    And the archive "out.lys" lists "in/a.txt" with an owner
+
   Scenario: The owner is recorded with its id and name
     When I run lysis with "create --no-config -o out.lys in"
     Then it succeeds
