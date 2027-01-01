@@ -806,6 +806,70 @@ mod tests {
         assert_eq!(one.notes(), ["the owner of 1 entry couldn't be set: no"]);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn each_kind_of_attribute_follows_its_rule() {
+        use std::os::unix::fs::MetadataExt;
+        let d = tempfile::tempdir().expect("dir");
+        let p = d.path().join("f");
+        fs::write(&p, "x").expect("write");
+        let file = fs::OpenOptions::new().write(true).open(&p).expect("open");
+        let uid = file.metadata().expect("meta").uid();
+        let x = |names: &[&str]| -> Vec<(String, Vec<u8>)> {
+            names
+                .iter()
+                .map(|n| ((*n).to_owned(), b"v".to_vec()))
+                .collect()
+        };
+        let all = x(&[
+            "user.overlay.opaque",
+            "system.posix_acl_access",
+            "system.nfs4_acl",
+            "trusted.lysis",
+            "nowhere.x",
+        ]);
+        // Not exact, not allowed: everything but the user one is left off.
+        let mut t = Tally::default();
+        let loose = Wanted {
+            xattrs: all.clone(),
+            ..Wanted::default()
+        };
+        set_xattrs(&file, &loose, &mut t).expect("set");
+        assert_eq!(
+            (
+                t.overlay_dropped,
+                t.access_lists_dropped,
+                t.privileged_dropped
+            ),
+            (1, 2, 2)
+        );
+        // Allowed, but the file isn't owned by its recorded owner.
+        let mut t = Tally::default();
+        let someone_else = Wanted {
+            xattrs: x(&["trusted.lysis"]),
+            privileged_allowed: true,
+            exact_mode: true,
+            setid_for: (Some(uid.wrapping_add(1)), None),
+            ..Wanted::default()
+        };
+        set_xattrs(&file, &someone_else, &mut t).expect("set");
+        assert_eq!(t.privileged_dropped, 1);
+        // Allowed and owned: set, and what the system refuses counted.
+        let mut t = Tally::default();
+        let owned = Wanted {
+            xattrs: x(&["nowhere.x"]),
+            setid_for: (Some(uid), None),
+            ..someone_else.clone()
+        };
+        set_xattrs(&file, &owned, &mut t).expect("set");
+        assert_eq!((t.privileged_dropped, t.xattrs_unset), (0, 1));
+        // Never on a folder.
+        let dir = fs::File::open(d.path()).expect("dir");
+        let mut t = Tally::default();
+        set_xattrs(&dir, &owned, &mut t).expect("set");
+        assert_eq!(t.privileged_dropped, 1);
+    }
+
     #[test]
     fn a_descriptor_windows_refuses_is_counted() {
         let mut t = Tally::default();

@@ -1000,17 +1000,7 @@ impl<F: Read + Write + Seek> ArchiveWriter<F> {
     /// read, or writing fails.
     pub fn add_file(&mut self, path: &str, source: &Path, meta: FileMeta) -> Result<()> {
         let identity = meta.identity;
-        let open = || {
-            let file = File::open(source)?;
-            let here = crate::files::identity_of(&file.metadata()?);
-            if identity.is_some_and(|id| here != Some(id)) {
-                return Err(Error::Usage(format!(
-                    "{} was replaced after its metadata was read",
-                    source.display()
-                )));
-            }
-            Ok(file)
-        };
+        let open = || open_checked(source, identity);
         self.core.add(&mut self.inner, path, &open, meta)
     }
 
@@ -2724,6 +2714,20 @@ impl Write for Tee<'_> {
         self.a.flush()?;
         self.b.flush()
     }
+}
+
+/// The file at `source`, opened to read; an error when it isn't the file
+/// of the device and inode `identity` its metadata was read from.
+fn open_checked(source: &Path, identity: Option<(u64, u64)>) -> Result<File> {
+    let file = File::open(source)?;
+    let here = crate::files::identity_of(&file.metadata()?);
+    if identity.is_some_and(|id| here != Some(id)) {
+        return Err(Error::Usage(format!(
+            "{} was replaced after its metadata was read",
+            source.display()
+        )));
+    }
+    Ok(file)
 }
 
 /// The entry for an empty folder at `path`.
