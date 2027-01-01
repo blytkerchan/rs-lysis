@@ -1407,7 +1407,8 @@ mod tests {
         let mut w = ArchiveWriter::create(Cursor::new(Vec::new()), opts.clone()).expect("create");
         for (path, key) in [("a.txt", 1), ("d/b.txt", 1), ("c.bin", 2), ("d/e.bin", 2)] {
             let data: &[u8] = if key == 1 { b"one file" } else { b"another" };
-            w.add_reader(path, &mut &data[..], linked(key)).expect("add");
+            w.add_reader(path, &mut &data[..], linked(key))
+                .expect("add");
         }
         let (out, _) = w.finish().expect("finish");
         let mut w = ArchiveWriter::append(out, opts.clone()).expect("append");
@@ -1460,11 +1461,7 @@ mod tests {
                 .collect();
             assert_eq!(
                 groups,
-                [
-                    ("a.txt", Some(1)),
-                    ("d/e.bin", Some(2)),
-                    ("f.txt", Some(1))
-                ],
+                [("a.txt", Some(1)), ("d/e.bin", Some(2)), ("f.txt", Some(1))],
                 "{name}"
             );
             open_archive(&bytes);
