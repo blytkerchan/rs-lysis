@@ -395,11 +395,21 @@ pub(crate) fn wanted(
             .collect(),
         privileged_allowed: restore.setid,
         exact_mode: restore.mode && restore.taken() == 0,
-        win_security: meta
-            .win_security
-            .filter(|_| restore.owner.is_some())
-            .map(|sd| sd.as_bytes().to_vec()),
+        win_security: security_here(meta.win_security.filter(|_| restore.owner.is_some())),
     }
+}
+
+/// The security descriptor to apply, on Windows.
+#[cfg(windows)]
+fn security_here(sd: Option<der::asn1::OctetString>) -> Option<Vec<u8>> {
+    sd.map(|sd| sd.as_bytes().to_vec())
+}
+
+/// Only Windows applies security descriptors, so no other system keeps
+/// one, or the file it goes on, open.
+#[cfg(not(windows))]
+fn security_here(_sd: Option<der::asn1::OctetString>) -> Option<Vec<u8>> {
+    None
 }
 
 /// Whether this system sets owners and groups this way.
@@ -503,6 +513,12 @@ fn set_xattrs(file: &fs::File, want: &Wanted, tally: &mut Tally) -> Result<()> {
                 continue;
             }
             Kind::AccessList if !want.exact_mode => {
+                tally.access_lists_dropped += 1;
+                continue;
+            }
+            // Other system. attributes (NFSv4 and rich access lists) set
+            // the permission bits too.
+            Kind::Privileged if !want.exact_mode && name.starts_with("system.") => {
                 tally.access_lists_dropped += 1;
                 continue;
             }

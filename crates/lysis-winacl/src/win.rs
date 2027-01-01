@@ -7,16 +7,20 @@ use std::os::windows::io::AsRawHandle;
 use std::path::Path;
 use std::ptr;
 
-use windows_sys::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, HANDLE, LocalFree};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, ERROR_NOT_ALL_ASSIGNED, ERROR_SUCCESS, GetLastError, HANDLE, LUID, LocalFree,
+};
 use windows_sys::Win32::Security::Authorization::{
     GetNamedSecurityInfoW, GetSecurityInfo, SE_FILE_OBJECT,
 };
 use windows_sys::Win32::Security::{
     ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION, AclSizeInformation,
-    DACL_SECURITY_INFORMATION, EqualSid, GROUP_SECURITY_INFORMATION, GetAce, GetAclInformation,
-    GetSecurityDescriptorLength, GetTokenInformation, INHERIT_ONLY_ACE, IsWellKnownSid,
-    OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, TOKEN_QUERY, TOKEN_USER, TokenUser,
-    WinBuiltinAdministratorsSid, WinLocalSystemSid,
+    AdjustTokenPrivileges, DACL_SECURITY_INFORMATION, EqualSid, GROUP_SECURITY_INFORMATION, GetAce,
+    GetAclInformation, GetSecurityDescriptorLength, GetTokenInformation, INHERIT_ONLY_ACE,
+    IsWellKnownSid, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, OWNER_SECURITY_INFORMATION,
+    PSECURITY_DESCRIPTOR, PSID, SE_PRIVILEGE_ENABLED, SE_RESTORE_NAME, TOKEN_ADJUST_PRIVILEGES,
+    TOKEN_PRIVILEGES, TOKEN_QUERY, TOKEN_USER, TokenUser, WinBuiltinAdministratorsSid,
+    WinLocalSystemSid,
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
@@ -428,34 +432,49 @@ fn copied(rc: u32, sd: PSECURITY_DESCRIPTOR) -> std::io::Result<Vec<u8>> {
     Ok(unsafe { std::slice::from_raw_parts(owned.0.cast::<u8>(), len) }.to_vec())
 }
 
-/// Let this process set any owner on a file, as a restore may, when its
-/// user holds the right to (`SeRestorePrivilege`, an administrator's).
-/// Tried once; a user without it sets only owners Windows lets anyone
-/// give.
-fn enable_restore_privilege() {
-    use windows_sys::Win32::Foundation::LUID;
-    use windows_sys::Win32::Security::{
-        AdjustTokenPrivileges, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, SE_PRIVILEGE_ENABLED,
-        SE_RESTORE_NAME, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES,
-    };
-    static DONE: std::sync::OnceLock<()> = std::sync::OnceLock::new();
-    DONE.get_or_init(|| {
-        let mut h: HANDLE = ptr::null_mut();
-        // SAFETY: valid out pointer; the pseudo handle needs no closing.
-        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES, &raw mut h) }
-            == 0
-        {
-            return;
-        }
-        let token = Token(h);
-        let mut luid = LUID {
+/// The restore privilege (`SeRestorePrivilege`, an administrator's),
+/// enabled while this lives so a restore can give any owner, and put back
+/// as it was when it drops, so nothing after the extract in the same
+/// process keeps it.
+struct RestorePrivilege {
+    token: Token,
+    previous: TOKEN_PRIVILEGES,
+}
+
+/// No privileges, for the previous state to be written into.
+const NO_PRIVILEGES: TOKEN_PRIVILEGES = TOKEN_PRIVILEGES {
+    PrivilegeCount: 0,
+    Privileges: [LUID_AND_ATTRIBUTES {
+        Luid: LUID {
             LowPart: 0,
             HighPart: 0,
+        },
+        Attributes: 0,
+    }],
+};
+
+impl RestorePrivilege {
+    /// Enable it, where the user holds it; none when they don't, and
+    /// nothing changed.
+    fn enable() -> Option<Self> {
+        let mut h: HANDLE = ptr::null_mut();
+        // SAFETY: valid out pointer; the pseudo handle needs no closing.
+        let opened = unsafe {
+            OpenProcessToken(
+                GetCurrentProcess(),
+                TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+                &raw mut h,
+            )
         };
+        if opened == 0 {
+            return None;
+        }
+        let token = Token(h);
+        let mut luid = NO_PRIVILEGES.Privileges[0].Luid;
         // SAFETY: a NUL-terminated name from windows-sys and a valid out
         // pointer.
         if unsafe { LookupPrivilegeValueW(ptr::null(), SE_RESTORE_NAME, &raw mut luid) } == 0 {
-            return;
+            return None;
         }
         let wanted = TOKEN_PRIVILEGES {
             PrivilegeCount: 1,
@@ -464,21 +483,72 @@ fn enable_restore_privilege() {
                 Attributes: SE_PRIVILEGE_ENABLED,
             }],
         };
-        // SAFETY: a token opened to adjust privileges and one whole
-        // TOKEN_PRIVILEGES; the previous state isn't asked for. A user who
-        // doesn't hold the privilege gets ERROR_NOT_ALL_ASSIGNED, which
-        // changes nothing.
-        unsafe {
+        let mut previous = NO_PRIVILEGES;
+        let mut len = 0u32;
+        let size = u32::try_from(std::mem::size_of::<TOKEN_PRIVILEGES>()).unwrap_or(0);
+        // SAFETY: a token opened to adjust privileges, one whole
+        // TOKEN_PRIVILEGES in, and room for one out, which is all a change
+        // of one privilege writes.
+        let ok = unsafe {
             AdjustTokenPrivileges(
                 token.0,
                 0,
                 &raw const wanted,
-                0,
-                ptr::null_mut(),
-                ptr::null_mut(),
+                size,
+                &raw mut previous,
+                &raw mut len,
             )
         };
-    });
+        // A user who doesn't hold it gets ERROR_NOT_ALL_ASSIGNED, and
+        // nothing changed.
+        // SAFETY: reads this thread's last error.
+        if ok == 0 || unsafe { GetLastError() } == ERROR_NOT_ALL_ASSIGNED {
+            return None;
+        }
+        Some(Self { token, previous })
+    }
+}
+
+impl Drop for RestorePrivilege {
+    fn drop(&mut self) {
+        if self.previous.PrivilegeCount > 0 {
+            // SAFETY: the token is still open, and the previous state is
+            // what AdjustTokenPrivileges wrote.
+            unsafe {
+                AdjustTokenPrivileges(
+                    self.token.0,
+                    0,
+                    &raw const self.previous,
+                    0,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                )
+            };
+        }
+    }
+}
+
+/// `file` opened again for `rights`, never through a link.
+fn reopened(file: &File, rights: u32) -> std::io::Result<Token> {
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, ReOpenFile,
+    };
+    // SAFETY: the handle `file` owns; the new handle is closed when the
+    // Token drops.
+    let h = unsafe {
+        ReOpenFile(
+            file.as_raw_handle(),
+            rights,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+        )
+    };
+    if h == INVALID_HANDLE_VALUE {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(Token(h))
 }
 
 /// Set the owner, group and access list of the open `file` from the
@@ -496,7 +566,7 @@ fn enable_restore_privilege() {
 /// access list can't be set.
 pub fn set_security(file: &File, sd: &[u8]) -> std::io::Result<Option<std::io::Error>> {
     use windows_sys::Win32::Foundation::{
-        ERROR_INVALID_OWNER, ERROR_INVALID_PRIMARY_GROUP, INVALID_HANDLE_VALUE,
+        ERROR_ACCESS_DENIED, ERROR_INVALID_OWNER, ERROR_INVALID_PRIMARY_GROUP,
     };
     use windows_sys::Win32::Security::Authorization::SetSecurityInfo;
     use windows_sys::Win32::Security::{
@@ -504,10 +574,7 @@ pub fn set_security(file: &File, sd: &[u8]) -> std::io::Result<Option<std::io::E
         GetSecurityDescriptorOwner, IsValidSecurityDescriptor, PROTECTED_DACL_SECURITY_INFORMATION,
         SE_DACL_PROTECTED, UNPROTECTED_DACL_SECURITY_INFORMATION,
     };
-    use windows_sys::Win32::Storage::FileSystem::{
-        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
-        FILE_SHARE_READ, FILE_SHARE_WRITE, READ_CONTROL, ReOpenFile, WRITE_DAC, WRITE_OWNER,
-    };
+    use windows_sys::Win32::Storage::FileSystem::{READ_CONTROL, WRITE_DAC, WRITE_OWNER};
     if let Some(why) = crate::winsd::problem(sd) {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, why));
     }
@@ -555,27 +622,14 @@ pub fn set_security(file: &File, sd: &[u8]) -> std::io::Result<Option<std::io::E
     } else {
         UNPROTECTED_DACL_SECURITY_INFORMATION
     };
-    enable_restore_privilege();
-    // SAFETY: the handle `file` owns; the new handle is closed below.
-    let h = unsafe {
-        ReOpenFile(
-            file.as_raw_handle(),
-            WRITE_DAC | WRITE_OWNER | READ_CONTROL,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
-        )
-    };
-    if h == INVALID_HANDLE_VALUE {
-        return Err(std::io::Error::last_os_error());
-    }
-    let reopened = Token(h);
-    let set = |what: u32, owner: PSID, group: PSID| {
-        // SAFETY: an open handle with the rights asked for, and parts that
-        // point into `buf`, which is still alive, or are null where `what`
-        // leaves them out.
+    let _privilege = RestorePrivilege::enable();
+    let set = |handle: &Token, what: u32, owner: PSID, group: PSID| {
+        // SAFETY: an open handle with the rights `what` needs, and parts
+        // that point into `buf`, which is still alive, or are null where
+        // `what` leaves them out.
         unsafe {
             SetSecurityInfo(
-                reopened.0,
+                handle.0,
                 SE_FILE_OBJECT,
                 what | inheritance,
                 owner,
@@ -585,14 +639,31 @@ pub fn set_security(file: &File, sd: &[u8]) -> std::io::Result<Option<std::io::E
             )
         }
     };
-    match set(RECORDED, owner, group) {
+    // The access list alone, when this user may not give the owner: on a
+    // handle with just the rights it needs.
+    let dacl_only = |why: std::io::Error| {
+        let handle = reopened(file, WRITE_DAC | READ_CONTROL)?;
+        match set(
+            &handle,
+            DACL_SECURITY_INFORMATION,
+            ptr::null_mut(),
+            ptr::null_mut(),
+        ) {
+            ERROR_SUCCESS => Ok(Some(why)),
+            rc => Err(std::io::Error::from_raw_os_error(rc.cast_signed())),
+        }
+    };
+    let handle = match reopened(file, WRITE_DAC | WRITE_OWNER | READ_CONTROL) {
+        Ok(handle) => handle,
+        Err(e) if e.raw_os_error() == Some(ERROR_ACCESS_DENIED.cast_signed()) => {
+            return dacl_only(e);
+        }
+        Err(e) => return Err(e),
+    };
+    match set(&handle, RECORDED, owner, group) {
         ERROR_SUCCESS => Ok(None),
         rc @ (ERROR_INVALID_OWNER | ERROR_INVALID_PRIMARY_GROUP) => {
-            let why = std::io::Error::from_raw_os_error(rc.cast_signed());
-            match set(DACL_SECURITY_INFORMATION, ptr::null_mut(), ptr::null_mut()) {
-                ERROR_SUCCESS => Ok(Some(why)),
-                rc => Err(std::io::Error::from_raw_os_error(rc.cast_signed())),
-            }
+            dacl_only(std::io::Error::from_raw_os_error(rc.cast_signed()))
         }
         rc => Err(std::io::Error::from_raw_os_error(rc.cast_signed())),
     }

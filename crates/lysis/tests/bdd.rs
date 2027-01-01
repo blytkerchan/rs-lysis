@@ -4294,7 +4294,7 @@ fn full_meta() -> FileMeta {
             (b"user.a".to_vec(), b"1".to_vec()),
         ],
         win_security: Some(SECURITY_DESCRIPTOR.to_vec()),
-        unread: None,
+        ..FileMeta::default()
     }
 }
 
@@ -4604,7 +4604,7 @@ fn add_three_xattrs(world: &mut LibWorld, path: String, a: String, b: String, c:
 #[when(expr = "I add the file {string} whose extended attributes couldn't be read")]
 fn add_unread_xattrs(world: &mut LibWorld, path: String) {
     let meta = FileMeta {
-        unread: Some("couldn't be read: Permission denied (os error 13)".into()),
+        xattrs_unread: Some("couldn't be read: Permission denied (os error 13)".into()),
         ..FileMeta::default()
     };
     add_file_meta(world, &path, meta);

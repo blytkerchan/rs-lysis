@@ -9,14 +9,15 @@
 use std::fs;
 use std::path::Path;
 
-/// What is read of one entry: its extended attributes (name and value),
-/// its security descriptor, and why some couldn't be read, if that
+/// What is read of one entry: its extended attributes (name and value)
+/// and its security descriptor, and why some couldn't be read, if that
 /// happened.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Extras {
     pub xattrs: Attributes,
     pub win_security: Option<Vec<u8>>,
-    pub unread: Option<String>,
+    pub xattrs_unread: Option<String>,
+    pub security_unread: Option<String>,
 }
 
 /// Extended attributes, as names and values.
@@ -43,8 +44,9 @@ pub fn of(file: &fs::File) -> Extras {
 
 /// Every attribute that `list` names and `get` reads. One that goes away
 /// between the two is left out quietly, and so is every one on a file
-/// system without them; any other error stops the read and says why, so
-/// a backup never loses an access list unnoticed. `list` and `get` fill
+/// system without them; one that can't be read for any other reason is
+/// left out too, and the first such reason given, so a backup never loses
+/// an access list unnoticed. `list` and `get` fill
 /// the buffer they are given and say how much they filled, or give
 /// `ERANGE` when it is too small.
 fn read(list: ListFn<'_>, get: GetFn<'_>) -> (Attributes, Option<String>) {
@@ -54,17 +56,18 @@ fn read(list: ListFn<'_>, get: GetFn<'_>) -> (Attributes, Option<String>) {
         Err(e) => return (Vec::new(), Some(format!("couldn't be read: {e}"))),
     };
     let mut got = Vec::new();
+    let mut why = None;
     for name in names.split(|b| *b == 0).filter(|n| !n.is_empty()) {
         match grown(&|buf| get(name, buf)) {
             Ok(value) => got.push((name.to_vec(), value)),
             Err(e) if quiet(&e) => {}
             Err(e) => {
                 let shown = String::from_utf8_lossy(name);
-                return (got, Some(format!("{shown:?} couldn't be read: {e}")));
+                why.get_or_insert_with(|| format!("{shown:?} couldn't be read: {e}"));
             }
         }
     }
-    (got, None)
+    (got, why)
 }
 
 /// Whether `e` only says there is nothing to read: no extended attributes
@@ -174,11 +177,11 @@ mod imp {
         let list = |buf: &mut Vec<u8>| rustix::fs::llistxattr(path, buf).map_err(io);
         let get =
             |name: &[u8], buf: &mut Vec<u8>| rustix::fs::lgetxattr(path, name, buf).map_err(io);
-        let (xattrs, unread) = read(&list, &get);
+        let (xattrs, xattrs_unread) = read(&list, &get);
         Extras {
             xattrs,
-            win_security: None,
-            unread,
+            xattrs_unread,
+            ..Extras::default()
         }
     }
 
@@ -186,11 +189,11 @@ mod imp {
         let list = |buf: &mut Vec<u8>| rustix::fs::flistxattr(file, buf).map_err(io);
         let get =
             |name: &[u8], buf: &mut Vec<u8>| rustix::fs::fgetxattr(file, name, buf).map_err(io);
-        let (xattrs, unread) = read(&list, &get);
+        let (xattrs, xattrs_unread) = read(&list, &get);
         Extras {
             xattrs,
-            win_security: None,
-            unread,
+            xattrs_unread,
+            ..Extras::default()
         }
     }
 
@@ -218,14 +221,21 @@ mod imp {
         descriptor(lysis_winacl::security_descriptor_of(file))
     }
 
+    /// The descriptor `read` gave. One with no owner, group or access
+    /// list is what a volume without access lists (FAT, exFAT) gives, so
+    /// it is left out quietly, as Linux leaves out attributes on a file
+    /// system without them.
     fn descriptor(read: std::io::Result<Vec<u8>>) -> Extras {
         match read {
+            Ok(sd) if crate::winsd::problem(&sd).is_some_and(|p| p.starts_with("it has no ")) => {
+                Extras::default()
+            }
             Ok(sd) => Extras {
                 win_security: Some(sd),
                 ..Extras::default()
             },
             Err(e) => Extras {
-                unread: Some(format!("its security descriptor couldn't be read: {e}")),
+                security_unread: Some(format!("couldn't be read: {e}")),
                 ..Extras::default()
             },
         }
@@ -290,11 +300,11 @@ mod tests {
         let unsupported = |_: &mut Vec<u8>| Err(std::io::Error::from_raw_os_error(NOT_SUPPORTED));
         assert_eq!(read(&unsupported, &get), (Vec::new(), None));
         let denied = |buf: &mut Vec<u8>| {
-            buf[..16].copy_from_slice(b"user.a\0user.no!\0");
+            buf[..16].copy_from_slice(b"user.no!\0user.a\0");
             Ok(16)
         };
         let (kept, why) = read(&denied, &get);
-        assert_eq!(kept, hi, "what was read before the error");
+        assert_eq!(kept, hi, "the rest is still read");
         assert!(why.expect("said").contains("\"user.no!\" couldn't be read"));
     }
 
@@ -323,19 +333,30 @@ mod tests {
         let p = d.path().join("f");
         fs::write(&p, b"x").expect("write");
         let f = fs::OpenOptions::new().write(true).open(&p).expect("open");
-        // The file systems lysis is tested on keep user attributes.
-        set(&f, "user.lysis", b"v").expect("set");
+        assert!(set(&f, "nowhere.x", b"v").is_err());
+        if set(&f, "user.lysis", b"v").is_err() {
+            return; // a file system without user attributes
+        }
+        // Only user. ones: an SELinux host labels everything.
+        let users = |e: Extras| -> Attributes {
+            e.xattrs
+                .into_iter()
+                .filter(|(n, _)| n.starts_with(b"user."))
+                .collect()
+        };
         let by_path = at(&p, false);
-        assert_eq!(by_path.xattrs, [(b"user.lysis".to_vec(), b"v".to_vec())]);
-        assert_eq!((by_path.win_security, by_path.unread), (None, None));
-        assert_eq!(of(&f).xattrs, by_path.xattrs);
+        assert_eq!(by_path.xattrs_unread, None);
+        assert_eq!(
+            users(by_path.clone()),
+            [(b"user.lysis".to_vec(), b"v".to_vec())]
+        );
+        assert_eq!(users(of(&f)), users(by_path));
         let l = d.path().join("l");
         std::os::unix::fs::symlink("f", &l).expect("link");
         assert_eq!(
-            at(&l, false).xattrs,
+            users(at(&l, false)),
             Vec::new(),
             "a link's own, not its file's"
         );
-        assert!(set(&f, "nowhere.x", b"v").is_err());
     }
 }

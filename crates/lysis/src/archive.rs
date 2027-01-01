@@ -191,9 +191,17 @@ pub struct FileMeta {
     pub xattrs: Vec<(Vec<u8>, Vec<u8>)>,
     /// A Windows security descriptor, self-relative.
     pub win_security: Option<Vec<u8>>,
-    /// Why some of the extended attributes, or the security descriptor,
-    /// couldn't be read, if that happened: counted in the run's note.
-    pub unread: Option<String>,
+    /// Why some of the extended attributes couldn't be read, if that
+    /// happened: counted in the run's note.
+    pub xattrs_unread: Option<String>,
+    /// Why the security descriptor couldn't be read, if that happened:
+    /// counted in the run's note.
+    pub security_unread: Option<String>,
+    /// The device and inode of the file this was read from, on Unix:
+    /// [`ArchiveWriter::add_file`] refuses content from any other, so the
+    /// mode, owner and attributes recorded are those of the file whose
+    /// content is stored.
+    pub identity: Option<(u64, u64)>,
 }
 
 /// The longest owner or group name recorded, in octets.
@@ -245,8 +253,11 @@ pub fn recorded(
         xattrs: xattrs(path, &meta.xattrs, opts, report),
         win_security: win_security(path, meta.win_security.as_deref(), opts, report),
     };
-    if let Some(why) = &meta.unread {
+    if let Some(why) = &meta.xattrs_unread {
         report.left_out(format!("extended attributes of {path:?}: {why}"));
+    }
+    if let Some(why) = &meta.security_unread {
+        report.left_out(format!("the security descriptor of {path:?}: {why}"));
     }
     let rest = (rest != EntryMetadata::default()).then_some(rest);
     Ok((modified, rest))
@@ -426,7 +437,9 @@ impl Record {
             win_attributes: meta.win_attributes.filter(|_| self.win_attributes),
             xattrs: if self.xattrs { meta.xattrs } else { Vec::new() },
             win_security: meta.win_security.filter(|_| self.win_security),
-            unread: meta.unread.filter(|_| self.xattrs || self.win_security),
+            xattrs_unread: meta.xattrs_unread.filter(|_| self.xattrs),
+            security_unread: meta.security_unread.filter(|_| self.win_security),
+            identity: meta.identity,
         }
     }
 }
@@ -986,8 +999,19 @@ impl<F: Read + Write + Seek> ArchiveWriter<F> {
     /// If the path is unsafe, the file can't be read or changes while it is
     /// read, or writing fails.
     pub fn add_file(&mut self, path: &str, source: &Path, meta: FileMeta) -> Result<()> {
-        self.core
-            .add(&mut self.inner, path, &|| Ok(File::open(source)?), meta)
+        let identity = meta.identity;
+        let open = || {
+            let file = File::open(source)?;
+            let here = crate::files::identity_of(&file.metadata()?);
+            if identity.is_some_and(|id| here != Some(id)) {
+                return Err(Error::Usage(format!(
+                    "{} was replaced after its metadata was read",
+                    source.display()
+                )));
+            }
+            Ok(file)
+        };
+        self.core.add(&mut self.inner, path, &open, meta)
     }
 
     /// Add the bytes of `reader` under `path`. They are copied to a
