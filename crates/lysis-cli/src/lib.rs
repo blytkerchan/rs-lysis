@@ -352,7 +352,7 @@ fn dispatch(command: Command, env: &dyn Env, out: &mut dyn Write, err: &mut dyn 
                 overwrite,
                 renames,
                 skip_links: links == LinksOnExtract::Skip,
-                restore: s.restore(running_as_root()),
+                restore: s.restore(running_as_root(), umask()),
             };
             extract(&s, &dec, &archive, &directory, &opts, out, err)
         }
@@ -484,6 +484,18 @@ fn create(
     let chunks = chunk_counts(&report.files).map_or_else(String::new, |(stored, reused)| {
         format!(" ({stored} chunks stored, {reused} reused)")
     });
+    if let (n, Some(first)) = &report.left_out {
+        let what = if *n == 1 {
+            "1 time or name".into()
+        } else {
+            format!("{n} times or names")
+        };
+        writeln!(
+            err,
+            "lysis: note: left out {what} the archive can't hold; the first: {first}"
+        )
+        .map_err(failed)?;
+    }
     for path in &report.stored_whole {
         writeln!(
             err,
@@ -1521,7 +1533,9 @@ fn extract(
     let report = r.extract_to(dir, opts).map_err(failed);
     say_notes(&notes, err)?;
     let report = report?;
-    say(&report.notes, err)?;
+    for n in &report.notes {
+        writeln!(err, "lysis: note: {n}").map_err(failed)?;
+    }
     writeln!(
         out,
         "extracted {} files{}{}, {} bytes",
@@ -1543,6 +1557,22 @@ fn running_as_root() -> bool {
 #[cfg(not(unix))]
 const fn running_as_root() -> bool {
     false
+}
+
+/// This process's umask. Reading it means setting it and setting it back,
+/// which is safe here: extract runs it before any other thread.
+#[cfg(unix)]
+fn umask() -> u32 {
+    use rustix::fs::Mode;
+    let old = rustix::process::umask(Mode::from_raw_mode(0o022));
+    rustix::process::umask(old);
+    old.bits()
+}
+
+/// Windows has no umask.
+#[cfg(not(unix))]
+const fn umask() -> u32 {
+    0
 }
 
 fn verify(

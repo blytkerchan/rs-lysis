@@ -168,9 +168,21 @@ pub struct SettingArgs {
     /// or none.
     #[arg(long, value_name = "LIST", value_parser = parse_restore)]
     pub restore_metadata: Option<Restore>,
-    /// Set back the set-id and sticky bits too.
-    #[arg(long)]
+    /// Set back the set-id and sticky bits too, the set-id bits only for
+    /// an entry that ends up owned by its recorded owner or group.
+    #[arg(long, conflicts_with = "no_preserve_setid")]
     pub preserve_setid: bool,
+    /// Leave the set-id and sticky bits off, whatever the config file says.
+    #[arg(long)]
+    pub no_preserve_setid: bool,
+    /// Set the recorded permission bits exactly, without the umask, as
+    /// `extract` does by default when run as root.
+    #[arg(long, conflicts_with = "no_same_permissions")]
+    pub same_permissions: bool,
+    /// Take the umask's bits away from the recorded permission bits, even
+    /// as root.
+    #[arg(long)]
+    pub no_same_permissions: bool,
     /// Set back each entry's owner and group, as `extract` does by default
     /// when run as root.
     #[arg(long, conflicts_with = "no_same_owner")]
@@ -469,9 +481,10 @@ struct FileSettings {
     xz_dict_max: Option<SizeValue>,
     inside_links: Option<InsideLinksValue>,
     outside_links: Option<OutsideLinksValue>,
-    record_metadata: Option<Vec<String>>,
-    restore_metadata: Option<Vec<String>>,
+    record_metadata: Option<NameList>,
+    restore_metadata: Option<NameList>,
     preserve_setid: Option<bool>,
+    same_permissions: Option<bool>,
     same_owner: Option<bool>,
     owner_by: Option<OwnerByValue>,
     jobs: Option<usize>,
@@ -674,6 +687,9 @@ pub struct Settings {
     /// `preserve-setid`: whether `extract` sets back the set-id and sticky
     /// bits.
     pub preserve_setid: Setting<bool>,
+    /// `same-permissions`: whether `extract` sets the permission bits
+    /// exactly, without the umask; `None` means when run as root.
+    pub same_permissions: Setting<Option<bool>>,
     /// `same-owner`: whether `extract` sets back owners; `None` means when
     /// run as root.
     pub same_owner: Setting<Option<bool>>,
@@ -712,6 +728,7 @@ impl Default for Settings {
             record_metadata: Setting::default(o.record),
             restore_metadata: Setting::default(Restore::default()),
             preserve_setid: Setting::default(false),
+            same_permissions: Setting::default(None),
             same_owner: Setting::default(None),
             owner_by: Setting::default(OwnerBy::Name),
             jobs: Setting::default(o.jobs),
@@ -782,13 +799,17 @@ impl Settings {
         self.inside_links.set(f.inside_links.map(|v| v.0), &src);
         self.outside_links.set(f.outside_links.map(|v| v.0), &src);
         let bad = |what: &'static str| move |e: String| format!("{}: {what}: {e}", path.display());
-        let record = f.record_metadata.map(|l| list_text(&l).parse::<Record>());
+        let record = f.record_metadata.map(|l| list_text(&l.0).parse::<Record>());
         self.record_metadata
             .set(record.transpose().map_err(bad("record-metadata"))?, &src);
-        let restore = f.restore_metadata.map(|l| list_text(&l).parse::<Restore>());
+        let restore = f
+            .restore_metadata
+            .map(|l| list_text(&l.0).parse::<Restore>());
         self.restore_metadata
             .set(restore.transpose().map_err(bad("restore-metadata"))?, &src);
         self.preserve_setid.set(f.preserve_setid, &src);
+        self.same_permissions
+            .set(f.same_permissions.map(Some), &src);
         self.same_owner.set(f.same_owner.map(Some), &src);
         self.owner_by.set(f.owner_by.map(|v| v.0), &src);
         self.jobs.set(f.jobs, &src);
@@ -822,13 +843,13 @@ impl Settings {
         self.record_metadata.set(a.record_metadata, &src);
         self.restore_metadata.set(a.restore_metadata, &src);
         self.preserve_setid
-            .set(a.preserve_setid.then_some(true), &src);
-        let same = match (a.same_owner, a.no_same_owner) {
-            (true, _) => Some(Some(true)),
-            (_, true) => Some(Some(false)),
-            _ => None,
-        };
-        self.same_owner.set(same, &src);
+            .set(on_off(a.preserve_setid, a.no_preserve_setid), &src);
+        self.same_permissions.set(
+            on_off(a.same_permissions, a.no_same_permissions).map(Some),
+            &src,
+        );
+        self.same_owner
+            .set(on_off(a.same_owner, a.no_same_owner).map(Some), &src);
         self.owner_by.set(a.owner_by, &src);
         self.jobs.set(a.jobs, &src);
         self.temp_dir.set(a.temp_dir.clone().map(Some), &src);
@@ -882,13 +903,16 @@ impl Settings {
         }
     }
 
-    /// What `extract` sets back, `root` saying whether it runs as root.
+    /// What `extract` sets back, `root` saying whether it runs as root and
+    /// `umask` giving its umask.
     #[must_use]
-    pub fn restore(&self, root: bool) -> Restore {
+    pub fn restore(&self, root: bool, umask: u32) -> Restore {
         let owner = self.same_owner.value.unwrap_or(root);
         Restore {
             setid: self.preserve_setid.value,
             owner: owner.then_some(self.owner_by.value),
+            same_permissions: self.same_permissions.value.unwrap_or(root),
+            umask,
             ..self.restore_metadata.value
         }
     }
@@ -971,10 +995,13 @@ impl Settings {
                 &self.preserve_setid.source,
             ),
             line(
+                "same-permissions",
+                when_root(self.same_permissions.value),
+                &self.same_permissions.source,
+            ),
+            line(
                 "same-owner",
-                self.same_owner
-                    .value
-                    .map_or_else(|| "when run as root".into(), |v| v.to_string()),
+                when_root(self.same_owner.value),
                 &self.same_owner.source,
             ),
             line(
@@ -999,6 +1026,42 @@ impl Settings {
         out.extend(self.plugins.lines());
         out.extend(self.crypt.lines());
         out
+    }
+}
+
+/// A setting that is on by default as root, for `config`.
+fn when_root(value: Option<bool>) -> String {
+    value.map_or_else(|| "when run as root".into(), |v| v.to_string())
+}
+
+/// The setting a pair of flags such as `--same-owner` and
+/// `--no-same-owner` gives, if either is there.
+const fn on_off(on: bool, off: bool) -> Option<bool> {
+    if on {
+        Some(true)
+    } else if off {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// A config file list of names: a YAML list, or one name on its own such
+/// as `none`.
+struct NameList(Vec<String>);
+
+impl<'de> Deserialize<'de> for NameList {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum OneOrMany {
+            One(String),
+            Many(Vec<String>),
+        }
+        Ok(Self(match OneOrMany::deserialize(d)? {
+            OneOrMany::One(s) => vec![s],
+            OneOrMany::Many(v) => v,
+        }))
     }
 }
 

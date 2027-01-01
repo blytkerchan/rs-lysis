@@ -65,8 +65,10 @@ Planned CLI (thin, one flag per option):
     - **Permissions:** the full mode (`mode & 0o7777`), set-id and sticky bits included; a reader refuses a mode past 12 bits. On Windows, the file attributes a program can set: read-only, hidden, system and archive (0x27); a reader refuses others.
     - **Extended attributes** (name and value), and **ACLs**: POSIX ACLs travel as their extended attributes; a Windows security descriptor as its binary form; a macOS ACL is out of scope until there is a macOS build. Reader limits `max-xattr-size` (per value, default 64 KiB, ceiling 64 MiB) and `max-xattrs` (per entry, default 1,024, ceiling 65,536) bound them, and they count toward `max-manifest`.
     - **Hard links:** files that were one inode on disk share a `linkGroup` number (numbers count across the chain, so a later append can add a name to an earlier group, and every file in a group must point at the same content), and extract recreates them as hard links rather than copies. Their data is stored once either way, through deduplication.
-    - **What the writer records** is a setting, `record-metadata` (config and flag): in step 9e it lists `times`, `owner` (the ids), `names`, `mode` and `win-attributes`, or `none`, and the default is all of them, as a backup wants. Leaving names (and, with 9f, extended attributes or ACLs) out is the choice for an archive meant to be shared, because they can say more about the machine than the files do. `names` is apart from `owner`, so an archive for sharing can keep the ids and drop the names, or the other way round. Metadata with nothing left in it isn't written, and a reader refuses an empty `EntryMetadata`.
-    - **What extract restores** is a setting too, `restore-metadata`, listing `times`, `mode` and `win-attributes` (or `none`), all three by default: the modification and access times, all nine permission bits (Ronald, 2026-12-31: "All nine bits", as tar does), and the Windows attributes on Windows. The set-id and sticky bits come back only with `--preserve-setid` (or `preserve-setid: true`). Ownership comes back when running as root or with `--same-owner` (`same-owner: true`), and `--no-same-owner` leaves it alone even as root; an owner is found by name first and then by id (`owner-by: name`), or by id alone (`owner-by: id`). Extract sets the owner first, since a change of owner clears the set-id bits, then the mode, the times and last the Windows attributes, since read-only would stop the rest; a folder gets them only when this extract made it, and a link gets its times and owner, never through it. What can't be set back is told once per run, not once per entry: owner names this system doesn't know (their ids are used instead) and owners the system won't let this user set. Planned for 9f and 9g: extended attributes in the `user.` namespace by default and the others (`security.`, `trusted.`, `system.`, which hold ACLs and capabilities) only with `--xattrs all`; hard links always, unless `--no-hard-links`.
+    - **What the writer records** is a setting, `record-metadata` (config and flag; in the config a list or one name): in step 9e it lists `times`, `owner` (the ids), `names`, `mode` and `win-attributes`, or `none`, and the default is all of them, as a backup wants. Leaving names (and, with 9f, extended attributes or ACLs) out is the choice for an archive meant to be shared, because they can say more about the machine than the files do; the access and change times show when files were used, too. `names` is apart from `owner`, so an archive for sharing can keep the ids and drop the names, or the other way round. Metadata with nothing left in it isn't written, and a reader refuses an empty `EntryMetadata`. A time other than the modification time, or a name, that the format can't hold (a time before 1970, a name over 256 octets or with a control character) is left out, and the run goes on with one note that counts them and names the first, so one odd file can't stop a backup; a modification time the format can't hold still fails the run, as before.
+    - **Deltas.** An append compares each entry with what the archive already lists, leaving out the access and change times: reading a file to hash it moves its access time, and its change time moves with its link count, so comparing them would list every entry again on every append. An entry whose only change is one of those keeps its older times.
+    - **Forward compatibility.** A 9e reader's `EntryMetadata` has no field for tags 6 and 7, so it refuses an archive that uses them with a DER error. Step 9f will say what it needs, as a newer manifest feature, so an older reader says it needs a newer lysis instead.
+    - **What extract restores** is a setting too, `restore-metadata`, listing `times`, `mode` and `win-attributes` (or `none`), all three by default: the modification and access times, all nine permission bits (Ronald, 2026-12-31: "All nine bits"), and the Windows attributes on Windows. As tar does, the bits are set exactly when running as root, and less the user's umask otherwise; `--same-permissions` (`same-permissions: true`) sets them exactly for anyone, and `--no-same-permissions` applies the umask even as root, so a user who extracts someone else's archive doesn't get files others can write unless they ask. A file the archive records no mode for gets 0o666 less the umask, as a new file does. The set-id and sticky bits come back only with `--preserve-setid` (or `preserve-setid: true`, which `--no-preserve-setid` overrides), and a set-id bit only for an entry that ends up owned by its recorded owner (set-uid) or group (set-gid): an archive's set-uid file never becomes set-uid for whoever runs the extract, root included, and each one left off is counted in a note. Ownership comes back when running as root or with `--same-owner` (`same-owner: true`), and `--no-same-owner` leaves it alone even as root; an owner is found by name first and then by id (`owner-by: name`), or by id alone (`owner-by: id`). Extract sets the owner first, since a change of owner clears the set-id bits, then the mode, the times and last the Windows attributes, since read-only would stop the rest; a folder gets them only when this extract made it, and a link gets its times and owner (and on Windows its attributes), never through it. A link's owner is set by its name, so only in a folder no one else can add, remove or rename names in (this user's, and not writable by others, or with the sticky bit): elsewhere another user could swap the name for a hard link to a file, and the owner change would land there. On Windows, `--overwrite` takes the read-only attribute off a file before replacing it. What can't be set back is told once per run, not once per entry: owner and group names this system doesn't know (each name counted once; their ids are used instead), owners the system won't let this user set, and set-id bits left off. An id of 4294967295 or more is refused by the reader, as `chown` reads it as "leave it as it is". Planned for 9f and 9g: extended attributes in the `user.` namespace by default and the others (`security.`, `trusted.`, `system.`, which hold ACLs and capabilities) only with `--xattrs all`; hard links always, unless `--no-hard-links`.
     - **Growth.** A backup that appends forever only grows; the planned `lysis compact` (see "Appending") is how old versions are let go.
   - `extract` checks every destination before writing anything. It refuses two entries that would land on one file (a file `a` and a file `a/b`, and on macOS and Windows names that differ only in case), a file that exists (unless `--overwrite`), a folder on the way that is a symbolic link or a file, and, on Windows, names Windows can't create (`CON`, `COM¹`, `a?b`, a trailing dot or space).
   - **Windows names are only Windows' problem** (Ronald, 2026-12-24, on the call). The format and the writer accept such names on every system, and readers elsewhere extract them as they are. Only extract on Windows refuses one, and its error names the path and says how to get past it: `lysis rename` in the archive, or a new name for this extract only. That second way is `extract --as OLD=NEW` (repeatable, in the code from step 9b): it extracts `OLD` under `NEW` without changing the archive, so it works on an archive the user can't or doesn't want to write to, and `NEW` goes through every destination check, Windows' included.
@@ -813,28 +815,31 @@ Content ::= SEQUENCE {
 FileEntry ::= SEQUENCE {
     path      UTF8String,                -- relative, '/'-separated, normalised (NFC, no '..')
     content   Digest,                    -- originalDigest of a Content in this manifest
-    modified  GeneralizedTime OPTIONAL,
-    mode      INTEGER OPTIONAL,          -- POSIX permission bits, if recorded
-    meta      [0] EntryMetadata OPTIONAL,  -- proposed (2026-12-24)
-    linkGroup [1] INTEGER (1..MAX) OPTIONAL  -- proposed: hard links share a number
+    modified  GeneralizedTime OPTIONAL,  -- with a fraction to the nanosecond (step 9e)
+    mode      INTEGER (0..4095) OPTIONAL,  -- mode & 0o7777, if recorded
+    meta      [0] EntryMetadata OPTIONAL,  -- in the code (step 9e)
+    linkGroup [1] INTEGER (1..MAX) OPTIONAL  -- proposed (9g): hard links share a number
 }
 
--- Proposed (2026-12-24): what a faithful restore needs; every field optional.
+-- What a faithful restore needs; every field optional, at least one there.
+-- Tags 0 to 5 are in the code (step 9e); 6 and 7 are proposed for 9f. Every
+-- GeneralizedTime here and in the entries ends in Z, with a fraction of 1 to
+-- 9 digits and no trailing zero, or none for a whole second.
 EntryMetadata ::= SEQUENCE {
     accessed    [0] GeneralizedTime OPTIONAL,
     created     [1] GeneralizedTime OPTIONAL,  -- birth time
     changed     [2] GeneralizedTime OPTIONAL,  -- ctime: recorded, never restored
     owner       [3] Principal OPTIONAL,
     group       [4] Principal OPTIONAL,
-    winAttributes [5] INTEGER OPTIONAL,        -- FILE_ATTRIBUTE_* bits that can be set
-    xattrs      [6] SEQUENCE OF ExtendedAttribute OPTIONAL,  -- sorted by name, unique
-    winSecurity [7] OCTET STRING OPTIONAL,     -- self-relative SECURITY_DESCRIPTOR
+    winAttributes [5] INTEGER OPTIONAL,        -- FILE_ATTRIBUTE_* bits that can be set (0x27)
+    xattrs      [6] SEQUENCE OF ExtendedAttribute OPTIONAL,  -- proposed (9f): sorted, unique
+    winSecurity [7] OCTET STRING OPTIONAL,     -- proposed (9f): self-relative SECURITY_DESCRIPTOR
     ...
 }
 
-Principal ::= SEQUENCE {
-    id    INTEGER OPTIONAL,                    -- uid or gid
-    name  UTF8String (SIZE (1..256)) OPTIONAL
+Principal ::= SEQUENCE {                       -- at least one of the two
+    id    INTEGER (0..4294967294) OPTIONAL,    -- uid or gid
+    name  UTF8String OPTIONAL                  -- 1 to 256 octets, no control characters
 }
 
 ExtendedAttribute ::= SEQUENCE {
@@ -847,7 +852,7 @@ LinkEntry ::= SEQUENCE {
     target    UTF8String (SIZE (1..4096)),  -- relative, '/'-separated, NFC; must resolve
                                          -- inside the archive root (see "Symbolic links")
     modified  GeneralizedTime OPTIONAL,
-    meta      [0] EntryMetadata OPTIONAL   -- ownership and times, where the system has them
+    meta      [0] EntryMetadata OPTIONAL   -- times, owner and, on Windows, attributes
 }
 
 FolderEntry ::= SEQUENCE {

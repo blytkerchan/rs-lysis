@@ -172,34 +172,72 @@ pub struct FileMeta {
 pub const MAX_PRINCIPAL_NAME: usize = 256;
 
 /// `meta`'s modification time and the rest of it, as an entry at `path`
-/// records them.
+/// records them. A time other than the modification time, or an owner or
+/// group name, that the format can't hold is left out and counted in
+/// `report`'s `left_out`, so one odd file doesn't stop a run.
 ///
 /// # Errors
-/// [`Error::Usage`] when a time is before 1970 or past the year 9999, or a
-/// name is empty or longer than [`MAX_PRINCIPAL_NAME`] octets.
-pub fn recorded(path: &str, meta: &FileMeta) -> Result<(Option<Time>, Option<EntryMetadata>)> {
-    let time = |t: Option<std::time::SystemTime>, what: &str| {
-        t.map(|t| {
-            Time::from_system_time(t)
-                .map_err(|e| Error::Usage(format!("the {what} time of {path:?}: {e}")))
-        })
+/// [`Error::Usage`] when the modification time is before 1970 or past the
+/// year 9999.
+pub fn recorded(
+    path: &str,
+    meta: &FileMeta,
+    report: &mut Report,
+) -> Result<(Option<Time>, Option<EntryMetadata>)> {
+    let modified = meta
+        .modified
+        .map(Time::from_system_time)
         .transpose()
+        .map_err(|e| Error::Usage(format!("the modification time of {path:?}: {e}")))?;
+    let mut time = |t: Option<std::time::SystemTime>, what: &str| {
+        t.and_then(|t| match Time::from_system_time(t) {
+            Ok(t) => Some(t),
+            Err(_) => {
+                report.left_out(format!(
+                    "the {what} time of {path:?}, which is before 1970 or past 9999"
+                ));
+                None
+            }
+        })
     };
-    for p in [&meta.owner, &meta.group].into_iter().flatten() {
-        if let Some(why) = crate::container::principal_problem(p) {
-            return Err(Error::Usage(format!("{path:?}: {why}")));
-        }
-    }
+    let accessed = time(meta.accessed, "access");
+    let created = time(meta.created, "creation");
+    let changed = time(meta.changed, "change");
     let rest = EntryMetadata {
-        accessed: time(meta.accessed, "access")?,
-        created: time(meta.created, "creation")?,
-        changed: time(meta.changed, "change")?,
-        owner: meta.owner.clone(),
-        group: meta.group.clone(),
-        win_attributes: meta.win_attributes,
+        accessed,
+        created,
+        changed,
+        owner: principal(path, meta.owner.as_ref(), report),
+        group: principal(path, meta.group.as_ref(), report),
+        win_attributes: meta
+            .win_attributes
+            .map(|a| a & crate::files::WIN_ATTRIBUTES)
+            .filter(|a| *a != 0),
     };
     let rest = (rest != EntryMetadata::default()).then_some(rest);
-    Ok((time(meta.modified, "modification")?, rest))
+    Ok((modified, rest))
+}
+
+/// `p` as it can be recorded: a name a reader would refuse is left out
+/// and counted in `report`, and an id past `u32::MAX - 1` too, since no
+/// system that lysis runs on gives out such an id.
+fn principal(path: &str, p: Option<&Principal>, report: &mut Report) -> Option<Principal> {
+    let p = p?;
+    let id = p.id.filter(|id| *id < u64::from(u32::MAX));
+    let name = p.name.clone().filter(|n| {
+        let probe = Principal {
+            id: None,
+            name: Some(n.clone()),
+        };
+        match crate::container::principal_problem(&probe) {
+            Some(why) => {
+                report.left_out(format!("{path:?}: {why}"));
+                false
+            }
+            None => true,
+        }
+    });
+    (id.is_some() || name.is_some()).then_some(Principal { id, name })
 }
 
 /// Which of an entry's metadata a writer records: `record-metadata`. Each
@@ -419,6 +457,18 @@ pub struct Report {
     /// Files stored as one part because cutting them would take more
     /// chunks than the archive can still list.
     pub stored_whole: Vec<String>,
+    /// How many times and owner names were left out because the format
+    /// can't hold them (a time before 1970, a name longer than 256
+    /// octets), and why the first one was.
+    pub left_out: (usize, Option<String>),
+}
+
+impl Report {
+    /// Count a time or name left out, keeping the first reason.
+    fn left_out(&mut self, why: String) {
+        self.left_out.0 += 1;
+        self.left_out.1.get_or_insert(why);
+    }
 }
 
 /// How an append's chunk sizes compare with the ones the archive records.
@@ -878,7 +928,8 @@ impl<F: Read + Write + Seek> ArchiveWriter<F> {
     /// As [`ContainerWriter::add_folder`].
     pub fn add_folder(&mut self, path: &str, meta: FileMeta) -> Result<()> {
         let meta = self.core.opts.record.keep(meta);
-        self.inner.add_folder(folder_entry(path, &meta)?)
+        let entry = folder_entry(path, &meta, &mut self.core.report)?;
+        self.inner.add_folder(entry)
     }
 
     /// Add an empty folder only when nothing the archive lists is at or
@@ -888,7 +939,8 @@ impl<F: Read + Write + Seek> ArchiveWriter<F> {
     /// As [`ContainerWriter::keep_folder`].
     pub fn keep_folder(&mut self, path: &str, meta: FileMeta) -> Result<bool> {
         let meta = self.core.opts.record.keep(meta);
-        self.inner.keep_folder(folder_entry(path, &meta)?)
+        let entry = folder_entry(path, &meta, &mut self.core.report)?;
+        self.inner.keep_folder(entry)
     }
 
     /// Whether `path` is an empty folder in the archive as this writer has
@@ -906,7 +958,7 @@ impl<F: Read + Write + Seek> ArchiveWriter<F> {
     /// recorded.
     pub fn add_link(&mut self, path: &str, target: &str, meta: FileMeta) -> Result<()> {
         let meta = self.core.opts.record.keep(meta);
-        let (modified, meta) = recorded(path, &meta)?;
+        let (modified, meta) = recorded(path, &meta, &mut self.core.report)?;
         self.inner.add_link(LinkEntry {
             path: path.to_owned(),
             target: target.to_owned(),
@@ -1022,7 +1074,7 @@ impl WriterCore {
     ) -> Result<()> {
         crate::container::check_path(path).map_err(|e| Error::Usage(e.to_string()))?;
         let meta = self.opts.record.keep(meta);
-        let (modified, rest) = recorded(path, &meta)?;
+        let (modified, rest) = recorded(path, &meta, &mut self.report)?;
         let (digest, size) = hash_reader(&self.digester, &mut open()?)?;
         let outcome = if sink.has_content(&digest) {
             sink.check_reuse(&digest, true)?;
@@ -2528,8 +2580,8 @@ impl Write for Tee<'_> {
 }
 
 /// The entry for an empty folder at `path`.
-fn folder_entry(path: &str, meta: &FileMeta) -> Result<FolderEntry> {
-    let (modified, rest) = recorded(path, meta)?;
+fn folder_entry(path: &str, meta: &FileMeta, report: &mut Report) -> Result<FolderEntry> {
+    let (modified, rest) = recorded(path, meta, report)?;
     Ok(FolderEntry {
         path: path.to_owned(),
         modified,

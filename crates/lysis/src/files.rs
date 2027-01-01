@@ -407,9 +407,10 @@ impl<R: std::io::Read + std::io::Seek> ArchiveReader<R> {
     /// on the way may be a symbolic link or a file. Then every file is
     /// decoded into a temp file in its folder and checked. Only when all of
     /// them are does any move into place; if one fails, the temp files and
-    /// the folders this call made are removed. Each file gets its
-    /// modification time and its permission bits, without setuid, setgid,
-    /// sticky, or group and other write.
+    /// the folders this call made are removed. Each file gets back what
+    /// `opts.restore` asks for: by default its times and its permission
+    /// bits less the umask, with no set-id or sticky bits (see
+    /// [`crate::restore::Restore`]).
     ///
     /// On Unix the folders are walked relative to open handles and never
     /// through a symbolic link, so another user who can write in `dir`
@@ -816,7 +817,7 @@ fn stage_and_commit(
         let name = parts.pop().unwrap_or_default();
         let (mut file, slot) = place.stage(&parts)?;
         report.bytes += reader.extract(&entry.path, &mut file)?;
-        let want = crate::restore::wanted(
+        let mut want = crate::restore::wanted(
             &opts.restore,
             entry.modified,
             entry.mode,
@@ -824,6 +825,9 @@ fn stage_and_commit(
             names,
             tally,
         );
+        // The temp file is made 0600; a file with no mode to set gets what
+        // a new file would.
+        want.mode = want.mode.or(Some(opts.restore.file_default()));
         crate::restore::apply(&file, &want, tally)?;
         file.sync_all()?;
         staged.push((slot, name));
@@ -897,6 +901,19 @@ mod imp {
 
     fn io(e: Errno) -> Error {
         Error::Io(e.into())
+    }
+
+    /// Whether only this user can add, remove or rename names in the
+    /// folder `at`: it is theirs, and others can't write in it, or it has
+    /// the sticky bit, which lets no one else remove their names.
+    fn private(at: &OwnedFd) -> bool {
+        const STICKY: u32 = 0o1000;
+        rustix::fs::fstat(at).is_ok_and(|st| {
+            #[allow(clippy::useless_conversion)] // a u16 on some systems
+            let mode = u32::from(st.st_mode);
+            st.st_uid == rustix::process::geteuid().as_raw()
+                && (mode & 0o022 == 0 || mode & STICKY != 0)
+        })
     }
 
     /// `t` for `utimensat`, or left as it is.
@@ -1055,8 +1072,16 @@ mod imp {
                 e
             };
             // Its owner first, then its times; a link has no mode of its
-            // own to set.
+            // own to set. The owner is set by name, so only in a folder no
+            // one else can swap the name in: theirs could be a hard link
+            // to a file this user may change the owner of.
             let unset = link.want.owner.and_then(|(uid, gid)| {
+                if !private(&at) {
+                    return Some(
+                        "a link's folder is one other users can write in, so its owner isn't set there"
+                            .into(),
+                    );
+                }
                 chownat(
                     &at,
                     temp.as_str(),
@@ -1217,6 +1242,9 @@ mod imp {
             };
             let target = self.walk(&dirs, false)?.join(name);
             let moved = if overwrite {
+                // A read-only file, as an earlier extract may have left it,
+                // can't be replaced until it isn't.
+                clear_read_only(&target);
                 temp.persist(&target)
             } else {
                 temp.persist_noclobber(&target)
@@ -1303,10 +1331,29 @@ mod imp {
         }
 
         fn abandon(&mut self) {
+            // A temp file given the archive's read-only attribute can't be
+            // removed until it isn't.
+            for (_, temp) in self.staged.iter().flatten() {
+                clear_read_only(temp);
+            }
             self.staged.clear();
             for made in std::mem::take(&mut self.made).into_iter().rev() {
                 let _ = fs::remove_dir(made);
             }
+        }
+    }
+
+    /// Take the read-only attribute off the file at `path`, if it is
+    /// there and has it; the move or removal after says if that failed.
+    fn clear_read_only(path: &Path) {
+        if let Ok(meta) = fs::symlink_metadata(path)
+            && meta.is_file()
+            && meta.permissions().readonly()
+        {
+            let mut p = meta.permissions();
+            #[allow(clippy::permissions_set_readonly_false)]
+            p.set_readonly(false);
+            let _ = fs::set_permissions(path, p);
         }
     }
 }
@@ -1727,16 +1774,34 @@ mod tests {
 
     #[test]
     fn all_nine_permission_bits_come_back_and_set_id_only_when_asked() {
-        let bytes = archive(&[(
-            "w",
-            b"x",
-            FileMeta {
-                modified: None,
-                mode: Some(0o6777),
-                ..FileMeta::default()
-            },
-        )]);
         let out = tempfile::tempdir().expect("out");
+        let (uid, gid) = owner_of_dir(out.path());
+        let me = |id: u64| {
+            Some(Principal {
+                id: Some(id),
+                name: None,
+            })
+        };
+        let bytes = archive(&[
+            (
+                "w",
+                b"x",
+                FileMeta {
+                    mode: Some(0o6777),
+                    owner: me(uid),
+                    group: me(gid),
+                    ..FileMeta::default()
+                },
+            ),
+            (
+                "n",
+                b"y",
+                FileMeta {
+                    mode: Some(0o6777),
+                    ..FileMeta::default()
+                },
+            ),
+        ]);
         reader(bytes.clone())
             .extract_to(out.path(), &ExtractOptions::default())
             .expect("extract");
@@ -1744,21 +1809,47 @@ mod tests {
         let setid = ExtractOptions {
             restore: crate::restore::Restore {
                 setid: true,
+                same_permissions: true,
                 ..crate::restore::Restore::default()
             },
             ..ExtractOptions::default()
         };
-        reader(bytes)
+        let report = reader(bytes)
             .extract_to(kept.path(), &setid)
             .expect("extract");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode =
-                |d: &Path| fs::metadata(d.join("w")).expect("m").permissions().mode() & 0o7777;
-            assert_eq!(mode(out.path()), 0o777);
-            assert_eq!(mode(kept.path()), 0o6777);
+            let mode = |d: &Path, f: &str| {
+                fs::metadata(d.join(f)).expect("m").permissions().mode() & 0o7777
+            };
+            assert_eq!(mode(out.path(), "w"), 0o755, "the umask applies");
+            assert_eq!(
+                mode(kept.path(), "w"),
+                0o6777,
+                "its owner is the recorded one"
+            );
+            assert_eq!(mode(kept.path(), "n"), 0o777, "no owner is recorded");
+            assert_eq!(
+                report.notes,
+                [
+                    "the set-id bits of 1 entry were left off, as its owner or group isn't the recorded one"
+                ]
+            );
         }
+    }
+
+    /// The uid and gid of `dir`, which this process made.
+    #[cfg(unix)]
+    fn owner_of_dir(dir: &Path) -> (u64, u64) {
+        use std::os::unix::fs::MetadataExt;
+        let m = fs::metadata(dir).expect("meta");
+        (m.uid().into(), m.gid().into())
+    }
+
+    #[cfg(not(unix))]
+    fn owner_of_dir(_dir: &Path) -> (u64, u64) {
+        (1, 1)
     }
 
     #[cfg(unix)]
@@ -1916,7 +2007,7 @@ mod tests {
         {
             use std::os::unix::fs::PermissionsExt;
             let mode = fs::metadata(&e).expect("meta").permissions().mode() & 0o7777;
-            assert_eq!(mode, 0o771, "setuid is dropped");
+            assert_eq!(mode, 0o751, "setuid and the umask's bits are dropped");
         }
         // A folder already there is fine, and keeps its own time.
         let opts = ExtractOptions {

@@ -563,6 +563,41 @@ fn tree_at<T>(files: &BTreeMap<String, T>, path: &str) -> Vec<String> {
         .collect()
 }
 
+/// What of `meta` a delta compares: all but the access and change times,
+/// which move when a file is only read (the append's own hashing does
+/// it) or its link count changes, so an append that compared them would
+/// list every entry again.
+fn lasting(meta: Option<&EntryMetadata>) -> Option<EntryMetadata> {
+    let m = EntryMetadata {
+        accessed: None,
+        changed: None,
+        ..meta?.clone()
+    };
+    (m != EntryMetadata::default()).then_some(m)
+}
+
+/// Whether a delta can leave out `new` because the base lists `base`.
+fn same_file(base: &FileEntry, new: &FileEntry) -> bool {
+    base.content == new.content
+        && base.modified == new.modified
+        && base.mode == new.mode
+        && lasting(base.meta.as_ref()) == lasting(new.meta.as_ref())
+}
+
+/// Whether a delta can leave out `new` because the base lists `base`.
+fn same_folder(base: &FolderEntry, new: &FolderEntry) -> bool {
+    base.modified == new.modified
+        && base.mode == new.mode
+        && lasting(base.meta.as_ref()) == lasting(new.meta.as_ref())
+}
+
+/// Whether a delta can leave out `new` because the base lists `base`.
+fn same_link(base: &LinkEntry, new: &LinkEntry) -> bool {
+    base.target == new.target
+        && base.modified == new.modified
+        && lasting(base.meta.as_ref()) == lasting(new.meta.as_ref())
+}
+
 /// Refuse the mode and metadata of the entry at `path` when the writer
 /// couldn't have written them: a mode past 12 bits, metadata with nothing
 /// in it, Windows attributes a program can't set, or a bad owner or group
@@ -602,6 +637,12 @@ fn check_meta(path: &str, mode: Option<u32>, meta: Option<&EntryMetadata>) -> Re
 pub(crate) fn principal_problem(p: &crate::format::Principal) -> Option<String> {
     if p.id.is_none() && p.name.is_none() {
         return Some("an owner or group has neither an id nor a name".into());
+    }
+    if p.id.is_some_and(|id| id >= u64::from(u32::MAX)) {
+        return Some(format!(
+            "an owner or group id is past {}, which no system gives out",
+            u32::MAX - 1
+        ));
     }
     let name = p.name.as_deref()?;
     if name.is_empty() {
@@ -3069,17 +3110,17 @@ impl WriterState {
                         .collect(),
                     self.files
                         .into_iter()
-                        .filter(|(p, f)| base.files.get(p) != Some(f))
+                        .filter(|(p, f)| !base.files.get(p).is_some_and(|b| same_file(b, f)))
                         .map(|(_, f)| f)
                         .collect(),
                     self.folders
                         .into_iter()
-                        .filter(|(p, f)| base.folders.get(p) != Some(f))
+                        .filter(|(p, f)| !base.folders.get(p).is_some_and(|b| same_folder(b, f)))
                         .map(|(_, f)| f)
                         .collect(),
                     self.links
                         .into_iter()
-                        .filter(|(p, l)| base.links.get(p) != Some(l))
+                        .filter(|(p, l)| !base.links.get(p).is_some_and(|b| same_link(b, l)))
                         .map(|(_, l)| l)
                         .collect(),
                     (!removed.is_empty()).then_some(removed),

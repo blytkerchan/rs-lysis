@@ -36,6 +36,13 @@ pub struct Restore {
     /// Windows' read-only, hidden, system and archive attributes, on
     /// Windows.
     pub win_attributes: bool,
+    /// Set the recorded permission bits exactly. Otherwise `umask` takes
+    /// bits away, as `tar` does for anyone but root.
+    pub same_permissions: bool,
+    /// The bits a file or folder isn't given: the umask of the user who
+    /// runs the extract. It also gives a file the archive records no mode
+    /// for its bits, 0o666 without these.
+    pub umask: u32,
 }
 
 impl Default for Restore {
@@ -46,6 +53,8 @@ impl Default for Restore {
             setid: false,
             owner: None,
             win_attributes: true,
+            same_permissions: false,
+            umask: 0o022,
         }
     }
 }
@@ -76,9 +85,8 @@ impl std::str::FromStr for Restore {
         let mut r = Self {
             times: false,
             mode: false,
-            setid: false,
-            owner: None,
             win_attributes: false,
+            ..Self::default()
         };
         for word in s.split(',').map(str::trim).filter(|w| *w != "none") {
             match word {
@@ -119,6 +127,25 @@ impl OwnerBy {
     }
 }
 
+impl Restore {
+    /// The permission bits the umask takes away, unless the bits are set
+    /// exactly.
+    const fn taken(&self) -> u32 {
+        if self.same_permissions {
+            0
+        } else {
+            self.umask & PERMISSION_BITS
+        }
+    }
+
+    /// The mode of a file the archive records no mode for, or whose mode
+    /// isn't set back: 0o666 without the umask, as a new file gets.
+    #[must_use]
+    pub const fn file_default(&self) -> u32 {
+        0o666 & !(self.umask & PERMISSION_BITS)
+    }
+}
+
 /// How an owner or group is found on this system: `owner-by`.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum OwnerBy {
@@ -134,6 +161,9 @@ pub enum OwnerBy {
 pub(crate) struct Wanted {
     /// The owner's and group's ids, when either is to be set.
     pub owner: Option<(Option<u32>, Option<u32>)>,
+    /// The ids the set-uid and set-gid bits are kept for: the entry must
+    /// end up owned by them, or the bit is left off.
+    pub setid_for: (Option<u32>, Option<u32>),
     pub mode: Option<u32>,
     pub modified: Option<SystemTime>,
     pub accessed: Option<SystemTime>,
@@ -146,10 +176,12 @@ pub(crate) struct Wanted {
 /// What went unset across a run, for one note each.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct Tally {
-    unknown_owners: usize,
-    unknown_groups: usize,
+    /// The owner and group names not known here, each once.
+    unknown_owners: std::collections::BTreeSet<String>,
+    unknown_groups: std::collections::BTreeSet<String>,
     owners_unset: usize,
     first_error: Option<String>,
+    setid_dropped: usize,
 }
 
 impl Tally {
@@ -176,10 +208,22 @@ impl Tally {
             let entries = if n == 1 { "entry" } else { "entries" };
             format!("the owner of {n} {entries} couldn't be set: {why}")
         });
+        let dropped = (self.setid_dropped > 0).then(|| {
+            let n = self.setid_dropped;
+            let (entries, its) = if n == 1 {
+                ("entry", "its")
+            } else {
+                ("entries", "their")
+            };
+            format!(
+                "the set-id bits of {n} {entries} were left off, as {its} owner or group isn't the recorded one"
+            )
+        });
         [
-            names(self.unknown_owners, "owner"),
-            names(self.unknown_groups, "group"),
+            names(self.unknown_owners.len(), "owner"),
+            names(self.unknown_groups.len(), "group"),
             unset,
+            dropped,
         ]
         .into_iter()
         .flatten()
@@ -204,12 +248,17 @@ pub(crate) fn wanted(
     } else {
         PERMISSION_BITS
     };
+    let owner = restore
+        .owner
+        .filter(|_| OWNERS_SET_HERE)
+        .and_then(|by| owner_ids(&meta, by, names, tally));
+    let recorded = |p: &Option<Principal>| p.as_ref().and_then(|p| usable(p.id));
     Wanted {
-        owner: restore
-            .owner
-            .filter(|_| OWNERS_SET_HERE)
-            .and_then(|by| owner_ids(&meta, by, names, tally)),
-        mode: mode.filter(|_| restore.mode).map(|m| m & bits),
+        setid_for: owner.unwrap_or((recorded(&meta.owner), recorded(&meta.group))),
+        owner,
+        mode: mode
+            .filter(|_| restore.mode)
+            .map(|m| m & bits & !restore.taken()),
         modified: time(modified),
         accessed: time(meta.accessed),
         created: time(meta.created),
@@ -233,27 +282,38 @@ fn owner_ids(
 ) -> Option<(Option<u32>, Option<u32>)> {
     let uid = meta.owner.as_ref().and_then(|p| {
         let (id, unknown) = id_of(p, by, |n| names.user_id(n));
-        tally.unknown_owners += usize::from(unknown);
+        tally.unknown_owners.extend(unknown);
         id
     });
     let gid = meta.group.as_ref().and_then(|p| {
         let (id, unknown) = id_of(p, by, |n| names.group_id(n));
-        tally.unknown_groups += usize::from(unknown);
+        tally.unknown_groups.extend(unknown);
         id
     });
     (uid.is_some() || gid.is_some()).then_some((uid, gid))
 }
 
-/// The id `p` has here, and whether its name was recorded but isn't known
+/// `id` as an id this system can set: none past `u32::MAX - 1`, as
+/// `u32::MAX` means "leave it as it is" to `chown`.
+fn usable(id: Option<u64>) -> Option<u32> {
+    id.and_then(|id| u32::try_from(id).ok())
+        .filter(|id| *id != u32::MAX)
+}
+
+/// The id `p` has here, and its name when it was recorded but isn't known
 /// here. An id too large for this system is none.
-fn id_of(p: &Principal, by: OwnerBy, lookup: impl Fn(&str) -> Option<u32>) -> (Option<u32>, bool) {
-    let recorded = p.id.and_then(|id| u32::try_from(id).ok());
+fn id_of(
+    p: &Principal,
+    by: OwnerBy,
+    lookup: impl Fn(&str) -> Option<u32>,
+) -> (Option<u32>, Option<String>) {
+    let recorded = usable(p.id);
     match (by, p.name.as_deref()) {
         (OwnerBy::Name, Some(name)) => match lookup(name) {
-            Some(id) => (Some(id), false),
-            None => (recorded, true),
+            Some(id) => (Some(id), None),
+            None => (recorded, Some(name.to_owned())),
         },
-        _ => (recorded, false),
+        _ => (recorded, None),
     }
 }
 
@@ -271,7 +331,11 @@ pub(crate) fn apply(file: &fs::File, want: &Wanted, tally: &mut Tally) -> Result
         tally.unset(e.to_string());
     }
     if let Some(m) = want.mode {
-        set_mode(file, m)?;
+        let kept = setid_kept(m, want.setid_for, owner_of(file)?);
+        if kept != m {
+            tally.setid_dropped += 1;
+        }
+        set_mode(file, kept)?;
     }
     if let Some(times) = file_times(want) {
         file.set_times(times)?;
@@ -280,6 +344,36 @@ pub(crate) fn apply(file: &fs::File, want: &Wanted, tally: &mut Tally) -> Result
         set_win_attributes(file, a)?;
     }
     Ok(())
+}
+
+/// The set-uid bit of `mode`: kept only when `owner` (the entry's uid and
+/// gid as it ends up) is the uid in `want`; the set-gid bit likewise for
+/// the gid. So a set-id entry whose owner wasn't set, or wasn't recorded,
+/// never becomes set-id for whoever runs the extract.
+const fn setid_kept(mode: u32, want: (Option<u32>, Option<u32>), owner: (u32, u32)) -> u32 {
+    const SETUID: u32 = 0o4000;
+    const SETGID: u32 = 0o2000;
+    let mut m = mode;
+    if !matches!(want.0, Some(uid) if uid == owner.0) {
+        m &= !SETUID;
+    }
+    if !matches!(want.1, Some(gid) if gid == owner.1) {
+        m &= !SETGID;
+    }
+    m
+}
+
+#[cfg(unix)]
+fn owner_of(file: &fs::File) -> std::io::Result<(u32, u32)> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = file.metadata()?;
+    Ok((meta.uid(), meta.gid()))
+}
+
+/// Windows has no set-id bits to keep; any owner reads as a match.
+#[cfg(not(unix))]
+const fn owner_of(_file: &fs::File) -> std::io::Result<(u32, u32)> {
+    Ok((0, 0))
 }
 
 /// The times to set, if any.
@@ -418,6 +512,28 @@ mod tests {
     }
 
     #[test]
+    fn set_id_bits_need_their_owner() {
+        assert_eq!(setid_kept(0o6755, (Some(1), Some(2)), (1, 2)), 0o6755);
+        assert_eq!(setid_kept(0o6755, (Some(1), Some(2)), (0, 2)), 0o2755);
+        assert_eq!(setid_kept(0o6755, (Some(1), None), (1, 2)), 0o4755);
+        assert_eq!(setid_kept(0o7755, (None, None), (0, 0)), 0o1755);
+        assert_eq!(usable(Some(u64::from(u32::MAX))), None);
+        assert_eq!(usable(Some(7)), Some(7));
+        let mut t = Tally {
+            setid_dropped: 1,
+            ..Tally::default()
+        };
+        assert_eq!(
+            t.notes(),
+            [
+                "the set-id bits of 1 entry were left off, as its owner or group isn't the recorded one"
+            ]
+        );
+        t.setid_dropped = 2;
+        assert!(t.notes()[0].starts_with("the set-id bits of 2 entries"));
+    }
+
+    #[test]
     fn lists_parse_and_show() {
         let r: Restore = "times, win-attributes".parse().expect("list");
         assert_eq!(r.names(), ["times", "win-attributes"]);
@@ -434,8 +550,7 @@ mod tests {
     #[test]
     fn notes_count_what_went_unset() {
         let mut t = Tally {
-            unknown_owners: 2,
-            unknown_groups: 0,
+            unknown_owners: ["a".into(), "b".into()].into(),
             ..Tally::default()
         };
         t.unset("not permitted".into());
@@ -456,7 +571,13 @@ mod tests {
     fn the_mode_keeps_set_id_bits_only_when_asked() {
         let mut tally = Tally::default();
         let n = names();
-        let plain = wanted(
+        let exact = Restore {
+            same_permissions: true,
+            ..Restore::default()
+        };
+        let plain = wanted(&exact, None, Some(0o4777), None, &n, &mut tally);
+        assert_eq!(plain.mode, Some(0o777));
+        let masked = wanted(
             &Restore::default(),
             None,
             Some(0o4777),
@@ -464,10 +585,11 @@ mod tests {
             &n,
             &mut tally,
         );
-        assert_eq!(plain.mode, Some(0o777));
+        assert_eq!(masked.mode, Some(0o755));
+        assert_eq!(Restore::default().file_default(), 0o644);
         let setid = Restore {
             setid: true,
-            ..Restore::default()
+            ..exact
         };
         let kept = wanted(&setid, None, Some(0o4777), None, &n, &mut tally);
         assert_eq!(kept.mode, Some(0o4777));
