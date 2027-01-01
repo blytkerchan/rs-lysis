@@ -5051,12 +5051,32 @@ fn open_with_max(
     )
 }
 
-#[then(expr = "opening the archive with max-manifest {int} KiB fails, saying {string}")]
-fn open_max_fails(world: &mut LibWorld, kib: u64, want: String) {
-    let Err(err) = open_with_max(world, kib * 1024) else {
+#[then(
+    expr = "opening the archive with max-manifest just under the newest manifest's DER fails, saying {string}"
+)]
+fn open_under_newest_fails(world: &mut LibWorld, want: String) {
+    let der = lysis::container::unpack_manifest(&newest_value(world), 1 << 30)
+        .expect("manifest")
+        .to_der()
+        .expect("der")
+        .len() as u64;
+    // The stored frame is well under it, so the frame's own size is what
+    // is refused.
+    assert!((newest_value(world).len() as u64) < der - 1);
+    let Err(err) = open_with_max(world, der - 1) else {
         panic!("should fail");
     };
     contains(&err.to_string(), &want);
+}
+
+#[when("the newest manifest record holds its DER as its octets, with a trailer that matches")]
+fn newest_der_in_octets(world: &mut LibWorld) {
+    let der = container(world).manifest().to_der().expect("der");
+    let value = lysis::der::asn1::OctetString::new(der)
+        .expect("octets")
+        .to_der()
+        .expect("der");
+    replace_newest_value(world, &value);
 }
 
 /// The DER size of every manifest of the chain together.

@@ -23,10 +23,15 @@ Feature: Compressed manifests
     Given an archive holding 200 files named like "photos/2026/IMG_0001.jpg", written at manifest level 1
     Then the archive opens and lists 200 files
 
-  Scenario: A manifest record that isn't a zstd frame is refused
+  Scenario: A manifest record that holds the DER itself is refused
     Given an archive holding "a.txt" containing "hello"
     When the newest manifest record is replaced by its DER, with a trailer that matches
     Then opening the archive fails, saying "the manifest doesn't decode"
+
+  Scenario: A manifest record whose octets aren't a zstd frame is refused
+    Given an archive holding "a.txt" containing "hello"
+    When the newest manifest record holds its DER as its octets, with a trailer that matches
+    Then opening the archive fails, saying "doesn't say how large it is"
 
   Scenario: Octets after the manifest's frame are refused
     Given an archive holding "a.txt" containing "hello"
@@ -35,7 +40,7 @@ Feature: Compressed manifests
 
   Scenario: A manifest that decodes past max-manifest is refused
     Given an archive holding 200 files named like "photos/2026/IMG_0001.jpg"
-    Then opening the archive with max-manifest 4 KiB fails, saying "the manifest is too large"
+    Then opening the archive with max-manifest just under the newest manifest's DER fails, saying "the manifest is too large"
 
   Scenario: The chain's manifests count together by their decoded size
     Given an archive holding 60 files named like "a/f0001.txt"

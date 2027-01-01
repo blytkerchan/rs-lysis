@@ -1414,7 +1414,7 @@ impl OpenState {
         if plain.len() as u64 > max_packed_manifest(max_manifest) {
             return format_err("the manifest is too large");
         }
-        let der = zeroize::Zeroizing::new(unpack_der(&plain, max_manifest)?);
+        let der = unpack_der(&plain, max_manifest)?;
         let m = Manifest::from_der(&der)?;
         if m.previous != previous.as_ref().map(|p| p.offset)
             || m.previous_digest.as_ref() != previous.as_ref().map(|p| &p.digest)
@@ -1455,7 +1455,7 @@ struct ReaderState {
     newest: Manifest,
     /// What each manifest of the chain changed, oldest first.
     history: Vec<Delta>,
-    /// The stored sizes of every manifest of the chain, together.
+    /// The DER sizes of every manifest of the chain, together.
     manifests_total: u64,
     manifest_offset: u64,
     /// The newest manifest's digest, as the trailer gave it and as checked.
@@ -1537,12 +1537,14 @@ fn max_packed_manifest(max_manifest: u64) -> u64 {
         .saturating_add(64)
 }
 
-/// An older manifest too large by itself, named by its offset.
+/// An older manifest too large for what is left of max-manifest, named by
+/// its offset.
 fn named_at(e: Error, offset: u64) -> Error {
     match e {
-        Error::Format(m) if m == "the manifest is too large" => {
-            Error::Format(format!("the manifest at {offset} is too large"))
-        }
+        Error::Format(m) if m == "the manifest is too large" => Error::Format(format!(
+            "the manifests are too large: together they pass max-manifest, \
+             and the manifest at {offset} is too large for what is left"
+        )),
         other => other,
     }
 }
@@ -1558,7 +1560,7 @@ pub const MANIFEST_ZSTD_LEVEL: u32 = 19;
 ///
 /// When the manifest doesn't encode or zstd fails.
 pub fn pack_manifest(manifest: &Manifest, level: u32) -> Result<Vec<u8>> {
-    let der = manifest.to_der()?;
+    let der = zeroize::Zeroizing::new(manifest.to_der()?);
     let level = i32::try_from(level).unwrap_or(i32::MAX);
     Ok(zstd::bulk::compress(&der, level)?)
 }
@@ -1606,32 +1608,42 @@ pub fn unpack_manifest(value: &[u8], max: u64) -> Result<Manifest> {
     Ok(Manifest::from_der(&der)?)
 }
 
-/// The DER in `packed`; see [`unpack_manifest`].
-fn unpack_der(packed: &[u8], max: u64) -> Result<Vec<u8>> {
-    // A frame that says it holds more than `max` is too large, whatever
-    // window it asks for.
-    if let Ok(Some(n)) = zstd::zstd_safe::get_frame_content_size(packed)
-        && n > max
-    {
+/// The DER in `packed`; see [`unpack_manifest`]. The frame must say how
+/// much it holds, at most `max` octets, and take no more room than zstd
+/// needs for that much (so it can't be padded out), and nothing may
+/// follow it. It is decoded in one pass into a buffer of exactly that
+/// size, which is wiped when dropped, so no copy of it is left behind in
+/// this crate's memory (zstd's own context buffers aren't wiped).
+fn unpack_der(packed: &[u8], max: u64) -> Result<zeroize::Zeroizing<Vec<u8>>> {
+    let undecodable = || Error::Format("the manifest doesn't decode".into());
+    let bad = || Err(undecodable());
+    let Ok(Some(size)) = zstd::zstd_safe::get_frame_content_size(packed) else {
+        return format_err("the manifest's zstd frame doesn't say how large it is");
+    };
+    // DER can't say a length past u32::MAX.
+    if size > max || size > u64::from(u32::MAX) {
         return format_err("the manifest is too large");
     }
-    let mut dec = zstd::stream::read::Decoder::with_buffer(packed)
-        .map_err(|_| Error::Format("the manifest doesn't decode".into()))?
-        .single_frame();
-    dec.window_log_max(manifest_window_log(max))
-        .map_err(|_| Error::Format("the manifest doesn't decode".into()))?;
-    let mut der = Vec::new();
-    let read = (&mut dec).take(max.saturating_add(1)).read_to_end(&mut der);
-    if read.is_err() {
-        return format_err("the manifest doesn't decode");
+    match zstd::zstd_safe::find_frame_compressed_size(packed) {
+        Ok(n) if n == packed.len() => {}
+        Ok(_) => return format_err("octets after the manifest's zstd frame"),
+        Err(_) => return bad(),
     }
-    if der.len() as u64 > max {
+    if packed.len() as u64 > max_packed_manifest(size) {
+        return format_err("the manifest's zstd frame is larger than it needs to be");
+    }
+    let Ok(size) = usize::try_from(size) else {
         return format_err("the manifest is too large");
+    };
+    let mut dec = zstd::bulk::Decompressor::new().map_err(|_| undecodable())?;
+    if dec.window_log_max(manifest_window_log(max)).is_err() {
+        return bad();
     }
-    if !dec.finish().is_empty() {
-        return format_err("octets after the manifest's zstd frame");
+    let mut der = zeroize::Zeroizing::new(Vec::with_capacity(size));
+    match dec.decompress_to_buffer(packed, &mut *der) {
+        Ok(n) if n == size => Ok(der),
+        _ => bad(),
     }
-    Ok(der)
 }
 
 /// The largest window a manifest of at most `max` octets needs: the
@@ -1923,6 +1935,9 @@ impl ReaderState {
             if len > most {
                 return format_err(format!("the manifest at {offset} is too large"));
             }
+            // What is left of max-manifest for this one to decode to, so
+            // the manifests held never pass it.
+            let room = self.max_manifest.saturating_sub(total);
             inner.seek(SeekFrom::Start(offset + hdr))?;
             let value = read_value(inner, len)?;
             let kind = if sealed.is_some() {
@@ -1952,7 +1967,7 @@ impl ReaderState {
                         }
                     };
                     let m = st
-                        .unseal(&sm, offset, before, self.max_manifest)
+                        .unseal(&sm, offset, before, room)
                         .map_err(|e| named_at(e, offset))?;
                     check_manifest(
                         &m,
@@ -1963,9 +1978,7 @@ impl ReaderState {
                     )?;
                     m
                 }
-                None => {
-                    unpack_manifest(&value, self.max_manifest).map_err(|e| named_at(e, offset))?
-                }
+                None => unpack_manifest(&value, room).map_err(|e| named_at(e, offset))?,
             };
             total = total.saturating_add(der_len(&m)?);
             if total > self.max_manifest {
@@ -2620,7 +2633,7 @@ struct Base {
     files: BTreeMap<String, FileEntry>,
     folders: BTreeMap<String, FolderEntry>,
     links: BTreeMap<String, LinkEntry>,
-    /// The stored sizes of the chain's manifests, together.
+    /// The DER sizes of the chain's manifests, together.
     manifests_total: u64,
 }
 
@@ -4300,6 +4313,72 @@ mod tests {
     }
 
     #[test]
+    fn a_manifest_frame_is_held_to_its_rules() {
+        let der: Vec<u8> = (0..600u32).flat_map(|i| (i % 7).to_be_bytes()).collect();
+        let frame = zstd::bulk::compress(&der, 3).expect("zstd");
+        let err =
+            |packed: &[u8], max: u64| unpack_der(packed, max).expect_err("refused").to_string();
+        assert_eq!(
+            &*unpack_der(&frame, der.len() as u64).expect("decodes"),
+            &der
+        );
+        assert!(err(&frame, der.len() as u64 - 1).contains("too large"));
+        // No content size in the frame.
+        let mut c = zstd::bulk::Compressor::new(3).expect("zstd");
+        c.include_contentsize(false).expect("size");
+        let sizeless = c.compress(&der).expect("zstd");
+        assert!(err(&sizeless, 1 << 20).contains("doesn't say how large it is"));
+        // A second frame, or a skippable one, after it.
+        let two = [frame.clone(), frame.clone()].concat();
+        assert!(err(&two, 1 << 20).contains("octets after"));
+        let skippable = [&frame[..], &[0x50, 0x2a, 0x4d, 0x18, 1, 0, 0, 0, 9]].concat();
+        assert!(err(&skippable, 1 << 20).contains("octets after"));
+        // Cut short.
+        assert!(err(&frame[..frame.len() - 2], 1 << 20).contains("doesn't decode"));
+        // Padded out with empty raw blocks: a single-segment frame of the
+        // DER, 600 empty blocks, then the DER as the last block.
+        let mut padded = vec![0x28, 0xb5, 0x2f, 0xfd, 0x60];
+        padded.extend(u16::try_from(der.len() - 256).expect("small").to_le_bytes());
+        for _ in 0..600 {
+            padded.extend([0, 0, 0]);
+        }
+        let last = (u32::try_from(der.len()).expect("small") << 3) | 1;
+        padded.extend(&last.to_le_bytes()[..3]);
+        padded.extend(&der);
+        assert!(err(&padded, 1 << 20).contains("larger than it needs to be"));
+        // A frame that says more than DER can hold.
+        assert_eq!(manifest_window_log(1024), 10);
+        assert_eq!(manifest_window_log(1 << 30), 30);
+        assert_eq!(manifest_window_log(16 << 30), 31);
+        // The record's wrapper must be one OCTET STRING.
+        assert!(
+            unpack_manifest(&der, 1 << 20)
+                .expect_err("not octets")
+                .to_string()
+                .contains("doesn't decode")
+        );
+    }
+
+    #[test]
+    fn the_writer_compresses_its_manifest_at_its_level() {
+        let frame_at = |level| {
+            let mut w =
+                ContainerWriter::create(Cursor::new(Vec::new()), &header(HashAlgorithm::Sha2_256))
+                    .expect("create");
+            w.set_manifest_zstd_level(level);
+            for i in 0..40 {
+                add_stored(&mut w, &format!("photos/IMG_{i:04}.jpg"), b"x");
+            }
+            let bytes = w.finish().expect("finish").into_inner();
+            let t = read_trailer(&mut Cursor::new(&bytes[..])).expect("trailer");
+            bytes[usize::try_from(t.manifest_offset).expect("s")
+                ..usize::try_from(t.trailer_offset).expect("s")]
+                .to_vec()
+        };
+        assert_ne!(frame_at(1), frame_at(19));
+    }
+
+    #[test]
     fn a_corrupted_manifest_is_detected() {
         let mut bytes = sample(HashAlgorithm::Sha2_256);
         let t = read_trailer(&mut Cursor::new(&bytes[..])).expect("trailer");
@@ -4425,42 +4504,55 @@ mod tests {
         out
     }
 
-    /// A manifest record for `m` of exactly `len` octets, so it can take
-    /// another's place without moving what follows: some zstd level, with
-    /// or without a checksum and the content size, gives it.
-    fn record_of_len(m: &Manifest, len: usize) -> Vec<u8> {
-        let der = m.to_der().expect("der");
-        for level in (-7..=22).filter(|l| *l != 0) {
-            for (checksum, size) in [(false, true), (true, true), (false, false), (true, false)] {
-                let mut c = zstd::bulk::Compressor::new(level).expect("zstd");
-                c.include_checksum(checksum).expect("checksum");
-                c.include_contentsize(size).expect("size");
-                let frame = c.compress(&der).expect("zstd");
-                let rec = plain_manifest_record(&frame).expect("record");
-                let decodes = unpack_der(&frame, 1 << 30).is_ok_and(|d| d == der);
-                if rec.len() == len && decodes {
-                    return rec;
+    /// Rewrite the manifest at `offset` (an older one) with `f`, and move
+    /// every record after it to match: later manifests get their blob and
+    /// `previous` offsets moved, and each trailer is made again. Their
+    /// `previousDigest` is left as it was, as a writer that didn't know
+    /// would leave it.
+    fn patch_older(bytes: &[u8], offset: u64, f: impl FnOnce(&mut Manifest)) -> Vec<u8> {
+        let spans = walk_records(&mut Cursor::new(bytes)).expect("walk");
+        let value_of = |s: &RecordSpan| {
+            let rec = &bytes[usize::try_from(s.offset).expect("s")
+                ..usize::try_from(s.offset + s.len).expect("s")];
+            let h = if rec[1] < 0x80 {
+                2
+            } else {
+                2 + usize::from(rec[1] & 0x7f)
+            };
+            rec[h..].to_vec()
+        };
+        let mut f = Some(f);
+        let mut out = Vec::new();
+        let mut moved = BTreeMap::new();
+        let mut last = None;
+        for s in &spans {
+            let at = out.len() as u64;
+            moved.insert(s.offset, at);
+            match s.kind {
+                RecordKind::Manifest if s.offset >= offset => {
+                    let mut m = unpack_manifest(&value_of(s), 1 << 30).expect("manifest");
+                    if s.offset == offset {
+                        (f.take().expect("once"))(&mut m);
+                    }
+                    for b in &mut m.blobs {
+                        b.offset = moved[&b.offset];
+                    }
+                    m.previous = m.previous.map(|p| moved[&p]);
+                    let hash = m.header_digest.check_plain("h").expect("plain");
+                    let rec = manifest_record(&m).expect("manifest");
+                    last = Some((at, Digest::of(hash, &rec)));
+                    out.extend(&rec);
                 }
+                RecordKind::Trailer if s.offset > offset => {
+                    let (mo, d) = last.take().expect("a manifest before");
+                    out.extend(Trailer::record(mo, d).expect("trailer"));
+                }
+                _ => out.extend(
+                    &bytes[usize::try_from(s.offset).expect("s")
+                        ..usize::try_from(s.offset + s.len).expect("s")],
+                ),
             }
         }
-        panic!("no frame of {len} octets for this manifest");
-    }
-
-    /// Rewrite the manifest at `offset` (an older one) in place, with its
-    /// trailer resealed; the change must keep its length.
-    fn patch_older(bytes: &[u8], offset: u64, f: impl FnOnce(&mut Manifest)) -> Vec<u8> {
-        let mut cur = Cursor::new(bytes);
-        let (hdr, len) = read_record_head_at(&mut cur, offset, RecordKind::Manifest).expect("head");
-        let start = usize::try_from(offset).expect("small");
-        let end = start + usize::try_from(hdr + len).expect("small");
-        let mut m = unpack_manifest(&bytes[start + hdr as usize..end], 1 << 30).expect("manifest");
-        let hash = m.header_digest.check_plain("h").expect("plain");
-        f(&mut m);
-        let rec = record_of_len(&m, end - start);
-        let trailer = Trailer::record(offset, Digest::of(hash, &rec)).expect("trailer");
-        let mut out = bytes.to_vec();
-        out[start..end].copy_from_slice(&rec);
-        out[end..end + trailer.len()].copy_from_slice(&trailer);
         out
     }
 
