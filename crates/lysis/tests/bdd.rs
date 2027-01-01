@@ -3934,7 +3934,9 @@ fn history_entry(world: &mut LibWorld, n: usize, how: String, path: String) {
         "removes" => &d.removed,
         "doesn't" => {
             assert!(
-                !d.added.contains(&path) && !d.replaced.contains(&path) && !d.removed.contains(&path),
+                !d.added.contains(&path)
+                    && !d.replaced.contains(&path)
+                    && !d.removed.contains(&path),
                 "{d:?}"
             );
             return;
@@ -4103,10 +4105,14 @@ fn disk_folder_with_mode(world: &mut LibWorld, file: String, folder: String, mod
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().expect("dir");
     let at = dir.path().join(&file);
-    fs::create_dir_all(at.parent().expect("a folder")).expect("folders");
-    fs::write(&at, "data").expect("write");
+    std::fs::create_dir_all(at.parent().expect("a folder")).expect("folders");
+    std::fs::write(&at, "data").expect("write");
     let mode = u32::from_str_radix(&mode, 8).expect("octal");
-    fs::set_permissions(dir.path().join(&folder), fs::Permissions::from_mode(mode)).expect("chmod");
+    std::fs::set_permissions(
+        dir.path().join(&folder),
+        std::fs::Permissions::from_mode(mode),
+    )
+    .expect("chmod");
     world.disk = Some((dir, folder));
 }
 
@@ -4127,16 +4133,18 @@ fn collect_and_archive(world: &mut LibWorld) {
     let found = lysis::files::collect_in(dir.path(), &[root.into()]).expect("collect");
     let mut w = ArchiveWriter::create(Cursor::new(Vec::new()), Options::default()).expect("create");
     for f in &found.files {
-        w.add_file(&f.archive_path, &f.path, f.meta.clone()).expect("file");
+        w.add_file(&f.archive_path, &f.path, f.meta.clone())
+            .expect("file");
     }
     for f in &found.folders {
-        w.add_folder(&f.archive_path, f.meta.clone()).expect("folder");
+        w.add_folder(&f.archive_path, f.meta.clone())
+            .expect("folder");
     }
     let (cur, _) = w.finish().expect("finish");
     world.archive = cur.into_inner();
 }
 
-#[then(expr = "the archive lists the folder {string} with the mode 0o{int}")]
+#[then(expr = "the folder {string} is listed with the mode 0o{int}")]
 fn lists_folder_mode(world: &mut LibWorld, path: String, mode: String) {
     let m = container(world);
     let f = m

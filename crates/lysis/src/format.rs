@@ -603,10 +603,11 @@ pub struct Manifest {
     /// index. Each append keeps the previous table and adds at the end.
     #[asn1(context_specific = "4", optional = "true")]
     pub transforms_used: Option<Vec<TransformUse>>,
-    /// The empty folders this delta adds, sorted by path, with no
-    /// duplicates.
+    /// The folders this delta adds or replaces, empty or not, sorted by
+    /// path, with no duplicates. A folder is empty when no entry lies
+    /// under it.
     #[asn1(context_specific = "5", optional = "true")]
-    pub empty_folders: Option<Vec<FolderEntry>>,
+    pub folders: Option<Vec<FolderEntry>>,
     /// The paths of files, empty folders and links this delta takes away
     /// from the tree before it, sorted and unique; each must be there, and
     /// none may also be added here.
@@ -976,7 +977,7 @@ mod tests {
                 format_version: 1,
                 implementation: "lysis-preflate 0.1.0; preflate-rs 0.7.6".into(),
             }]),
-            empty_folders: Some(vec![FolderEntry {
+            folders: Some(vec![FolderEntry {
                 meta: None,
                 path: "e".into(),
                 modified: None,

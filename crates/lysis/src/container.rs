@@ -431,13 +431,13 @@ fn check_manifest(
         check_content_digest(&f.content, keyed, "a file entry")?;
         check_meta(&f.path, f.mode, f.meta.as_ref(), limits)?;
     }
-    if let Some(folders) = &m.empty_folders {
+    if let Some(folders) = &m.folders {
         if folders.is_empty() {
-            return format_err("a manifest's empty folders, when present, are not empty");
+            return format_err("a manifest's folders, when present, are not empty");
         }
         for w in folders.windows(2) {
             if w[0].path.as_bytes() >= w[1].path.as_bytes() {
-                return format_err("a manifest's empty folders are not sorted and unique");
+                return format_err("a manifest's folders are not sorted and unique");
             }
         }
         for f in folders {
@@ -515,7 +515,12 @@ struct Tree {
 /// Only the moved paths are checked, so names that already collide
 /// elsewhere in the archive can be fixed one rename at a time.
 #[cfg(any(windows, target_os = "macos"))]
-fn check_rename_here(paths: &[&str], moved: &[(String, String)], new: &str) -> Result<()> {
+fn check_rename_here(
+    paths: &[&str],
+    folders: &[&str],
+    moved: &[(String, String)],
+    new: &str,
+) -> Result<()> {
     let targets: std::collections::BTreeSet<&str> = moved.iter().map(|(_, t)| t.as_str()).collect();
     let others: Vec<&str> = paths
         .iter()
@@ -534,7 +539,7 @@ fn check_rename_here(paths: &[&str], moved: &[(String, String)], new: &str) -> R
                     .strip_prefix(o.as_str())
                     .is_some_and(|r| r.starts_with('/'))
         }));
-        crate::files::collisions(&pair, true)?;
+        crate::files::collisions(&pair, folders, true)?;
     }
     if cfg!(windows)
         && let Some(bad) = new.split('/').find(|c| crate::files::windows_refuses(c))
@@ -548,7 +553,12 @@ fn check_rename_here(paths: &[&str], moved: &[(String, String)], new: &str) -> R
 
 #[cfg(not(any(windows, target_os = "macos")))]
 #[allow(clippy::unnecessary_wraps)]
-const fn check_rename_here(_paths: &[&str], _moved: &[(String, String)], _new: &str) -> Result<()> {
+const fn check_rename_here(
+    _paths: &[&str],
+    _folders: &[&str],
+    _moved: &[(String, String)],
+    _new: &str,
+) -> Result<()> {
     Ok(())
 }
 
@@ -782,17 +792,17 @@ fn check_links(links: &BTreeMap<String, LinkEntry>, max: u64) -> Result<()> {
     }
 }
 
-/// An empty folder entry under `path`, as a problem to name.
+/// A folder entry under `path`, where a file goes, as a problem to name.
 fn folder_under<T>(folders: &BTreeMap<String, T>, path: &str) -> Option<String> {
     tree_at(folders, path)
         .into_iter()
         .find(|f| f != path)
-        .map(|f| format!("the empty folder {f:?} where {path:?} goes"))
+        .map(|f| format!("both a file {path:?} and {f:?} under it"))
 }
 
 /// What is wrong with `path`, an entry just added among `files`, `folders`
-/// and `links`: anything under a file, an empty folder or a link, or a file,
-/// an empty folder or a link at one of the path's folders.
+/// and `links`: anything under a file or a link, or a file or a link at
+/// one of the path's folders. A folder entry may have anything under it.
 fn leaf_problem<T, U, V>(
     files: &BTreeMap<String, T>,
     folders: &BTreeMap<String, U>,
@@ -803,14 +813,17 @@ fn leaf_problem<T, U, V>(
     let first = |keys: &mut dyn Iterator<Item = &String>| {
         keys.next().filter(|k| k.starts_with(&under)).cloned()
     };
-    let below = first(&mut files.range(under.clone()..).map(|(k, _)| k))
-        .or_else(|| first(&mut folders.range(under.clone()..).map(|(k, _)| k)))
-        .or_else(|| first(&mut links.range(under.clone()..).map(|(k, _)| k)));
+    let leaf = files.contains_key(path) || links.contains_key(path);
+    let below = leaf
+        .then(|| {
+            first(&mut files.range(under.clone()..).map(|(k, _)| k))
+                .or_else(|| first(&mut folders.range(under.clone()..).map(|(k, _)| k)))
+                .or_else(|| first(&mut links.range(under.clone()..).map(|(k, _)| k)))
+        })
+        .flatten();
     if let Some(other) = below {
         return Some(if links.contains_key(path) {
             format!("{other:?} under the link {path:?}")
-        } else if folders.contains_key(path) {
-            format!("the empty folder {path:?} isn't empty: {other:?} is under it")
         } else {
             format!("both a file {path:?} and {other:?} under it")
         });
@@ -818,10 +831,6 @@ fn leaf_problem<T, U, V>(
     ancestors(path).find_map(|folder| {
         if links.contains_key(folder) {
             Some(format!("{path:?} under the link {folder:?}"))
-        } else if folders.contains_key(folder) {
-            Some(format!(
-                "the empty folder {folder:?} isn't empty: {path:?} is under it"
-            ))
         } else {
             files
                 .contains_key(folder)
@@ -863,7 +872,7 @@ impl Tree {
             offset,
             ..Delta::default()
         };
-        let folders = m.empty_folders.unwrap_or_default();
+        let folders = m.folders.unwrap_or_default();
         let links = m.links.unwrap_or_default();
         let has = |list: &[&str], p: &str| list.binary_search(&p).is_ok();
         let file_paths: Vec<&str> = m.files.iter().map(|f| f.path.as_str()).collect();
@@ -872,9 +881,9 @@ impl Tree {
         // An entry takes the place of whatever had its path, but one delta
         // can't list a path as two kinds.
         for (a, b, what) in [
-            (&file_paths, &folder_paths, "a file and an empty folder"),
+            (&file_paths, &folder_paths, "a file and a folder"),
             (&file_paths, &link_paths, "a file and a link"),
-            (&folder_paths, &link_paths, "an empty folder and a link"),
+            (&folder_paths, &link_paths, "a folder and a link"),
         ] {
             if let Some(p) = a.iter().find(|p| has(b, p)) {
                 return format_err(format!("the manifest at {offset} lists both {what} {p:?}"));
@@ -994,7 +1003,7 @@ impl Tree {
             contents: self.contents.into_values().collect(),
             files: self.files.into_values().collect(),
             transforms_used: newest.transforms_used.clone(),
-            empty_folders: (!self.folders.is_empty()).then(|| self.folders.into_values().collect()),
+            folders: (!self.folders.is_empty()).then(|| self.folders.into_values().collect()),
             removed: None,
             previous_digest: newest.previous_digest.clone(),
             links: (!self.links.is_empty()).then(|| self.links.into_values().collect()),
@@ -1633,7 +1642,7 @@ impl ReaderState {
                 contents: Vec::new(),
                 files: Vec::new(),
                 transforms_used: None,
-                empty_folders: None,
+                folders: None,
                 removed: None,
                 previous_digest: None,
                 links: None,
@@ -2907,13 +2916,9 @@ impl WriterState {
                 entry.path
             )));
         }
-        // A file where an empty folder or a link was takes its place; a
-        // folder the file goes in is no longer empty.
+        // A file where a folder or a link was takes its place.
         self.folders.remove(&entry.path);
         self.links.remove(&entry.path);
-        for folder in ancestors(&entry.path) {
-            self.folders.remove(folder);
-        }
         self.files.insert(entry.path.clone(), entry);
         Ok(())
     }
@@ -2922,17 +2927,8 @@ impl WriterState {
         self.usable()?;
         check_path(&entry.path).map_err(|e| Error::Usage(e.to_string()))?;
         let path = entry.path.as_str();
-        let under = |p: &String| p.as_str() != path;
-        if let Some(other) = tree_at(&self.files, path)
-            .into_iter()
-            .chain(tree_at(&self.folders, path))
-            .chain(tree_at(&self.links, path))
-            .find(under)
-        {
-            return Err(Error::Usage(format!(
-                "{path:?} isn't empty: {other:?} is under it"
-            )));
-        }
+        // Only a folder has things under it: a file or a link there now
+        // has nothing under it, so the folder takes its place.
         if let Some(e) = self.under_link(path) {
             return Err(Error::Usage(e));
         }
@@ -2941,10 +2937,6 @@ impl WriterState {
                 "the archive would have both a file {file:?} and {path:?} under it"
             )));
         }
-        for folder in ancestors(path) {
-            self.folders.remove(folder);
-        }
-        // An empty folder where a file or a link was takes its place.
         self.files.remove(path);
         self.links.remove(path);
         self.folders.insert(entry.path.clone(), entry);
@@ -2977,10 +2969,7 @@ impl WriterState {
                 "the archive would have both a file {file:?} and {path:?} under it"
             )));
         }
-        for folder in ancestors(path) {
-            self.folders.remove(folder);
-        }
-        // A link where a file or an empty folder was takes its place.
+        // A link where a file or a folder was takes its place.
         self.files.remove(path);
         self.folders.remove(path);
         self.links.insert(entry.path.clone(), entry);
@@ -3029,16 +3018,25 @@ impl WriterState {
         self.usable()?;
         check_path(&entry.path).map_err(|e| Error::Usage(e.to_string()))?;
         let path = entry.path.as_str();
-        if tree_at(&self.files, path)
-            .iter()
-            .chain(&tree_at(&self.folders, path))
-            .chain(&tree_at(&self.links, path))
-            .any(|p| p != path)
+        if self.files.contains_key(path)
+            || self.folders.contains_key(path)
+            || self.links.contains_key(path)
         {
             return Ok(false);
         }
         self.add_folder(entry)?;
         Ok(true)
+    }
+
+    fn holds_under(&self, path: &str) -> bool {
+        [
+            tree_at(&self.files, path),
+            tree_at(&self.folders, path),
+            tree_at(&self.links, path),
+        ]
+        .iter()
+        .flatten()
+        .any(|p| p != path)
     }
 
     fn rename(&mut self, old: &str, new: &str) -> Result<Vec<(String, String)>> {
@@ -3104,10 +3102,6 @@ impl WriterState {
             links.insert(entry.path.clone(), entry);
         }
         moves.sort();
-        // The new place's folders, if empty entries, now hold something.
-        for folder in ancestors(new) {
-            folders.remove(folder);
-        }
         for (_, to) in &moves {
             if let Some(e) = leaf_problem(&files, &folders, &links, to) {
                 return Err(Error::Usage(format!("the archive would have {e}")));
@@ -3120,7 +3114,8 @@ impl WriterState {
             .chain(links.keys())
             .map(String::as_str)
             .collect();
-        check_rename_here(&all, &moves, new)?;
+        let folder_list: Vec<&str> = folders.keys().map(String::as_str).collect();
+        check_rename_here(&all, &folder_list, &moves, new)?;
         self.files = files;
         self.folders = folders;
         self.links = links;
@@ -3255,7 +3250,7 @@ impl WriterState {
             // Only the steps this manifest adds: an index counts across the
             // chain.
             transforms_used: (!self.new_steps.is_empty()).then_some(self.new_steps),
-            empty_folders: (!folders.is_empty()).then_some(folders),
+            folders: (!folders.is_empty()).then_some(folders),
             removed,
             previous_digest: self.previous_digest,
             links: (!links.is_empty()).then_some(links),
@@ -3341,7 +3336,7 @@ impl WriterState {
             blobs: std::mem::take(&mut reader.manifest.blobs),
             contents: std::mem::take(&mut reader.manifest.contents),
             files: std::mem::take(&mut reader.manifest.files),
-            empty_folders: reader.manifest.empty_folders.take(),
+            folders: reader.manifest.folders.take(),
             links: reader.manifest.links.take(),
             ..reader.manifest.clone()
         };
@@ -3352,7 +3347,7 @@ impl WriterState {
             .map(|l| (l.path.clone(), l.clone()))
             .collect();
         let folders: BTreeMap<String, FolderEntry> = m
-            .empty_folders
+            .folders
             .iter()
             .flatten()
             .map(|f| (f.path.clone(), f.clone()))
@@ -3681,37 +3676,42 @@ impl<W: Write + Seek> ContainerWriter<W> {
         self.state.remove_tree(path)
     }
 
-    /// Add an empty folder. An empty folder it lies in is no longer one, so
-    /// its entry goes.
+    /// Add a folder, empty or not, or replace its entry. A file or link at
+    /// its path is replaced.
     ///
     /// # Errors
-    /// [`Error::Usage`] when the path is invalid, is a file's, lies under a
-    /// file, or has a file or another empty folder under it.
+    /// [`Error::Usage`] when the path is invalid or lies under a file or a
+    /// link.
     pub fn add_folder(&mut self, entry: FolderEntry) -> Result<()> {
         self.state.add_folder(entry)
     }
 
-    /// Add the empty folder `entry` only when the archive lists nothing
-    /// under its path, as after removing a folder's last file; says whether
-    /// it added the entry. A file at the path itself is replaced, as
-    /// [`ContainerWriter::add_folder`] does.
+    /// Add the folder `entry` only when the archive lists nothing at its
+    /// path, as after removing a folder's last file; says whether it added
+    /// the entry.
     ///
     /// # Errors
-    /// [`Error::Usage`] when the path is invalid or under a file.
+    /// [`Error::Usage`] when the path is invalid or under a file or a link.
     pub fn keep_folder(&mut self, entry: FolderEntry) -> Result<bool> {
         self.state.keep_folder(entry)
     }
 
-    /// Whether `path` is an empty folder in the archive as this writer has
+    /// Whether `path` is a folder entry in the archive as this writer has
     /// it.
     #[must_use]
     pub fn is_folder(&self, path: &str) -> bool {
         self.state.is_folder(path)
     }
 
-    /// Add a symbolic link, kept as its target text. A file, empty folder
-    /// or link already at the path is replaced; an empty folder it lies in
-    /// is no longer one, so its entry goes. Where the link leads is checked
+    /// Whether the archive as this writer has it lists anything under
+    /// `path`.
+    #[must_use]
+    pub fn holds_under(&self, path: &str) -> bool {
+        self.state.holds_under(path)
+    }
+
+    /// Add a symbolic link, kept as its target text. A file, folder or link
+    /// already at the path is replaced. Where the link leads is checked
     /// when the archive is finished, once every link is in.
     ///
     /// # Errors
@@ -5787,16 +5787,16 @@ mod tests {
     }
 
     #[test]
-    fn the_writer_keeps_empty_folders_as_leaves() {
+    fn the_writer_keeps_every_folder() {
         let mut w =
             ContainerWriter::append(Cursor::new(sample(HashAlgorithm::Sha2_256))).expect("append");
         let bad = |r: Result<()>| r.expect_err("refused").to_string();
         assert!(bad(w.add_folder(folder("../x"))).contains("path"));
         assert!(bad(w.add_folder(folder("a.txt/x"))).contains("both a file"));
         w.add_folder(folder("e")).expect("e");
-        // A folder inside an empty one: the outer one is no longer empty.
+        // A folder inside another, and the outer one again: both kept.
         w.add_folder(folder("e/f")).expect("e/f");
-        assert!(bad(w.add_folder(folder("e"))).contains("isn't empty"));
+        w.add_folder(folder("e")).expect("e again");
         assert!(bad(w.add_folder(folder("e/f/../g"))).contains("path"));
         // A file over a folder entry under it is refused.
         w.add_folder(folder("h/i")).expect("h/i");
@@ -5808,44 +5808,60 @@ mod tests {
             modified: None,
             mode: None,
         };
-        assert!(bad(w.add_file(file("h"))).contains("the empty folder \"h/i\""));
-        // A file in an empty folder takes its entry away.
+        assert!(bad(w.add_file(file("h"))).contains("both a file \"h\" and \"h/i\""));
+        // A file in a folder leaves its entry.
         w.add_file(file("e/f/x")).expect("e/f/x");
-        // A file at an empty folder's path, and an empty folder at a file's,
-        // take its place.
+        assert!(w.is_folder("e/f") && w.holds_under("e/f"));
+        assert!(!w.holds_under("e/f/x"));
+        // A file at a folder's path, and a folder at a file's, take its
+        // place.
         w.add_folder(folder("g")).expect("g");
         w.add_file(file("g")).expect("g as a file");
         w.add_folder(folder("a.txt")).expect("a.txt as a folder");
-        assert!(!w.keep_folder(folder("h")).expect("h has i"));
-        assert!(w.keep_folder(folder("k")).expect("k"));
-        assert!(w.keep_folder(folder("k")).expect("k again"));
+        // keep_folder adds an entry only where there is none.
+        assert!(w.keep_folder(folder("h")).expect("h has no entry"));
+        assert!(!w.keep_folder(folder("h")).expect("h again"));
+        assert!(!w.keep_folder(folder("g")).expect("g is a file"));
         assert!(bad(w.keep_folder(folder("/k")).map(drop)).contains("path"));
         let paths: Vec<&str> = w.paths().collect();
         assert_eq!(
             paths,
-            ["a.txt", "b.txt", "copy-of-b.txt", "e/f/x", "g", "h/i", "k"]
+            [
+                "a.txt",
+                "b.txt",
+                "copy-of-b.txt",
+                "e",
+                "e/f",
+                "e/f/x",
+                "g",
+                "h",
+                "h/i"
+            ]
         );
-        w.remove("k").expect("remove k");
-        assert_eq!(w.remove_tree("h").expect("h"), ["h/i"]);
-        // Renames move empty folders too, and fill the folder they go in.
+        assert_eq!(w.remove_tree("h").expect("h"), ["h", "h/i"]);
+        // Renames move folders with what is under them.
+        w.add_folder(folder("n")).expect("n");
         w.add_folder(folder("n/o")).expect("n/o");
         w.add_folder(folder("r")).expect("r");
         assert!(bad(w.rename("n", "a.txt").map(drop)).contains("already exists"));
         assert!(bad(w.rename("n", "b.txt/n").map(drop)).contains("both a file"));
         assert_eq!(
             w.rename("n", "r/p").expect("rename"),
-            [("n/o".to_owned(), "r/p/o".to_owned())]
+            [
+                ("n".to_owned(), "r/p".to_owned()),
+                ("n/o".to_owned(), "r/p/o".to_owned())
+            ]
         );
         let bytes = w.finish().expect("finish").into_inner();
         let r = ContainerReader::open(Cursor::new(bytes)).expect("open");
         let folders: Vec<&str> = r
             .manifest()
-            .empty_folders
+            .folders
             .iter()
             .flatten()
             .map(|f| f.path.as_str())
             .collect();
-        assert_eq!(folders, ["a.txt", "r/p/o"]);
+        assert_eq!(folders, ["a.txt", "e", "e/f", "r", "r/p", "r/p/o"]);
         let d = &r.history()[1];
         assert_eq!(d.replaced, ["a.txt"]);
         assert!(d.added.contains(&"r/p/o".to_owned()), "{d:?}");
@@ -5874,7 +5890,8 @@ mod tests {
         w.add_link(link("d/l", "../a.txt")).expect("d/l");
         assert!(bad(w.add_link(link("d/l/x", "a.txt"))).contains("under the link"));
         assert!(bad(w.add_folder(folder("d/l/x"))).contains("under the link"));
-        assert!(bad(w.add_folder(folder("d"))).contains("isn't empty"));
+        // A folder over a link's folder is fine.
+        w.add_folder(folder("d")).expect("d");
         let key = w.digester().digest(b"world");
         let file = |path: &str| FileEntry {
             meta: None,
@@ -5885,8 +5902,8 @@ mod tests {
         };
         assert!(bad(w.add_file(file("d/l/x"))).contains("under the link"));
         assert!(bad(w.add_file(file("d"))).contains("the link \"d/l\" under it"));
-        // A link inside an empty folder takes its entry away, and a link,
-        // a file and an empty folder take each other's place.
+        // A link inside a folder leaves its entry, and a link, a file and a
+        // folder take each other's place.
         w.add_link(link("e/f/l", "../../a.txt")).expect("e/f/l");
         w.add_link(link("b.txt", "a.txt"))
             .expect("link over a file");
@@ -5894,8 +5911,8 @@ mod tests {
         w.add_link(link("b.txt", "a.txt"))
             .expect("link over a folder");
         w.add_file(file("b.txt")).expect("file over a link");
-        assert!(!w.keep_folder(folder("e")).expect("e holds a link"));
-        assert!(!w.is_folder("e/f/l"));
+        assert!(!w.keep_folder(folder("e/f")).expect("e/f has an entry"));
+        assert!(w.is_folder("e/f") && !w.is_folder("e/f/l"));
         // Dangling, and leading out.
         w.add_link(link("none", "nothing/here")).expect("dangling");
         assert_eq!(w.dangling_links(), ["none"]);
@@ -5931,7 +5948,10 @@ mod tests {
         assert!(bad(w.rename("none", "d").map(drop)).contains("already exists"));
         assert_eq!(
             w.rename("d", "g/d").expect("rename"),
-            [("d/l".to_owned(), "g/d/l".to_owned())]
+            [
+                ("d".to_owned(), "g/d".to_owned()),
+                ("d/l".to_owned(), "g/d/l".to_owned())
+            ]
         );
         assert_eq!(w.remove_tree("none").expect("none"), ["none"]);
         let bytes = w.finish().expect("finish").into_inner();
@@ -5983,17 +6003,17 @@ mod tests {
         assert!(err.contains("both adds and removes"), "{err}");
         let err = edit(|m| {
             m.links = Some(vec![link("l", "a.txt")]);
-            m.empty_folders = Some(vec![folder("l")]);
+            m.folders = Some(vec![folder("l")]);
         });
-        assert!(err.contains("an empty folder and a link"), "{err}");
+        assert!(err.contains("a folder and a link"), "{err}");
         let err = edit(|m| m.links = Some(vec![link("a.txt/l", "x")]));
         assert!(err.contains("both a file"), "{err}");
         let err = edit(|m| m.links = Some(vec![link("l", "a.txt"), link("l/x", "a.txt")]));
         assert!(err.contains("under the link"), "{err}");
         let err = edit(|m| m.links = Some(vec![link("l", "l")]));
         assert!(err.contains("more than 40 links"), "{err}");
-        // An older link, now under an empty folder and over a file.
-        let err = edit(|m| m.empty_folders = Some(vec![folder("l/e")]));
+        // A folder under an older link.
+        let err = edit(|m| m.folders = Some(vec![folder("l/e")]));
         assert!(err.contains("under the link"), "{err}");
         // A folder entry where a link was replaces it.
         let mut w = ContainerWriter::append(Cursor::new(bytes)).expect("append");
@@ -6005,7 +6025,7 @@ mod tests {
     }
 
     #[test]
-    fn the_reader_checks_empty_folders() {
+    fn the_reader_checks_folders() {
         let mut w =
             ContainerWriter::append(Cursor::new(sample(HashAlgorithm::Sha2_256))).expect("append");
         w.add_folder(folder("e")).expect("e");
@@ -6017,24 +6037,32 @@ mod tests {
                 }
             }))
         };
-        let err = edit(|m| m.empty_folders = Some(Vec::new()));
+        let err = edit(|m| m.folders = Some(Vec::new()));
         assert!(err.contains("when present, are not empty"), "{err}");
-        let err = edit(|m| m.empty_folders = Some(vec![folder("../e")]));
+        let err = edit(|m| m.folders = Some(vec![folder("../e")]));
         assert!(err.contains("unsafe path"), "{err}");
-        let err = edit(|m| m.empty_folders = Some(vec![folder("a.txt/e")]));
+        let err = edit(|m| m.folders = Some(vec![folder("a.txt/e")]));
         assert!(err.contains("both a file \"a.txt\""), "{err}");
-        let err = edit(|m| m.empty_folders = Some(vec![folder("e"), folder("e/f")]));
-        assert!(err.contains("isn't empty"), "{err}");
+        let err = edit(|m| m.folders = Some(vec![folder("f"), folder("e")]));
+        assert!(err.contains("folders are not sorted"), "{err}");
         let err = edit(|m| {
             m.removed = Some(vec!["e".into()]);
         });
         assert!(err.contains("both adds and removes"), "{err}");
+        // A folder over another, or over a file, is fine.
+        let r = ContainerReader::open(Cursor::new(rechain(&bytes, |i, m, _| {
+            if i == 1 {
+                m.folders = Some(vec![folder("e"), folder("e/f")]);
+            }
+        })))
+        .expect("nested folders");
+        assert_eq!(r.manifest().folders.as_ref().map(Vec::len), Some(2));
         // Removing an empty folder in a later append.
         let mut w = ContainerWriter::append(Cursor::new(bytes)).expect("append");
         w.remove("e").expect("remove");
         let bytes = w.finish().expect("finish").into_inner();
         let r = ContainerReader::open(Cursor::new(bytes)).expect("open");
-        assert_eq!(r.manifest().empty_folders, None);
+        assert_eq!(r.manifest().folders, None);
         assert_eq!(r.history()[2].removed, ["e"]);
     }
 

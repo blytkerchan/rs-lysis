@@ -1048,24 +1048,30 @@ impl<F: Read + Write + Seek> ArchiveWriter<F> {
         self.inner.rename(old, new)
     }
 
-    /// The paths of every file and empty folder in the archive as this
+    /// The paths of every file, folder and link in the archive as this
     /// writer has it.
     pub fn paths(&self) -> impl Iterator<Item = &str> {
         self.inner.paths()
     }
 
-    /// Add an empty folder, as [`ContainerWriter::add_folder`] does.
+    /// Add a folder, empty or not, as [`ContainerWriter::add_folder`]
+    /// does. A folder with something under it and nothing left to record
+    /// of it is left out: the entries under it make it anyway.
     ///
     /// # Errors
     /// As [`ContainerWriter::add_folder`].
     pub fn add_folder(&mut self, path: &str, meta: FileMeta) -> Result<()> {
         let meta = self.core.opts.record.keep(meta);
         let entry = folder_entry(path, &meta, &self.core.opts, &mut self.core.report)?;
+        let bare = entry.modified.is_none() && entry.mode.is_none() && entry.meta.is_none();
+        if bare && self.inner.holds_under(path) && !self.inner.is_folder(path) {
+            return Ok(());
+        }
         self.inner.add_folder(entry)
     }
 
-    /// Add an empty folder only when nothing the archive lists is at or
-    /// under its path, as [`ContainerWriter::keep_folder`] does.
+    /// Add a folder only when nothing the archive lists is at its path, as
+    /// [`ContainerWriter::keep_folder`] does.
     ///
     /// # Errors
     /// As [`ContainerWriter::keep_folder`].
@@ -1075,11 +1081,18 @@ impl<F: Read + Write + Seek> ArchiveWriter<F> {
         self.inner.keep_folder(entry)
     }
 
-    /// Whether `path` is an empty folder in the archive as this writer has
+    /// Whether `path` is a folder entry in the archive as this writer has
     /// it.
     #[must_use]
     pub fn is_folder(&self, path: &str) -> bool {
         self.inner.is_folder(path)
+    }
+
+    /// Whether the archive as this writer has it lists anything under
+    /// `path`.
+    #[must_use]
+    pub fn holds_under(&self, path: &str) -> bool {
+        self.inner.holds_under(path)
     }
 
     /// Add a symbolic link with the target text `target`, as
@@ -2592,11 +2605,7 @@ impl<R: Read + Seek> ArchiveReader<R> {
     /// Every empty folder, sorted by path.
     #[must_use]
     pub fn folders(&self) -> &[FolderEntry] {
-        self.inner
-            .manifest()
-            .empty_folders
-            .as_deref()
-            .unwrap_or_default()
+        self.inner.manifest().folders.as_deref().unwrap_or_default()
     }
 
     /// Every symbolic link, sorted by path.

@@ -62,8 +62,8 @@ pub struct SourceLink {
 pub struct Collected {
     /// Regular files, sorted by archive path.
     pub files: Vec<SourceFile>,
-    /// Folders with no file, link or other folder collected under them
-    /// (only skipped ones, at most), sorted by archive path.
+    /// Every folder walked but an unnamed root (`.`), empty or not, sorted
+    /// by archive path.
     pub folders: Vec<SourceFolder>,
     /// Symbolic links, sorted by archive path, never followed.
     pub links: Vec<SourceLink>,
@@ -153,7 +153,6 @@ fn walk(
 ) -> Result<()> {
     let kind = meta.file_type();
     if kind.is_dir() {
-        let before = found.files.len() + found.folders.len() + found.links.len();
         let mut children: Vec<_> = fs::read_dir(path)
             .and_then(Iterator::collect::<std::io::Result<_>>)
             .map_err(|e| at(path, &e))?;
@@ -175,9 +174,9 @@ fn walk(
             let child_meta = fs::symlink_metadata(&child_path).map_err(|e| at(&child_path, &e))?;
             walk(&child_path, full, &child_meta, Some(own.clone()), found)?;
         }
-        // Nothing went in under it: an empty folder, kept as one.
-        if found.files.len() + found.folders.len() + found.links.len() == before && !name.is_empty()
-        {
+        // Every folder but the unnamed root, empty or not, with its own
+        // metadata.
+        if !name.is_empty() {
             match check_path(&name) {
                 Ok(()) => found.folders.push(SourceFolder {
                     archive_path: name,
@@ -550,10 +549,12 @@ fn under(path: &str, wanted: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
-/// Refuse paths that would land on the same file: one that is a folder of
-/// another (`a` and `a/b`), and with `fold_case`, names that differ only in
-/// case, which macOS and Windows file systems treat as one.
-pub(crate) fn collisions(paths: &[&str], fold_case: bool) -> Result<()> {
+/// Refuse paths that would land on the same file: a file or link that is
+/// a folder of another path (`a` and `a/b`), and with `fold_case`, names
+/// that differ only in case, which macOS and Windows file systems treat as
+/// one. A path in `folders` is a folder, so paths under it are fine.
+pub(crate) fn collisions(paths: &[&str], folders: &[&str], fold_case: bool) -> Result<()> {
+    let folders: std::collections::BTreeSet<&str> = folders.iter().copied().collect();
     let mut keys: Vec<(String, &str)> = paths
         .iter()
         .map(|p| {
@@ -576,7 +577,7 @@ pub(crate) fn collisions(paths: &[&str], fold_case: bool) -> Result<()> {
             )));
         }
     }
-    for (key, path) in &keys {
+    for (key, path) in keys.iter().filter(|(_, p)| !folders.contains(p)) {
         let folder = format!("{key}/");
         let at = keys.partition_point(|(k, _)| k.as_str() < folder.as_str());
         if let Some((k, other)) = keys.get(at)
@@ -761,9 +762,12 @@ trait Staging {
     /// a symbolic link), and its slot for [`Self::commit`].
     fn stage(&mut self, dirs: &[&str]) -> Result<(fs::File, usize)>;
     /// Make the folder `dirs` and those on its way, never through a
-    /// symbolic link; one already there is fine. Gives the folder, open,
-    /// when this made it, so its time and mode can be set.
-    fn folder(&mut self, dirs: &[&str]) -> Result<Option<fs::File>>;
+    /// symbolic link; one already there is fine.
+    fn folder(&mut self, dirs: &[&str]) -> Result<()>;
+    /// The folder `dirs`, opened again without following a link, when this
+    /// extract made it and it is still its own, so its metadata can be
+    /// set; none otherwise.
+    fn made(&mut self, dirs: &[&str]) -> Result<Option<fs::File>>;
     /// Move the temp file in `slot` to `name` in its folder.
     fn commit(&mut self, slot: usize, name: &str, overwrite: bool) -> Result<()>;
     /// Refuse, before anything is written, when links can't be made here.
@@ -804,7 +808,7 @@ fn extract_to(
         .filter(|e| picked(&e.path))
         .map(|e| Ok((e.clone(), renamed(&e.path, &opts.renames)?)))
         .collect::<Result<_>>()?;
-    let folders: Vec<(FolderEntry, String)> = reader
+    let mut folders: Vec<(FolderEntry, String)> = reader
         .folders()
         .iter()
         .filter(|f| picked(&f.path))
@@ -820,13 +824,34 @@ fn extract_to(
             .map(|l| Ok((l.clone(), renamed(&l.path, &opts.renames)?)))
             .collect::<Result<_>>()?
     };
+    if !wanted.is_empty() {
+        // A folder on the way to what lands is made anyway, so it gets its
+        // own metadata too, where it lands after any rename.
+        let landing: Vec<String> = entries
+            .iter()
+            .map(|(_, to)| to.clone())
+            .chain(folders.iter().map(|(_, to)| to.clone()))
+            .chain(links.iter().map(|(_, to)| to.clone()))
+            .collect();
+        for f in reader.folders().iter().filter(|f| !picked(&f.path)) {
+            let to = renamed(&f.path, &opts.renames)?;
+            if landing.iter().any(|l| l != &to && under(l, &to)) {
+                folders.push((f.clone(), to));
+            }
+        }
+    }
     let paths: Vec<&str> = entries
         .iter()
         .map(|(_, to)| to.as_str())
         .chain(folders.iter().map(|(_, to)| to.as_str()))
         .chain(links.iter().map(|(_, to)| to.as_str()))
         .collect();
-    collisions(&paths, cfg!(any(windows, target_os = "macos")))?;
+    let folder_list: Vec<&str> = folders.iter().map(|(_, to)| to.as_str()).collect();
+    collisions(
+        &paths,
+        &folder_list,
+        cfg!(any(windows, target_os = "macos")),
+    )?;
     // The archive may be hostile, and a rename moves a link but not its
     // target text: each link must still lead inside, as it lands.
     let file_paths: Vec<&str> = entries.iter().map(|(_, to)| to.as_str()).collect();
@@ -854,7 +879,7 @@ fn extract_to(
     let mut tally = crate::restore::Tally::default();
     let names = crate::names::Names::system();
     let result = stage_and_commit(reader, place, &entries, &folders, opts, &mut tally).and_then(
-        |(mut report, descriptors)| {
+        |mut report| {
             // After every file, so nothing is ever written through one.
             for ((entry, to), dir_link) in links.iter().zip(placed) {
                 let mut parts: Vec<&str> = to.split('/').collect();
@@ -885,9 +910,7 @@ fn extract_to(
                 report.links += 1;
             }
             // Last, once nothing more goes into any folder.
-            for (_, dir, sd) in &descriptors {
-                crate::restore::apply_security(dir, sd, &mut tally);
-            }
+            finish_folders(place, &folders, opts, &mut tally)?;
             report.notes = tally.notes();
             Ok(report)
         },
@@ -898,14 +921,10 @@ fn extract_to(
     result
 }
 
-/// A folder still open, how deep it is, and the security descriptor it
-/// gets once everything is in place.
-type Descriptor = (usize, fs::File, Vec<u8>);
-
-/// Stage every file and make every folder, with their metadata, then move
-/// the files into place, each file's security descriptor applied right
-/// after its move. Gives the report and the folders' descriptors still to
-/// apply, shallowest first, so a deeper folder's list comes last.
+/// Stage every file and make every folder, then move the files into
+/// place, each file's metadata set before its move and its security
+/// descriptor right after. A folder's metadata waits for
+/// [`finish_folders`].
 fn stage_and_commit(
     reader: &mut dyn Extract,
     place: &mut dyn Staging,
@@ -913,7 +932,7 @@ fn stage_and_commit(
     folders: &[(FolderEntry, String)],
     opts: &ExtractOptions,
     tally: &mut crate::restore::Tally,
-) -> Result<(ExtractReport, Vec<Descriptor>)> {
+) -> Result<ExtractReport> {
     let names = crate::names::Names::system();
     let mut report = ExtractReport::default();
     let mut staged = Vec::with_capacity(entries.len());
@@ -939,26 +958,9 @@ fn stage_and_commit(
         // Only a file with a descriptor to apply stays open.
         staged.push((slot, name, sd.map(|sd| (file, sd))));
     }
-    // Before any file moves into place, so a failure leaves nothing. Only
-    // a folder this made gets the archive's times, owner and mode.
-    let mut descriptors = Vec::new();
-    for (entry, p) in folders {
-        let parts: Vec<&str> = p.split('/').collect();
-        if let Some(dir) = place.folder(&parts)? {
-            let mut want = crate::restore::wanted(
-                &opts.restore,
-                entry.modified,
-                entry.mode,
-                entry.meta.as_ref(),
-                names,
-                tally,
-            );
-            let sd = want.win_security.take();
-            crate::restore::apply(&dir, &want, tally)?;
-            if let Some(sd) = sd {
-                descriptors.push((parts.len(), dir, sd));
-            }
-        }
+    // Before any file moves into place, so a failure leaves nothing.
+    for (_, p) in folders {
+        place.folder(&p.split('/').collect::<Vec<_>>())?;
         report.folders += 1;
     }
     for (slot, name, later) in staged {
@@ -969,8 +971,47 @@ fn stage_and_commit(
         }
         report.files += 1;
     }
-    descriptors.sort_by_key(|d| d.0);
-    Ok((report, descriptors))
+    Ok(report)
+}
+
+/// Set each folder's metadata, once every file and link is in place, so
+/// a read-only mode or an access list can't stop the rest and no entry
+/// moved in changes its time. Only a folder this extract made gets it,
+/// deepest first; then the security descriptors, shallowest first, so
+/// each folder inherits from its parent as it ends up.
+fn finish_folders(
+    place: &mut dyn Staging,
+    folders: &[(FolderEntry, String)],
+    opts: &ExtractOptions,
+    tally: &mut crate::restore::Tally,
+) -> Result<()> {
+    let names = crate::names::Names::system();
+    let mut order: Vec<&(FolderEntry, String)> = folders.iter().collect();
+    order.sort_by_key(|(_, p)| std::cmp::Reverse(p.split('/').count()));
+    let mut descriptors = Vec::new();
+    for (entry, p) in order {
+        let parts: Vec<&str> = p.split('/').collect();
+        let Some(dir) = place.made(&parts)? else {
+            continue;
+        };
+        let mut want = crate::restore::wanted(
+            &opts.restore,
+            entry.modified,
+            entry.mode,
+            entry.meta.as_ref(),
+            names,
+            tally,
+        );
+        let sd = want.win_security.take();
+        crate::restore::apply(&dir, &want, tally)?;
+        if let Some(sd) = sd {
+            descriptors.push((dir, sd));
+        }
+    }
+    for (dir, sd) in descriptors.iter().rev() {
+        crate::restore::apply_security(dir, sd, tally);
+    }
+    Ok(())
 }
 
 /// A temp file name no other run is likely to pick.
@@ -1125,15 +1166,21 @@ mod imp {
             }
         }
 
-        fn folder(&mut self, dirs: &[&str]) -> Result<Option<File>> {
-            let before = self.made.len();
-            let at = self.descend(dirs, true)?;
-            let made = self.made.len() > before && self.made.last().is_some_and(|m| m == dirs);
+        fn folder(&mut self, dirs: &[&str]) -> Result<()> {
+            self.descend(dirs, true)?;
+            Ok(())
+        }
+
+        fn made(&mut self, dirs: &[&str]) -> Result<Option<File>> {
+            if !self.made.iter().any(|m| m == dirs) {
+                return Ok(None);
+            }
+            let at = self.descend(dirs, false)?;
             // A folder swapped in after mkdirat isn't ours to change: one
             // made here belongs to this process's user.
             let ours = rustix::fs::fstat(&at)
                 .is_ok_and(|st| st.st_uid == rustix::process::geteuid().as_raw());
-            Ok((made && ours).then(|| File::from(at)))
+            Ok(ours.then(|| File::from(at)))
         }
 
         fn commit(&mut self, slot: usize, name: &str, overwrite: bool) -> Result<()> {
@@ -1330,7 +1377,13 @@ mod imp {
             Ok((file, self.staged.len() - 1))
         }
 
-        fn folder(&mut self, dirs: &[&str]) -> Result<Option<File>> {
+        fn folder(&mut self, dirs: &[&str]) -> Result<()> {
+            let owned: Vec<String> = dirs.iter().map(|s| (*s).to_owned()).collect();
+            self.walk(&owned, true)?;
+            Ok(())
+        }
+
+        fn made(&mut self, dirs: &[&str]) -> Result<Option<File>> {
             use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
             /// Lets `CreateFileW` open a folder.
             const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
@@ -1340,9 +1393,8 @@ mod imp {
             const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
             const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
             let owned: Vec<String> = dirs.iter().map(|s| (*s).to_owned()).collect();
-            let before = self.made.len();
-            let at = self.walk(&owned, true)?;
-            if self.made.len() == before || self.made.last() != Some(&at) {
+            let at = self.walk(&owned, false)?;
+            if !self.made.contains(&at) {
                 return Ok(None);
             }
             let dir = fs::OpenOptions::new()
@@ -1821,14 +1873,14 @@ mod tests {
 
     #[test]
     fn paths_that_land_on_one_file_are_refused() {
-        collisions(&["a", "ab", "a.b"], false).expect("distinct");
-        let e = collisions(&["a", "a/b"], false).expect_err("folder");
+        collisions(&["a", "ab", "a.b"], &[], false).expect("distinct");
+        let e = collisions(&["a", "a/b"], &[], false).expect_err("folder");
         assert!(e.to_string().contains("under it"), "{e}");
-        collisions(&["README", "readme"], false).expect("case kept apart");
-        let e = collisions(&["README", "readme"], true).expect_err("case");
+        collisions(&["README", "readme"], &[], false).expect("case kept apart");
+        let e = collisions(&["README", "readme"], &[], true).expect_err("case");
         assert!(e.to_string().contains("same file"), "{e}");
-        assert!(collisions(&["Dir/x", "dir"], true).is_err());
-        collisions(&["Dir/x", "dir"], false).expect("case kept apart");
+        assert!(collisions(&["Dir/x", "dir"], &[], true).is_err());
+        collisions(&["Dir/x", "dir"], &[], false).expect("case kept apart");
     }
 
     #[test]
@@ -1879,11 +1931,11 @@ mod tests {
             .add_reader("a/b", &mut &b"under it"[..], FileMeta::default())
             .expect_err("collide");
         assert!(e.to_string().contains("under it"), "{e}");
-        let e = collisions(&["a", "a/b"], false).expect_err("collide");
+        let e = collisions(&["a", "a/b"], &[], false).expect_err("collide");
         assert!(e.to_string().contains("under it"), "{e}");
-        let e = collisions(&["A", "a/b"], true).expect_err("collide");
+        let e = collisions(&["A", "a/b"], &[], true).expect_err("collide");
         assert!(e.to_string().contains("under it"), "{e}");
-        collisions(&["a", "ab/c"], false).expect("no collision");
+        collisions(&["a", "ab/c"], &[], false).expect("no collision");
     }
 
     #[test]
@@ -2070,7 +2122,7 @@ mod tests {
     }
 
     #[test]
-    fn collect_keeps_folders_with_nothing_under_them() {
+    fn collect_keeps_every_folder() {
         let d = tree();
         fs::create_dir_all(d.path().join("in/empty")).expect("empty");
         fs::create_dir_all(d.path().join("in/deep/er")).expect("deep");
@@ -2088,8 +2140,13 @@ mod tests {
             .iter()
             .map(|f| f.archive_path.as_str())
             .collect();
-        // A folder holding a link isn't empty: the link is kept.
-        assert_eq!(names, ["in/deep/er", "in/empty"]);
+        // Every folder, empty or not, once each.
+        let mut want = vec!["in", "in/deep", "in/deep/er", "in/empty"];
+        if cfg!(unix) {
+            want.push("in/only-a-link");
+        }
+        want.push("in/sub");
+        assert_eq!(names, want);
         assert!(found.folders[0].meta.modified.is_some());
         assert!(
             found.skipped.iter().any(|(_, why)| why.contains("NFC")),
@@ -2114,7 +2171,10 @@ mod tests {
         w.add_reader("a.txt", &mut &b"alpha"[..], FileMeta::default())
             .expect("a");
         w.add_folder("in/e", meta).expect("folder");
-        assert!(!w.keep_folder("in", FileMeta::default()).expect("in has e"));
+        assert!(
+            !w.keep_folder("in/e", FileMeta::default())
+                .expect("in/e has an entry")
+        );
         let e = w.add_folder("x", before_1970()).expect_err("before 1970");
         assert!(e.to_string().contains("modification time of \"x\""), "{e}");
         let e = w.keep_folder("x", before_1970()).expect_err("before 1970");
@@ -2139,7 +2199,7 @@ mod tests {
     }
 
     #[test]
-    fn extract_makes_empty_folders_with_their_time_and_mode() {
+    fn extract_makes_folders_with_their_time_and_mode() {
         let when = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
         let bytes = with_folder(FileMeta {
             modified: Some(when),

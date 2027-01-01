@@ -64,7 +64,7 @@ Feature: Folders
   Scenario: A folder with things under it keeps its metadata
     Given a folder on disk holding "sub/a.txt", whose folder "sub" has the mode 0o750
     When I collect and archive it
-    Then the archive lists the folder "sub" with the mode 0o750
+    Then the folder "sub" is listed with the mode 0o750
 
   Scenario: Empty folder entries out of order are refused
     Given an archive holding the file "a.txt" and the empty folder "e"

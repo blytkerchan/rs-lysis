@@ -25,7 +25,9 @@ Feature: Creating, listing, extracting and verifying archives
     And "out.lys" gets an append that replaces "in/a.txt", adds "in/c.txt" and removes "in/sub/b.bin"
     And I run lysis with "list --no-config --history out.lys"
     Then it succeeds
-    And the output has 5 lines
+    And the output has 7 lines
+    And append 1 of the history added "in"
+    And append 1 of the history added "in/sub"
     And append 1 of the history added "in/a.txt"
     And append 1 of the history added "in/sub/b.bin"
     And append 2 of the history added "in/c.txt"

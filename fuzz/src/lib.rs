@@ -1264,7 +1264,7 @@ mod tests {
     }
 
     #[test]
-    fn the_folder_seeds_hold_empty_folders() {
+    fn the_folder_seeds_hold_folders() {
         for (name, _) in folder_seeds() {
             let path = format!("{}/seeds/{name}", env!("CARGO_MANIFEST_DIR"));
             let bytes = std::fs::read(path).expect("seed");
@@ -1278,7 +1278,7 @@ mod tests {
             assert_eq!(r.history().len(), 3, "{name}");
             let folders: Vec<_> = r
                 .manifest()
-                .empty_folders
+                .folders
                 .iter()
                 .flatten()
                 .map(|f| f.path.as_str())
