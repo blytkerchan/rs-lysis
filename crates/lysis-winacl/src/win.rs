@@ -599,6 +599,32 @@ pub fn file_id(file: &File) -> std::io::Result<(u32, u64)> {
     Ok((info.dwVolumeSerialNumber, index))
 }
 
+/// The volume serial number and file index of the file at `path`, opened
+/// as a reparse point and never through one, when it has more than one
+/// name: which file its names are names of.
+///
+/// # Errors
+/// The system's error when it can't be opened or read.
+pub fn link_id_of(path: &std::path::Path) -> std::io::Result<Option<(u64, u64)>> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_FLAG_OPEN_REPARSE_POINT, GetFileInformationByHandle,
+    };
+    let file = std::fs::OpenOptions::new()
+        .access_mode(0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    // SAFETY: all-zero is a valid value of this plain struct of integers
+    // and times.
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: the handle `file` owns and a valid out pointer.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &raw mut info) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+    Ok((info.nNumberOfLinks > 1).then_some((u64::from(info.dwVolumeSerialNumber), index)))
+}
+
 /// [`set_security`], or with `exactly` [`set_security_exactly`].
 fn apply_security(
     file: &File,

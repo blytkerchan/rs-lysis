@@ -249,9 +249,17 @@ pub(crate) struct Tally {
     /// Security descriptors Windows refused, and the first reason.
     security_unset: usize,
     first_security_error: Option<String>,
+    /// Later names of a file made as copies, as no hard link could be.
+    links_copied: usize,
 }
 
 impl Tally {
+    /// Count a later name of a file made as a copy, as no hard link to its
+    /// first name could be made.
+    pub fn link_copied(&mut self) {
+        self.links_copied += 1;
+    }
+
     /// Count an owner or group that couldn't be set, keeping the first
     /// reason.
     pub fn unset(&mut self, why: String) {
@@ -323,6 +331,15 @@ impl Tally {
             "overlay attributes",
             "an overlay file system's own attributes are never set back",
         );
+        let copies = (self.links_copied > 0).then(|| {
+            let n = self.links_copied;
+            let (links, are) = if n == 1 {
+                ("hard link", "it is a copy")
+            } else {
+                ("hard links", "they are copies")
+            };
+            format!("{n} {links} couldn't be made here, so {are}")
+        });
         let security = self.first_security_error.as_ref().map(|why| {
             let n = self.security_unset;
             let entries = if n == 1 { "entry" } else { "entries" };
@@ -338,6 +355,7 @@ impl Tally {
             access_lists,
             overlay,
             security,
+            copies,
         ]
         .into_iter()
         .flatten()
@@ -926,6 +944,17 @@ mod tests {
         assert!(notes[0].starts_with("1 extended attribute that grants privileges was left off"));
         assert!(notes[1].starts_with("1 access list was left off"));
         assert!(notes[2].starts_with("1 overlay attribute was left off"));
+    }
+
+    #[test]
+    fn hard_links_made_as_copies_are_counted() {
+        let mut t = Tally::default();
+        t.link_copied();
+        t.link_copied();
+        assert_eq!(
+            t.notes(),
+            ["2 hard links couldn't be made here, so they are copies"]
+        );
     }
 
     #[test]

@@ -171,6 +171,14 @@ pub struct SettingArgs {
     /// or none.
     #[arg(long, value_name = "LIST", value_parser = parse_restore)]
     pub restore_metadata: Option<Restore>,
+    /// Record names of one file as hard links on create, and make them as
+    /// hard links on extract: the default.
+    #[arg(long, conflicts_with = "no_hard_links")]
+    pub hard_links: bool,
+    /// Record every name of a file as a plain file on create, and make
+    /// copies on extract, whatever the config file says.
+    #[arg(long)]
+    pub no_hard_links: bool,
     /// Set back the set-id and sticky bits too, the set-id bits only for
     /// an entry that ends up owned by its recorded owner or group.
     #[arg(long, conflicts_with = "no_preserve_setid")]
@@ -505,6 +513,7 @@ struct FileSettings {
     record_metadata: Option<NameList>,
     restore_metadata: Option<NameList>,
     preserve_setid: Option<bool>,
+    hard_links: Option<bool>,
     same_permissions: Option<bool>,
     same_owner: Option<bool>,
     owner_by: Option<OwnerByValue>,
@@ -715,6 +724,9 @@ pub struct Settings {
     /// `preserve-setid`: whether `extract` sets back the set-id and sticky
     /// bits.
     pub preserve_setid: Setting<bool>,
+    /// `hard-links`: whether names of one file are recorded, and made, as
+    /// hard links.
+    pub hard_links: Setting<bool>,
     /// `same-permissions`: whether `extract` sets the permission bits
     /// exactly, without the umask; `None` means when run as root.
     pub same_permissions: Setting<Option<bool>>,
@@ -759,6 +771,7 @@ impl Default for Settings {
             record_metadata: Setting::default(o.record),
             restore_metadata: Setting::default(Restore::default()),
             preserve_setid: Setting::default(false),
+            hard_links: Setting::default(true),
             same_permissions: Setting::default(None),
             same_owner: Setting::default(None),
             owner_by: Setting::default(OwnerBy::Name),
@@ -841,6 +854,7 @@ impl Settings {
         self.restore_metadata
             .set(restore.transpose().map_err(bad("restore-metadata"))?, &src);
         self.preserve_setid.set(f.preserve_setid, &src);
+        self.hard_links.set(f.hard_links, &src);
         self.same_permissions
             .set(f.same_permissions.map(Some), &src);
         self.same_owner.set(f.same_owner.map(Some), &src);
@@ -879,6 +893,8 @@ impl Settings {
         self.restore_metadata.set(a.restore_metadata, &src);
         self.preserve_setid
             .set(on_off(a.preserve_setid, a.no_preserve_setid), &src);
+        self.hard_links
+            .set(on_off(a.hard_links, a.no_hard_links), &src);
         self.same_permissions.set(
             on_off(a.same_permissions, a.no_same_permissions).map(Some),
             &src,
@@ -942,6 +958,7 @@ impl Settings {
             chunking: self.chunking.options(),
             encryption: None,
             record: self.record_metadata.value,
+            hard_links: self.hard_links.value,
         }
     }
 
@@ -1036,6 +1053,11 @@ impl Settings {
                 "restore-metadata",
                 show_names(&self.restore_metadata.value.names()),
                 &self.restore_metadata.source,
+            ),
+            line(
+                "hard-links",
+                self.hard_links.value.to_string(),
+                &self.hard_links.source,
             ),
             line(
                 "preserve-setid",

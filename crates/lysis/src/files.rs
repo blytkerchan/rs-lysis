@@ -7,6 +7,7 @@
 //! goes. It never follows a symbolic link it finds on the way down, and
 //! never replaces an existing file unless told to.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
@@ -116,12 +117,13 @@ pub fn collect(roots: &[PathBuf]) -> Result<Collected> {
 /// As for [`collect`].
 pub fn collect_in(base: &Path, roots: &[PathBuf]) -> Result<Collected> {
     let mut found = Collected::default();
+    let mut links = BTreeMap::new();
     for root in roots {
         let name = archive_path_of(root)?;
         let on_disk = base.join(root);
         let meta = fs::symlink_metadata(&on_disk)
             .map_err(|e| Error::Usage(format!("{}: {e}", root.display())))?;
-        walk(&on_disk, name, &meta, None, &mut found)?;
+        walk(&on_disk, name, &meta, None, &mut found, &mut links)?;
     }
     found
         .files
@@ -129,6 +131,14 @@ pub fn collect_in(base: &Path, roots: &[PathBuf]) -> Result<Collected> {
     found
         .files
         .dedup_by(|a, b| a.archive_path == b.archive_path);
+    // A file is a hard link only among the names collected.
+    let mut names: BTreeMap<u64, usize> = BTreeMap::new();
+    for key in found.files.iter().filter_map(|f| f.meta.hard_link) {
+        *names.entry(key).or_default() += 1;
+    }
+    for f in &mut found.files {
+        f.meta.hard_link = f.meta.hard_link.filter(|k| names[k] > 1);
+    }
     found
         .folders
         .sort_by(|a, b| a.archive_path.cmp(&b.archive_path));
@@ -150,6 +160,7 @@ fn walk(
     meta: &fs::Metadata,
     folder: Option<FileMeta>,
     found: &mut Collected,
+    links: &mut BTreeMap<(u64, u64), u64>,
 ) -> Result<()> {
     let kind = meta.file_type();
     if kind.is_dir() {
@@ -172,7 +183,14 @@ fn walk(
                 format!("{name}/{child_name}")
             };
             let child_meta = fs::symlink_metadata(&child_path).map_err(|e| at(&child_path, &e))?;
-            walk(&child_path, full, &child_meta, Some(own.clone()), found)?;
+            walk(
+                &child_path,
+                full,
+                &child_meta,
+                Some(own.clone()),
+                found,
+                links,
+            )?;
         }
         // Every folder but the unnamed root, empty or not, with its own
         // metadata.
@@ -219,10 +237,16 @@ fn walk(
         found.skipped.push((path.to_owned(), e.to_string()));
         return Ok(());
     }
+    let mut file_meta = meta_at(path, meta);
+    // Every name of one file on disk gets the same number.
+    file_meta.hard_link = link_key(path, meta, &file_meta).map(|key| {
+        let next = links.len() as u64 + 1;
+        *links.entry(key).or_insert(next)
+    });
     found.files.push(SourceFile {
         archive_path: name,
         path: path.to_owned(),
-        meta: meta_at(path, meta),
+        meta: file_meta,
     });
     Ok(())
 }
@@ -286,6 +310,23 @@ const fn open_no_follow(_path: &Path) -> Option<fs::File> {
     None
 }
 
+/// Which file on disk the regular file at `path` is, when it has more than
+/// one name: on Unix its device and inode, read from the open file, and
+/// the link count from `meta`.
+#[cfg(unix)]
+fn link_key(_path: &Path, meta: &fs::Metadata, read: &FileMeta) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    read.identity.filter(|_| meta.nlink() > 1)
+}
+
+/// Which file on disk the regular file at `path` is, when it has more than
+/// one name: its volume serial number and file index, opened as a reparse
+/// point.
+#[cfg(windows)]
+fn link_key(path: &Path, _meta: &fs::Metadata, _read: &FileMeta) -> Option<(u64, u64)> {
+    lysis_winacl::link_id_of(path).ok().flatten()
+}
+
 /// The device and inode `meta` describes, on Unix.
 #[cfg(unix)]
 #[must_use]
@@ -336,6 +377,7 @@ pub fn meta_of(meta: &fs::Metadata) -> FileMeta {
         xattrs_unread: None,
         security_unread: None,
         identity: identity_of(meta),
+        hard_link: None,
     }
 }
 
@@ -431,6 +473,9 @@ pub struct ExtractOptions {
     pub skip_links: bool,
     /// What is set back from what the archive recorded.
     pub restore: crate::restore::Restore,
+    /// Make a file's later names as copies rather than hard links to its
+    /// first, as the archive records them: `--no-hard-links`.
+    pub copy_hard_links: bool,
 }
 
 /// What [`ArchiveReader::extract_to`] did.
@@ -768,6 +813,10 @@ trait Staging {
     /// extract made it and it is still its own, so its metadata can be
     /// set; none otherwise.
     fn made(&mut self, dirs: &[&str]) -> Result<Option<fs::File>>;
+    /// A new temp name in the folder `dirs` that is a hard link to the
+    /// temp file in `from`, and its slot; none when the link can't be made
+    /// there, such as on another file system or past a link limit.
+    fn stage_hard_link(&mut self, dirs: &[&str], from: usize) -> Result<Option<usize>>;
     /// Move the temp file in `slot` to `name` in its folder.
     fn commit(&mut self, slot: usize, name: &str, overwrite: bool) -> Result<()>;
     /// Refuse, before anything is written, when links can't be made here.
@@ -979,10 +1028,24 @@ fn stage_and_commit(
     let names = crate::names::Names::system();
     let mut report = ExtractReport::default();
     let mut staged = Vec::with_capacity(entries.len());
+    // Each link group's first staged name: its slot.
+    let mut firsts: BTreeMap<u64, usize> = BTreeMap::new();
     for (entry, to) in entries {
         let mut parts: Vec<&str> = to.split('/').collect();
         let name = parts.pop().unwrap_or_default();
+        let group = entry.link_group.filter(|_| !opts.copy_hard_links);
+        if let Some(&from) = group.and_then(|g| firsts.get(&g)) {
+            // It shares the first name's file, so its metadata too.
+            if let Some(slot) = place.stage_hard_link(&parts, from)? {
+                staged.push((slot, name, None));
+                continue;
+            }
+            tally.link_copied();
+        }
         let (mut file, slot) = place.stage(&parts)?;
+        if let Some(g) = group {
+            firsts.entry(g).or_insert(slot);
+        }
         report.bytes += reader.extract(&entry.path, &mut file)?;
         let mut want = crate::restore::wanted(
             &opts.restore,
@@ -1074,8 +1137,8 @@ mod imp {
     use std::path::{Path, PathBuf};
 
     use rustix::fs::{
-        AtFlags, Gid, Mode, OFlags, Timespec, Timestamps, UTIME_OMIT, Uid, chownat, mkdirat,
-        openat, renameat, statat, symlinkat, unlinkat, utimensat,
+        AtFlags, Gid, Mode, OFlags, Timespec, Timestamps, UTIME_OMIT, Uid, chownat, linkat,
+        mkdirat, openat, renameat, statat, symlinkat, unlinkat, utimensat,
     };
     use rustix::io::Errno;
 
@@ -1089,6 +1152,9 @@ mod imp {
         root_path: PathBuf,
         /// Temp files not yet moved: their folder and name.
         staged: Vec<Option<(Vec<String>, String)>>,
+        /// Each staged temp file's device and inode, as made, so a hard
+        /// link is only ever made to this extract's own file.
+        staged_ids: Vec<(u64, u64)>,
         /// Folders this made, in the order made.
         made: Vec<Vec<String>>,
         /// Each folder this made, with its device and inode as made, so
@@ -1146,6 +1212,7 @@ mod imp {
                 root,
                 root_path: dir.to_owned(),
                 staged: Vec::new(),
+                staged_ids: Vec::new(),
                 made: Vec::new(),
                 made_ids: std::collections::HashMap::new(),
             })
@@ -1204,8 +1271,10 @@ mod imp {
                 let name = temp_name();
                 match openat(&at, name.as_str(), flags, Mode::from_raw_mode(0o600)) {
                     Ok(fd) => {
+                        let st = rustix::fs::fstat(&fd).map_err(io)?;
                         self.staged
                             .push(Some((dirs.iter().map(|s| (*s).to_owned()).collect(), name)));
+                        self.staged_ids.push((st.st_dev, st.st_ino));
                         return Ok((File::from(fd), self.staged.len() - 1));
                     }
                     Err(Errno::EXIST) => {}
@@ -1232,6 +1301,43 @@ mod imp {
             let ours = rustix::fs::fstat(&at)
                 .is_ok_and(|st| (st.st_dev, st.st_ino, st.st_uid) == (id.0, id.1, me));
             Ok(ours.then(|| File::from(at)))
+        }
+
+        fn stage_hard_link(&mut self, dirs: &[&str], from: usize) -> Result<Option<usize>> {
+            let Some((from_dirs, from_name)) = self.staged.get(from).cloned().flatten() else {
+                return Err(Error::Usage("nothing staged in that slot".into()));
+            };
+            let id = self.staged_ids[from];
+            let src = self.descend(&strs(&from_dirs), false)?;
+            let at = self.descend(dirs, true)?;
+            loop {
+                let name = temp_name();
+                // linkat without AT_SYMLINK_FOLLOW links the name itself.
+                match linkat(
+                    &src,
+                    from_name.as_str(),
+                    &at,
+                    name.as_str(),
+                    AtFlags::empty(),
+                ) {
+                    Ok(()) => {}
+                    Err(Errno::EXIST) => continue,
+                    Err(_) => return Ok(None),
+                }
+                // The name linked to must still be this extract's own file.
+                let st = statat(&at, name.as_str(), AtFlags::SYMLINK_NOFOLLOW).map_err(io)?;
+                if (st.st_dev, st.st_ino) != id {
+                    let _ = unlinkat(&at, name.as_str(), AtFlags::empty());
+                    return Err(Error::Usage(format!(
+                        "{} changed while it was extracted",
+                        self.shown(&strs(&from_dirs))
+                    )));
+                }
+                self.staged
+                    .push(Some((dirs.iter().map(|s| (*s).to_owned()).collect(), name)));
+                self.staged_ids.push(id);
+                return Ok(Some(self.staged.len() - 1));
+            }
         }
 
         fn commit(&mut self, slot: usize, name: &str, overwrite: bool) -> Result<()> {
@@ -1363,6 +1469,31 @@ mod imp {
         rustix::fs::linkat(at, temp, at, name, AtFlags::empty())?;
         unlinkat(at, temp, AtFlags::empty())
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::{Place, Staging};
+
+        #[test]
+        fn a_hard_link_is_made_only_to_the_file_staged() {
+            let dir = tempfile::tempdir().expect("dir");
+            let mut place = Place::open(dir.path()).expect("open");
+            let (_, slot) = place.stage(&["a"]).expect("stage");
+            let e = place.stage_hard_link(&["b"], 9).expect_err("no slot");
+            assert!(e.to_string().contains("nothing staged"), "{e}");
+            // Another file put where the temp file was isn't linked to.
+            let (_, name) = place.staged[slot].clone().expect("staged");
+            let temp = dir.path().join("a").join(&name);
+            std::fs::write(dir.path().join("other"), "x").expect("write");
+            std::fs::rename(dir.path().join("other"), &temp).expect("swap");
+            let e = place.stage_hard_link(&["b"], slot).expect_err("refused");
+            assert!(e.to_string().contains("changed while"), "{e}");
+            // One that is gone can't be linked to: the caller copies.
+            std::fs::remove_file(&temp).expect("rm");
+            assert_eq!(place.stage_hard_link(&["b"], slot).expect("none"), None);
+            place.abandon();
+        }
+    }
 }
 
 #[cfg(not(unix))]
@@ -1461,6 +1592,30 @@ mod imp {
             let plain = meta.is_dir() && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0;
             let same = lysis_winacl::file_id(&dir).is_ok_and(|got| got == id);
             Ok((plain && same).then_some(dir))
+        }
+
+        fn stage_hard_link(&mut self, dirs: &[&str], from: usize) -> Result<Option<usize>> {
+            let Some((_, first)) = self.staged.get(from).and_then(Option::as_ref) else {
+                return Err(Error::Usage("nothing staged in that slot".into()));
+            };
+            let first = first.to_path_buf();
+            let owned: Vec<String> = dirs.iter().map(|s| (*s).to_owned()).collect();
+            let at = self.walk(&owned, true)?;
+            let path = at.join(temp_name());
+            if std::fs::hard_link(&first, &path).is_err() {
+                return Ok(None);
+            }
+            let path = TempPath::from_path(path);
+            // The name linked to must still be this extract's own file.
+            let same = lysis_winacl::link_id_of(&path)?;
+            if same.is_none() || same != lysis_winacl::link_id_of(&first)? {
+                return Err(Error::Usage(format!(
+                    "{} changed while it was extracted",
+                    first.display()
+                )));
+            }
+            self.staged.push(Some((owned, path)));
+            Ok(Some(self.staged.len() - 1))
         }
 
         fn commit(&mut self, slot: usize, name: &str, overwrite: bool) -> Result<()> {
@@ -1766,6 +1921,7 @@ mod tests {
             modified: None,
             mode: None,
             meta: None,
+            link_group: None,
         };
         let all = [folder("a"), folder("a/b"), folder("x"), folder("z")];
         let picked_a = |p: &str| under(p, "a/b/f");
@@ -1931,6 +2087,96 @@ mod tests {
             .map(|e| e.expect("e").file_name())
             .collect();
         assert_eq!(left.len(), 2, "no temp files left: {left:?}");
+    }
+
+    /// A place where no hard link can be made.
+    struct NoLinks(imp::Place);
+
+    impl Staging for NoLinks {
+        fn stage(&mut self, dirs: &[&str]) -> Result<(fs::File, usize)> {
+            self.0.stage(dirs)
+        }
+        fn folder(&mut self, dirs: &[&str]) -> Result<()> {
+            self.0.folder(dirs)
+        }
+        fn made(&mut self, dirs: &[&str]) -> Result<Option<fs::File>> {
+            self.0.made(dirs)
+        }
+        fn stage_hard_link(&mut self, _: &[&str], _: usize) -> Result<Option<usize>> {
+            Ok(None)
+        }
+        fn commit(&mut self, slot: usize, name: &str, overwrite: bool) -> Result<()> {
+            self.0.commit(slot, name, overwrite)
+        }
+        fn can_link(&mut self) -> Result<()> {
+            self.0.can_link()
+        }
+        fn link(
+            &mut self,
+            dirs: &[&str],
+            name: &str,
+            link: &LinkToMake<'_>,
+            tally: &mut crate::restore::Tally,
+        ) -> Result<Option<String>> {
+            self.0.link(dirs, name, link, tally)
+        }
+        fn abandon(&mut self) {
+            self.0.abandon();
+        }
+    }
+
+    /// Whether a change written through `a` shows in `b`.
+    fn one_file(a: &Path, b: &Path) -> bool {
+        let mut f = fs::OpenOptions::new().append(true).open(a).expect("open");
+        f.write_all(b"!").expect("write");
+        fs::read(a).expect("a") == fs::read(b).expect("b")
+    }
+
+    #[test]
+    fn names_of_one_file_come_back_as_one_file_or_as_copies() {
+        let linked = FileMeta {
+            hard_link: Some(7),
+            ..FileMeta::default()
+        };
+        let bytes = archive(&[
+            ("in/a.txt", b"alpha", linked.clone()),
+            ("in/sub/b.txt", b"alpha", linked),
+        ]);
+        let (a, b) = ("in/a.txt", "in/sub/b.txt");
+        let out = tempfile::tempdir().expect("out");
+        let report = reader(bytes.clone())
+            .extract_to(out.path(), &ExtractOptions::default())
+            .expect("extract");
+        assert_eq!((report.files, report.bytes), (2, 5));
+        assert!(report.notes.is_empty(), "{:?}", report.notes);
+        assert!(one_file(&out.path().join(a), &out.path().join(b)));
+        // Where no link can be made, a copy, counted in a note.
+        let out = tempfile::tempdir().expect("out");
+        let mut place = NoLinks(imp::Place::open(out.path()).expect("place"));
+        let report = extract_to(
+            &mut reader(bytes.clone()),
+            &mut place,
+            out.path(),
+            &ExtractOptions::default(),
+        )
+        .expect("extract");
+        assert_eq!((report.files, report.bytes), (2, 10));
+        assert_eq!(
+            report.notes,
+            ["1 hard link couldn't be made here, so it is a copy"]
+        );
+        assert!(!one_file(&out.path().join(a), &out.path().join(b)));
+        // Copies asked for: no note.
+        let out = tempfile::tempdir().expect("out");
+        let opts = ExtractOptions {
+            copy_hard_links: true,
+            ..ExtractOptions::default()
+        };
+        let report = reader(bytes)
+            .extract_to(out.path(), &opts)
+            .expect("extract");
+        assert!(report.notes.is_empty(), "{:?}", report.notes);
+        assert!(!one_file(&out.path().join(a), &out.path().join(b)));
     }
 
     #[test]
