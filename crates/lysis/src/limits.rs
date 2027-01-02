@@ -84,6 +84,13 @@ pub const MAX_XATTRS: LimitSpec = LimitSpec {
     default: 1024,
     ceiling: 65_536,
 };
+/// `max-streams`: most alternate data streams on one entry.
+pub const MAX_STREAMS: LimitSpec = LimitSpec {
+    name: "max-streams",
+    floor: 1,
+    default: 64,
+    ceiling: 65_536,
+};
 /// `max-zstd-window-log`: largest zstd window, as a power of two, per decode.
 pub const MAX_ZSTD_WINDOW_LOG: LimitSpec = LimitSpec {
     name: "max-zstd-window-log",
@@ -201,7 +208,7 @@ pub fn check_one(spec: &LimitSpec, value: u64) -> Result<()> {
 }
 
 /// How many limits there are.
-pub const COUNT: usize = 13;
+pub const COUNT: usize = 14;
 
 /// Every limit, for listing and for checking a configuration.
 pub const ALL: [LimitSpec; COUNT] = [
@@ -218,6 +225,7 @@ pub const ALL: [LimitSpec; COUNT] = [
     MAX_LINK_HOPS,
     MAX_XATTR_SIZE,
     MAX_XATTRS,
+    MAX_STREAMS,
 ];
 
 /// The limits a reader applies.
@@ -249,6 +257,8 @@ pub struct ReaderLimits {
     pub max_xattr_size: u64,
     /// See [`MAX_XATTRS`].
     pub max_xattrs: u64,
+    /// See [`MAX_STREAMS`].
+    pub max_streams: u64,
 }
 
 impl Default for ReaderLimits {
@@ -267,6 +277,7 @@ impl Default for ReaderLimits {
             max_link_hops: MAX_LINK_HOPS.default,
             max_xattr_size: MAX_XATTR_SIZE.default,
             max_xattrs: MAX_XATTRS.default,
+            max_streams: MAX_STREAMS.default,
         }
     }
 }
@@ -289,6 +300,7 @@ impl ReaderLimits {
             (MAX_LINK_HOPS, self.max_link_hops),
             (MAX_XATTR_SIZE, self.max_xattr_size),
             (MAX_XATTRS, self.max_xattrs),
+            (MAX_STREAMS, self.max_streams),
         ]
     }
 
@@ -310,6 +322,7 @@ impl ReaderLimits {
             max_link_hops: v[10],
             max_xattr_size: v[11],
             max_xattrs: v[12],
+            max_streams: v[13],
         }
     }
 
@@ -331,9 +344,9 @@ mod tests {
 
     #[test]
     fn values_round_trip() {
-        let l = ReaderLimits::from_values([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
+        let l = ReaderLimits::from_values([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]);
         let v: Vec<u64> = l.values().iter().map(|x| x.1).collect();
-        assert_eq!(v, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
+        assert_eq!(v, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]);
         for (i, (spec, _)) in l.values().iter().enumerate() {
             assert_eq!(*spec, ALL[i]);
         }

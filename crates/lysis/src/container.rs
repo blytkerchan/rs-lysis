@@ -430,6 +430,7 @@ fn check_manifest(
         check_path(&f.path)?;
         check_content_digest(&f.content, keyed, "a file entry")?;
         check_meta(&f.path, f.mode, f.meta.as_ref(), limits)?;
+        check_stream_digests(f.meta.as_ref(), keyed)?;
         if f.link_group == Some(0) {
             return format_err(format!("the link group of {:?} is 0", f.path));
         }
@@ -446,6 +447,7 @@ fn check_manifest(
         for f in folders {
             check_path(&f.path)?;
             check_meta(&f.path, f.mode, f.meta.as_ref(), limits)?;
+            check_stream_digests(f.meta.as_ref(), keyed)?;
         }
     }
     if let Some(links) = &m.links {
@@ -461,6 +463,9 @@ fn check_manifest(
             check_path(&l.path)?;
             crate::links::check_target(&l.target)?;
             check_meta(&l.path, None, l.meta.as_ref(), limits)?;
+            if l.meta.as_ref().is_some_and(|m| m.streams.is_some()) {
+                return format_err(format!("{:?}: a link has no streams", l.path));
+            }
             if l.meta.as_ref().is_some_and(|m| m.win_security.is_some()) {
                 return format_err(format!(
                     "{:?}: a link has no security descriptor (Windows would apply it to what the link points to)",
@@ -705,6 +710,9 @@ fn check_meta(
     if let Some(list) = &meta.xattrs {
         check_xattrs(path, list, limits)?;
     }
+    if let Some(list) = &meta.streams {
+        check_streams(path, list, limits)?;
+    }
     if let Some(sd) = &meta.win_security {
         if sd.as_bytes().len() as u64 > limits.max_xattr_size {
             return format_err(format!(
@@ -719,6 +727,15 @@ fn check_meta(
     Ok(())
 }
 
+/// Refuse a stream content digest a writer of this archive couldn't have
+/// made, as a file's.
+fn check_stream_digests(meta: Option<&EntryMetadata>, keyed: Option<&Digester>) -> Result<()> {
+    meta.and_then(|m| m.streams.as_ref())
+        .into_iter()
+        .flatten()
+        .try_for_each(|s| check_content_digest(&s.content, keyed, "a stream"))
+}
+
 /// The reader limits a manifest's metadata is held to.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct MetaLimits {
@@ -726,6 +743,8 @@ pub(crate) struct MetaLimits {
     pub max_xattr_size: u64,
     /// See [`crate::limits::MAX_XATTRS`].
     pub max_xattrs: u64,
+    /// See [`crate::limits::MAX_STREAMS`].
+    pub max_streams: u64,
 }
 
 impl MetaLimits {
@@ -734,7 +753,103 @@ impl MetaLimits {
         Self {
             max_xattr_size: limits.max_xattr_size,
             max_xattrs: limits.max_xattrs,
+            max_streams: limits.max_streams,
         }
+    }
+}
+
+/// Refuse an entry's alternate data streams when a writer couldn't have
+/// written them: an empty list, one past `max-streams`, a malformed name,
+/// or names out of order or the same but for case.
+fn check_streams(
+    path: &str,
+    list: &[crate::format::NamedStream],
+    limits: MetaLimits,
+) -> Result<()> {
+    if list.is_empty() {
+        return format_err(format!("the streams of {path:?} are there but empty"));
+    }
+    if list.len() as u64 > limits.max_streams {
+        return format_err(format!(
+            "{path:?} has more than max-streams ({}) streams",
+            limits.max_streams
+        ));
+    }
+    if let Some(why) = list.iter().find_map(|s| stream_name_problem(&s.name)) {
+        return format_err(format!("a stream name of {path:?}: {why}"));
+    }
+    for w in list.windows(2) {
+        if same_stream(&w[0].name, &w[1].name) {
+            return format_err(format!(
+                "{path:?} names the same stream twice, {:?} and {:?}",
+                w[0].name, w[1].name
+            ));
+        }
+        if w[0].name >= w[1].name {
+            return format_err(format!("the streams of {path:?} are not in order"));
+        }
+    }
+    // Names the same but for case need not be next to each other.
+    let mut names: Vec<Vec<u16>> = list.iter().map(|s| folded(&s.name)).collect();
+    names.sort();
+    if names.windows(2).any(|w| w[0] == w[1]) {
+        return format_err(format!("{path:?} names the same stream twice"));
+    }
+    Ok(())
+}
+
+/// The longest alternate data stream name, in UTF-16 units, as NTFS's.
+pub const MAX_STREAM_NAME: usize = 255;
+
+/// What is wrong with an alternate data stream's name, in words: empty,
+/// longer than [`MAX_STREAM_NAME`] UTF-16 units, or holding a NUL, a colon,
+/// a slash, a backslash or another control character.
+pub(crate) fn stream_name_problem(name: &str) -> Option<String> {
+    if name.is_empty() {
+        Some("its stream name is empty".into())
+    } else if name.encode_utf16().count() > MAX_STREAM_NAME {
+        Some(format!(
+            "its stream name is longer than NTFS's {MAX_STREAM_NAME} UTF-16 units"
+        ))
+    } else if name
+        .chars()
+        .any(|c| c.is_control() || matches!(c, ':' | '/' | '\\'))
+    {
+        Some(format!(
+            "its stream name {name:?} holds a control character, a colon, a slash or a backslash"
+        ))
+    } else {
+        None
+    }
+}
+
+/// Whether two stream names name the same stream, as NTFS compares them:
+/// whatever their case.
+pub(crate) fn same_stream(a: &str, b: &str) -> bool {
+    folded(a) == folded(b)
+}
+
+/// `name` as NTFS compares it: each UTF-16 unit in its simple upper case
+/// where that is one unit too, as NTFS's upcase table maps it, and any
+/// other unit as it is.
+fn folded(name: &str) -> Vec<u16> {
+    name.encode_utf16()
+        .map(|unit| {
+            // A surrogate is no char, and stays as it is.
+            char::from_u32(unit.into())
+                .and_then(simple_upper)
+                .and_then(|u| u16::try_from(u32::from(u)).ok())
+                .unwrap_or(unit)
+        })
+        .collect()
+}
+
+/// `c`'s upper case, when that is one char.
+fn simple_upper(c: char) -> Option<char> {
+    let mut up = c.to_uppercase();
+    match (up.next(), up.next()) {
+        (Some(u), None) => Some(u),
+        _ => None,
     }
 }
 
@@ -914,6 +1029,19 @@ fn file_and_folder<T>(files: &BTreeMap<String, T>, path: &str) -> Option<String>
 }
 
 impl Tree {
+    /// Refuse a stream of the entry at `path` whose content the tree
+    /// doesn't list.
+    fn check_streams_listed(&self, path: &str, meta: Option<&EntryMetadata>) -> Result<()> {
+        let listed =
+            |s: &crate::format::NamedStream| self.contents.contains_key(&s.content.der_key());
+        match meta.and_then(|m| m.streams.as_ref()) {
+            Some(list) if !list.iter().all(listed) => format_err(format!(
+                "a stream of {path:?} refers to a content the archive doesn't list"
+            )),
+            _ => Ok(()),
+        }
+    }
+
     /// Apply the delta `m`, whose record starts at `offset`, after
     /// [`check_manifest`] passed it: take its removed paths away, then add
     /// its blobs, contents and files. A blob or content the tree holds may
@@ -999,6 +1127,7 @@ impl Tree {
                     f.path
                 ));
             }
+            self.check_streams_listed(&f.path, f.meta.as_ref())?;
             let path = f.path.clone();
             let was_other =
                 self.folders.remove(&path).is_some() | self.links.remove(&path).is_some();
@@ -1010,6 +1139,7 @@ impl Tree {
             }
         }
         for f in folders {
+            self.check_streams_listed(&f.path, f.meta.as_ref())?;
             let path = f.path.clone();
             let was_other = self.files.remove(&path).is_some() | self.links.remove(&path).is_some();
             match self.folders.insert(f.path.clone(), f) {
@@ -3072,6 +3202,21 @@ impl WriterState {
             .map(|l| format!("{path:?} would be under the link {l:?}"))
     }
 
+    /// Refuse an entry at `path` with a stream whose content the archive
+    /// doesn't hold.
+    fn streams_held(&self, path: &str, meta: Option<&EntryMetadata>) -> Result<()> {
+        for s in meta.and_then(|m| m.streams.as_ref()).into_iter().flatten() {
+            self.check_digest(&s.content, "a stream's content digest")?;
+            if !self.has_content(&s.content) {
+                return Err(Error::Usage(format!(
+                    "no content for the stream {:?} of {path:?}",
+                    s.name
+                )));
+            }
+        }
+        Ok(())
+    }
+
     fn add_file(&mut self, entry: FileEntry) -> Result<()> {
         self.usable()?;
         check_path(&entry.path).map_err(|e| Error::Usage(e.to_string()))?;
@@ -3079,6 +3224,7 @@ impl WriterState {
         if !self.has_content(&entry.content) {
             return Err(Error::Usage(format!("no content for {:?}", entry.path)));
         }
+        self.streams_held(&entry.path, entry.meta.as_ref())?;
         if let Some(e) = self.under_link(&entry.path) {
             return Err(Error::Usage(e));
         }
@@ -3107,6 +3253,7 @@ impl WriterState {
     }
 
     fn add_folder(&mut self, entry: FolderEntry) -> Result<()> {
+        self.streams_held(&entry.path, entry.meta.as_ref())?;
         self.usable()?;
         check_path(&entry.path).map_err(|e| Error::Usage(e.to_string()))?;
         let path = entry.path.as_str();
@@ -4222,6 +4369,18 @@ mod tests {
 
     /// Store `data` as one stored blob plus a content and a file entry.
     #[test]
+    fn stream_names_compare_as_ntfs_compares_them() {
+        assert!(same_stream("Notes", "NOTES"));
+        assert!(same_stream("\u{e9}t\u{e9}", "\u{c9}T\u{c9}"));
+        // One unit to one unit only, as NTFS's upcase table maps them.
+        assert!(!same_stream("\u{212a}", "k"));
+        assert!(!same_stream("\u{df}", "\u{1e9e}"));
+        assert!(!same_stream("\u{1f600}", "\u{1f601}"));
+        assert!(stream_name_problem(&"\u{1f600}".repeat(128)).is_some());
+        assert!(stream_name_problem(&"\u{e9}".repeat(255)).is_none());
+    }
+
+    #[test]
     fn the_writer_refuses_a_link_group_its_reader_would() {
         let mut w =
             ContainerWriter::create(Cursor::new(Vec::new()), &header(HashAlgorithm::Sha2_256))
@@ -4240,6 +4399,34 @@ mod tests {
         assert_eq!(w.next_link_group().expect("next"), 5);
         let e = w.finish().expect_err("refused").to_string();
         assert!(e.contains("different contents"), "{e}");
+    }
+
+    #[test]
+    fn streams_a_writer_couldnt_have_written_are_refused() {
+        let mut w =
+            ContainerWriter::create(Cursor::new(Vec::new()), &header(HashAlgorithm::Sha2_256))
+                .expect("create");
+        add_stored(&mut w, "a", b"one");
+        let missing = w.digester().digest(b"two");
+        let s = |name: &str| crate::format::NamedStream {
+            name: name.into(),
+            content: missing.clone(),
+        };
+        let limits = MetaLimits::of(&crate::limits::ReaderLimits::default());
+        assert!(check_streams("a", &[], limits).is_err());
+        assert!(check_streams("a", &[s("A"), s("B")], limits).is_ok());
+        // In order as bytes, yet "A" and "a" are one stream to NTFS.
+        let e = check_streams("a", &[s("A"), s("B"), s("a")], limits)
+            .expect_err("same stream")
+            .to_string();
+        assert!(e.contains("twice"), "{e}");
+        let mut f = w.state.files["a"].clone();
+        f.meta = Some(EntryMetadata {
+            streams: Some(vec![s("s")]),
+            ..EntryMetadata::default()
+        });
+        let e = w.add_file(f).expect_err("no content").to_string();
+        assert!(e.contains("no content for the stream"), "{e}");
     }
 
     fn add_stored(w: &mut ContainerWriter<Cursor<Vec<u8>>>, path: &str, data: &[u8]) {

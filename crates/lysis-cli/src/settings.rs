@@ -179,6 +179,14 @@ pub struct SettingArgs {
     /// copies on extract, whatever the config file says.
     #[arg(long)]
     pub no_hard_links: bool,
+    /// Keep the download addresses a mark of the web names (`keep`, the
+    /// default), or record and put on marks as plain marks of their zones
+    /// (`drop`), on create, append and extract.
+    #[arg(long, value_name = "keep|drop", value_parser = parse_mark_addresses)]
+    pub mark_addresses: Option<bool>,
+    /// The same as `--mark-addresses drop`.
+    #[arg(long, conflicts_with = "mark_addresses")]
+    pub drop_mark_addresses: bool,
     /// Set back the set-id and sticky bits too, the set-id bits only for
     /// an entry that ends up owned by its recorded owner or group.
     #[arg(long, conflicts_with = "no_preserve_setid")]
@@ -231,45 +239,9 @@ pub struct SettingArgs {
     /// Where temp files go.
     #[arg(long, value_name = "DIR")]
     pub temp_dir: Option<PathBuf>,
-    /// Reader limit: largest header record.
-    #[arg(long, value_name = "SIZE", value_parser = parse_size)]
-    pub max_header: Option<u64>,
-    /// Reader limit: largest part of a blob record read before its payload.
-    #[arg(long, value_name = "SIZE", value_parser = parse_size)]
-    pub max_blob_prefix: Option<u64>,
-    /// Reader limit: largest manifest record.
-    #[arg(long, value_name = "SIZE", value_parser = parse_size)]
-    pub max_manifest: Option<u64>,
-    /// Reader limit: most records a walk of the file visits.
-    #[arg(long, value_name = "N", value_parser = parse_count)]
-    pub max_records: Option<u64>,
-    /// Reader limit: largest zstd window per decode, as a power of two.
-    #[arg(long, value_name = "LOG", value_parser = parse_count)]
-    pub max_zstd_window_log: Option<u64>,
-    /// Reader limit: most memory one xz decode may use.
-    #[arg(long, value_name = "SIZE", value_parser = parse_size)]
-    pub max_xz_memory: Option<u64>,
-    /// Reader limit: most entries in the table of plugin steps.
-    #[arg(long, value_name = "N", value_parser = parse_count)]
-    pub max_plugin_steps: Option<u64>,
-    /// Reader limit: most a plugin step is given or gives back at once.
-    #[arg(long, value_name = "SIZE", value_parser = parse_size)]
-    pub max_plugin_stream: Option<u64>,
-    /// Reader limit: largest key epoch record of an encrypted archive.
-    #[arg(long, value_name = "SIZE", value_parser = parse_size)]
-    pub max_key_epoch: Option<u64>,
-    /// Reader limit: most manifests in the chain, one per append.
-    #[arg(long, value_name = "N", value_parser = parse_count)]
-    pub max_manifests: Option<u64>,
-    /// Reader limit: most symbolic links on the way to one link's target.
-    #[arg(long, value_name = "N", value_parser = parse_count)]
-    pub max_link_hops: Option<u64>,
-    /// Reader limit: largest extended attribute or security descriptor.
-    #[arg(long, value_name = "SIZE", value_parser = parse_size)]
-    pub max_xattr_size: Option<u64>,
-    /// Reader limit: most extended attributes on one entry.
-    #[arg(long, value_name = "N", value_parser = parse_count)]
-    pub max_xattrs: Option<u64>,
+    /// The reader limits.
+    #[command(flatten)]
+    pub limit_args: LimitArgs,
     /// Use no plugins, even installed ones.
     #[arg(long)]
     pub no_plugins: bool,
@@ -317,7 +289,61 @@ fn parse_exclude(s: &str) -> Result<Option<Codec>, String> {
     }
 }
 
+/// The reader limit flags, apart from [`SettingArgs`] so clap's code for
+/// each stays small.
+#[derive(Args, Clone, Debug, Default)]
+pub struct LimitArgs {
+    /// Reader limit: largest header record.
+    #[arg(long, value_name = "SIZE", value_parser = parse_size)]
+    pub max_header: Option<u64>,
+    /// Reader limit: largest part of a blob record read before its payload.
+    #[arg(long, value_name = "SIZE", value_parser = parse_size)]
+    pub max_blob_prefix: Option<u64>,
+    /// Reader limit: largest manifest record.
+    #[arg(long, value_name = "SIZE", value_parser = parse_size)]
+    pub max_manifest: Option<u64>,
+    /// Reader limit: most records a walk of the file visits.
+    #[arg(long, value_name = "N", value_parser = parse_count)]
+    pub max_records: Option<u64>,
+    /// Reader limit: largest zstd window per decode, as a power of two.
+    #[arg(long, value_name = "LOG", value_parser = parse_count)]
+    pub max_zstd_window_log: Option<u64>,
+    /// Reader limit: most memory one xz decode may use.
+    #[arg(long, value_name = "SIZE", value_parser = parse_size)]
+    pub max_xz_memory: Option<u64>,
+    /// Reader limit: most entries in the table of plugin steps.
+    #[arg(long, value_name = "N", value_parser = parse_count)]
+    pub max_plugin_steps: Option<u64>,
+    /// Reader limit: most a plugin step is given or gives back at once.
+    #[arg(long, value_name = "SIZE", value_parser = parse_size)]
+    pub max_plugin_stream: Option<u64>,
+    /// Reader limit: largest key epoch record of an encrypted archive.
+    #[arg(long, value_name = "SIZE", value_parser = parse_size)]
+    pub max_key_epoch: Option<u64>,
+    /// Reader limit: most manifests in the chain, one per append.
+    #[arg(long, value_name = "N", value_parser = parse_count)]
+    pub max_manifests: Option<u64>,
+    /// Reader limit: most symbolic links on the way to one link's target.
+    #[arg(long, value_name = "N", value_parser = parse_count)]
+    pub max_link_hops: Option<u64>,
+    /// Reader limit: largest extended attribute or security descriptor.
+    #[arg(long, value_name = "SIZE", value_parser = parse_size)]
+    pub max_xattr_size: Option<u64>,
+    /// Reader limit: most extended attributes on one entry.
+    #[arg(long, value_name = "N", value_parser = parse_count)]
+    pub max_xattrs: Option<u64>,
+    /// Reader limit: most alternate data streams on one entry.
+    #[arg(long, value_name = "N", value_parser = parse_count)]
+    pub max_streams: Option<u64>,
+}
+
 impl SettingArgs {
+    const fn limits(&self) -> [Option<u64>; limits::COUNT] {
+        self.limit_args.limits()
+    }
+}
+
+impl LimitArgs {
     const fn limits(&self) -> [Option<u64>; limits::COUNT] {
         [
             self.max_header,
@@ -333,9 +359,12 @@ impl SettingArgs {
             self.max_link_hops,
             self.max_xattr_size,
             self.max_xattrs,
+            self.max_streams,
         ]
     }
+}
 
+impl SettingArgs {
     fn plugins(&self) -> PluginArgs {
         PluginArgs {
             no_plugins: self.no_plugins,
@@ -389,6 +418,7 @@ file_value!(PresetValue, XzPreset, parse_preset);
 file_value!(HashValue, HashAlgorithm, parse_hash);
 file_value!(InsideLinksValue, bool, parse_inside_links);
 file_value!(OutsideLinksValue, OutsideLinks, parse_outside_links);
+file_value!(MarkAddressesValue, bool, parse_mark_addresses);
 file_value!(OwnerByValue, OwnerBy, parse_owner_by);
 file_value!(XattrsValue, Xattrs, parse_xattrs);
 
@@ -448,6 +478,16 @@ fn parse_inside_links(s: &str) -> Result<bool, String> {
         "store" => Ok(true),
         "skip" => Ok(false),
         _ => Err(format!("{s:?} isn't store or skip")),
+    }
+}
+
+/// `keep` keeps a mark of the web's download addresses, `drop` leaves them
+/// out.
+fn parse_mark_addresses(s: &str) -> Result<bool, String> {
+    match s.trim() {
+        "keep" => Ok(true),
+        "drop" => Ok(false),
+        _ => Err(format!("{s:?} isn't keep or drop")),
     }
 }
 
@@ -514,6 +554,7 @@ struct FileSettings {
     restore_metadata: Option<NameList>,
     preserve_setid: Option<bool>,
     hard_links: Option<bool>,
+    mark_addresses: Option<MarkAddressesValue>,
     same_permissions: Option<bool>,
     same_owner: Option<bool>,
     owner_by: Option<OwnerByValue>,
@@ -534,6 +575,7 @@ struct FileSettings {
     max_link_hops: Option<CountValue>,
     max_xattr_size: Option<SizeValue>,
     max_xattrs: Option<CountValue>,
+    max_streams: Option<CountValue>,
     plugin_dir: Option<PathBuf>,
     plugin_max_memory: Option<SizeValue>,
     plugin_max_memory_ceiling: Option<SizeValue>,
@@ -627,6 +669,7 @@ impl FileSettings {
             self.max_link_hops.as_ref().map(|v| v.0),
             self.max_xattr_size.as_ref().map(|v| v.0),
             self.max_xattrs.as_ref().map(|v| v.0),
+            self.max_streams.as_ref().map(|v| v.0),
         ]
     }
 }
@@ -727,6 +770,9 @@ pub struct Settings {
     /// `hard-links`: whether names of one file are recorded, and made, as
     /// hard links.
     pub hard_links: Setting<bool>,
+    /// `mark-addresses`: whether a mark of the web keeps the download
+    /// addresses it names.
+    pub mark_addresses: Setting<bool>,
     /// `same-permissions`: whether `extract` sets the permission bits
     /// exactly, without the umask; `None` means when run as root.
     pub same_permissions: Setting<Option<bool>>,
@@ -772,6 +818,7 @@ impl Default for Settings {
             restore_metadata: Setting::default(Restore::default()),
             preserve_setid: Setting::default(false),
             hard_links: Setting::default(true),
+            mark_addresses: Setting::default(true),
             same_permissions: Setting::default(None),
             same_owner: Setting::default(None),
             owner_by: Setting::default(OwnerBy::Name),
@@ -855,6 +902,7 @@ impl Settings {
             .set(restore.transpose().map_err(bad("restore-metadata"))?, &src);
         self.preserve_setid.set(f.preserve_setid, &src);
         self.hard_links.set(f.hard_links, &src);
+        self.mark_addresses.set(f.mark_addresses.map(|v| v.0), &src);
         self.same_permissions
             .set(f.same_permissions.map(Some), &src);
         self.same_owner.set(f.same_owner.map(Some), &src);
@@ -895,6 +943,8 @@ impl Settings {
             .set(on_off(a.preserve_setid, a.no_preserve_setid), &src);
         self.hard_links
             .set(on_off(a.hard_links, a.no_hard_links), &src);
+        let drop = a.drop_mark_addresses.then_some(false);
+        self.mark_addresses.set(a.mark_addresses.or(drop), &src);
         self.same_permissions.set(
             on_off(a.same_permissions, a.no_same_permissions).map(Some),
             &src,
@@ -955,10 +1005,12 @@ impl Settings {
                 .max_xattr_size
                 .min(limits::MAX_XATTR_SIZE.default),
             max_xattrs: self.limits().max_xattrs.min(limits::MAX_XATTRS.default),
+            max_streams: self.limits().max_streams.min(limits::MAX_STREAMS.default),
             chunking: self.chunking.options(),
             encryption: None,
             record: self.record_metadata.value,
             hard_links: self.hard_links.value,
+            drop_mark_addresses: !self.mark_addresses.value,
         }
     }
 
@@ -1058,6 +1110,16 @@ impl Settings {
                 "hard-links",
                 self.hard_links.value.to_string(),
                 &self.hard_links.source,
+            ),
+            line(
+                "mark-addresses",
+                (if self.mark_addresses.value {
+                    "keep"
+                } else {
+                    "drop"
+                })
+                .into(),
+                &self.mark_addresses.source,
             ),
             line(
                 "preserve-setid",
@@ -1382,6 +1444,48 @@ mod tests {
     }
 
     #[test]
+    fn mark_addresses_come_from_the_file_and_the_flags() {
+        let home = tempfile::tempdir().expect("home");
+        config(home.path(), "mark-addresses: drop\n");
+        let env = env_with_home(home.path());
+        let s = Settings::resolve(&SettingArgs::default(), &env).expect("file");
+        assert!(!s.mark_addresses.value);
+        assert!(s.options().drop_mark_addresses);
+        assert!(
+            s.lines()
+                .iter()
+                .any(|l| l.starts_with("mark-addresses: drop (")),
+            "{:?}",
+            s.lines()
+        );
+        let keep = SettingArgs {
+            mark_addresses: Some(true),
+            ..SettingArgs::default()
+        };
+        let s = Settings::resolve(&keep, &env).expect("flag");
+        assert!(s.mark_addresses.value);
+        assert!(
+            s.lines()
+                .contains(&"mark-addresses: keep (command line)".to_owned())
+        );
+        let drop = SettingArgs {
+            no_config: true,
+            drop_mark_addresses: true,
+            ..SettingArgs::default()
+        };
+        assert!(
+            !Settings::resolve(&drop, &env)
+                .expect("drop")
+                .mark_addresses
+                .value
+        );
+        assert_eq!(parse_mark_addresses(" keep "), Ok(true));
+        assert!(parse_mark_addresses("maybe").is_err());
+        config(home.path(), "mark-addresses: maybe\n");
+        assert!(Settings::resolve(&SettingArgs::default(), &env).is_err());
+    }
+
+    #[test]
     fn the_file_overrides_defaults_and_flags_override_the_file() {
         let home = tempfile::tempdir().expect("home");
         let f = config(
@@ -1426,12 +1530,15 @@ mod tests {
             xz_dict_max: Some(1 << 20),
             jobs: Some(1),
             temp_dir: Some("/tmp".into()),
-            max_header: Some(1 << 20),
-            max_blob_prefix: Some(2048),
-            max_manifest: Some(2 << 30),
-            max_records: Some(10),
-            max_zstd_window_log: Some(31),
-            max_xz_memory: Some(4 << 30),
+            limit_args: LimitArgs {
+                max_header: Some(1 << 20),
+                max_blob_prefix: Some(2048),
+                max_manifest: Some(2 << 30),
+                max_records: Some(10),
+                max_zstd_window_log: Some(31),
+                max_xz_memory: Some(4 << 30),
+                ..LimitArgs::default()
+            },
             ..SettingArgs::default()
         };
         let s = Settings::resolve(&args, &env).expect("flags");
@@ -1472,7 +1579,10 @@ mod tests {
         let e = Settings::resolve(&SettingArgs::default(), &env).expect_err("floor");
         assert!(e.contains("floor"), "{e}");
         let raised = SettingArgs {
-            max_xz_memory: Some(8 << 30),
+            limit_args: LimitArgs {
+                max_xz_memory: Some(8 << 30),
+                ..LimitArgs::default()
+            },
             no_config: true,
             ..SettingArgs::default()
         };
@@ -1536,7 +1646,10 @@ mod tests {
         let home = tempfile::tempdir().expect("home");
         config(home.path(), "max-manifest: 2GiB\n");
         let args = SettingArgs {
-            max_manifest: Some(2 << 30),
+            limit_args: LimitArgs {
+                max_manifest: Some(2 << 30),
+                ..LimitArgs::default()
+            },
             ..SettingArgs::default()
         };
         let e = Settings::resolve(&args, &env_with_home(home.path())).expect_err("file");

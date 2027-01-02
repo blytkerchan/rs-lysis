@@ -4777,6 +4777,16 @@ fn crafted_meta(what: &str) -> (Option<u32>, Option<lysis::format::EntryMetadata
         ),
         "an owner whose name has a line break" => (None, Some(owner(named("a\nb")))),
         "an owner with an empty name" => (None, Some(owner(named("")))),
+        "a stream" => (
+            None,
+            Some(EntryMetadata {
+                streams: Some(vec![lysis::format::NamedStream {
+                    name: "s".into(),
+                    content: Digest::of(HashAlgorithm::default(), b"s"),
+                }]),
+                ..EntryMetadata::default()
+            }),
+        ),
         "two extended attributes out of order" => (
             None,
             Some(EntryMetadata {
@@ -5237,4 +5247,218 @@ fn newest_lists_new_group(world: &mut LibWorld, list: String) {
     assert!(first.is_some(), "no link group");
     assert!(!used.contains(&first), "the first manifest uses {first:?}");
     assert!(groups.all(|g| g == first));
+}
+
+fn add_with_stream(world: &mut LibWorld, path: &str, data: &str, stream: &str, held: &str) {
+    world
+        .archive_writer
+        .as_mut()
+        .expect("no archive open")
+        .add_reader_with_streams(
+            path,
+            &mut data.as_bytes(),
+            &mut [(stream, &mut held.as_bytes())],
+            FileMeta::default(),
+        )
+        .expect("add");
+}
+
+#[when(expr = "I add {string} holding {string}, with the stream {string} holding {string}")]
+fn add_stream_step(world: &mut LibWorld, path: String, data: String, stream: String, held: String) {
+    add_with_stream(world, &path, &data, &stream, &held);
+}
+
+#[when(expr = "I append {string} holding {string}, with the stream {string} holding {string}")]
+fn append_stream_step(
+    world: &mut LibWorld,
+    path: String,
+    data: String,
+    stream: String,
+    held: String,
+) {
+    world.archive_writer = Some(
+        ArchiveWriter::append(Cursor::new(world.archive.clone()), Options::default())
+            .expect("append"),
+    );
+    add_with_stream(world, &path, &data, &stream, &held);
+    finish_new(world);
+}
+
+/// A mark of the web for `zone` that names the file it came from.
+fn mark_from(zone: u32, url: &str) -> String {
+    format!("[ZoneTransfer]\r\nZoneId={zone}\r\nHostUrl={url}\r\n")
+}
+
+#[when(
+    expr = "I add {string} holding {string}, with a mark of the web for zone {int} from {string}"
+)]
+fn add_marked(world: &mut LibWorld, path: String, data: String, zone: u32, url: String) {
+    add_with_stream(
+        world,
+        &path,
+        &data,
+        "Zone.Identifier",
+        &mark_from(zone, &url),
+    );
+}
+
+#[given("a new archive that drops mark addresses")]
+fn new_dropping_addresses(world: &mut LibWorld) {
+    let opts = Options {
+        drop_mark_addresses: true,
+        ..Options::default()
+    };
+    world.archive_writer =
+        Some(ArchiveWriter::create(Cursor::new(Vec::new()), opts).expect("create"));
+}
+
+#[then(expr = "the stream {string} of {string} holds the mark for zone {int} from {string}")]
+fn stream_holds_mark_from(
+    world: &mut LibWorld,
+    stream: String,
+    path: String,
+    zone: u32,
+    url: String,
+) {
+    stream_holds(world, stream, path, mark_from(zone, &url));
+}
+
+#[then(expr = "the stream {string} of {string} holds the plain mark for zone {int}")]
+fn stream_holds_plain_mark(world: &mut LibWorld, stream: String, path: String, zone: u32) {
+    stream_holds(
+        world,
+        stream,
+        path,
+        format!("[ZoneTransfer]\r\nZoneId={zone}\r\n"),
+    );
+}
+
+#[given("a new archive that records no streams")]
+fn new_without_streams(world: &mut LibWorld) {
+    let opts = Options {
+        record: lysis::archive::Record {
+            streams: false,
+            ..lysis::archive::Record::default()
+        },
+        ..Options::default()
+    };
+    world.archive_writer =
+        Some(ArchiveWriter::create(Cursor::new(Vec::new()), opts).expect("create"));
+}
+
+/// The streams the archive lists for the file at `path`.
+fn streams_of(world: &LibWorld, path: &str) -> Vec<lysis::format::NamedStream> {
+    container(world)
+        .manifest()
+        .files
+        .iter()
+        .find(|f| f.path == path)
+        .expect("listed")
+        .meta
+        .as_ref()
+        .and_then(|m| m.streams.clone())
+        .unwrap_or_default()
+}
+
+#[then(expr = "the archive lists {string} with the streams {string}")]
+fn lists_streams(world: &mut LibWorld, path: String, names: String) {
+    let got: Vec<String> = streams_of(world, &path)
+        .into_iter()
+        .map(|s| s.name)
+        .collect();
+    assert_eq!(got, path_list(&names));
+}
+
+#[then(expr = "the archive lists {string} with no streams")]
+fn lists_no_streams(world: &mut LibWorld, path: String) {
+    assert_eq!(streams_of(world, &path), vec![]);
+}
+
+#[then(expr = "the stream {string} of {string} holds {string}")]
+fn stream_holds(world: &mut LibWorld, stream: String, path: String, want: String) {
+    let s = streams_of(world, &path)
+        .into_iter()
+        .find(|s| s.name == stream)
+        .expect("a stream of that name");
+    let mut r = ArchiveReader::open(Cursor::new(world.archive.clone()), ReaderLimits::default())
+        .expect("open");
+    let mut got = Vec::new();
+    r.extract_content(&s.content, &mut got).expect("extract");
+    assert_eq!(String::from_utf8(got).expect("text"), want);
+}
+
+#[then(expr = "the archive holds {int} contents")]
+fn holds_contents(world: &mut LibWorld, n: usize) {
+    assert_eq!(container(world).manifest().contents.len(), n);
+}
+
+/// Give the file at `path` in the newest manifest the streams `streams`.
+fn put_streams(world: &mut LibWorld, path: &str, streams: Vec<lysis::format::NamedStream>) {
+    rewrite_newest(world, |m| {
+        let f = m.files.iter_mut().find(|f| f.path == path).expect("listed");
+        let meta = f.meta.get_or_insert_with(Default::default);
+        meta.streams = Some(streams);
+    });
+}
+
+/// The content of the file at `path` in the newest manifest.
+fn own_content(world: &LibWorld, path: &str) -> Digest {
+    newest_manifest(world)
+        .files
+        .into_iter()
+        .find(|f| f.path == path)
+        .expect("listed")
+        .content
+}
+
+fn named(name: String, content: &Digest) -> lysis::format::NamedStream {
+    lysis::format::NamedStream {
+        name,
+        content: content.clone(),
+    }
+}
+
+#[when(
+    regex = r#"^the newest manifest adds to "([^"]+)" a stream named (.+) holding its own content$"#
+)]
+fn add_named_stream(world: &mut LibWorld, path: String, spec: String) {
+    let name = match spec.as_str() {
+        "with a backslash" => "a\\b".to_owned(),
+        "with a NUL" => "a\0b".to_owned(),
+        r#"256 "x" characters"# => "x".repeat(256),
+        quoted => quoted.trim_matches('"').to_owned(),
+    };
+    let content = own_content(world, &path);
+    put_streams(world, &path, vec![named(name, &content)]);
+}
+
+#[when(expr = "the newest manifest adds to {string} the streams {string} and then {string}")]
+fn add_two_streams(world: &mut LibWorld, path: String, a: String, b: String) {
+    let content = own_content(world, &path);
+    put_streams(world, &path, vec![named(a, &content), named(b, &content)]);
+}
+
+#[when(
+    expr = "the newest manifest adds to {string} a stream named {string} whose content isn't listed"
+)]
+fn add_unlisted_stream(world: &mut LibWorld, path: String, name: String) {
+    let other = Digest::of(HashAlgorithm::default(), b"not in the archive");
+    put_streams(world, &path, vec![named(name, &other)]);
+}
+
+#[when(expr = "the newest manifest adds to {string} {int} streams holding its own content")]
+fn add_many_streams(world: &mut LibWorld, path: String, n: usize) {
+    let content = own_content(world, &path);
+    let list = (0..n)
+        .map(|i| named(format!("s{i:03}"), &content))
+        .collect();
+    put_streams(world, &path, list);
+}
+
+#[then(regex = r#"^the newest manifest lists "([^"]+)"$"#)]
+fn newest_lists(world: &mut LibWorld, path: String) {
+    assert!(
+        newest_manifest(world).files.iter().any(|f| f.path == path),
+        "{path} isn't in the newest manifest"
+    );
 }

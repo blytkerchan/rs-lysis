@@ -354,6 +354,8 @@ fn dispatch(command: Command, env: &dyn Env, out: &mut dyn Write, err: &mut dyn 
                 skip_links: links == LinksOnExtract::Skip,
                 restore: s.restore(running_as_root(), umask()),
                 copy_hard_links: !s.hard_links.value,
+                mark_of_the_web: lysis::files::mark_of_the_web(&archive),
+                drop_mark_addresses: !s.mark_addresses.value,
             };
             extract(&s, &dec, &archive, &directory, &opts, out, err)
         }
@@ -587,7 +589,7 @@ fn write_archive(
     }
     for f in &found.folders {
         writer
-            .add_folder(&f.archive_path, f.meta.clone())
+            .add_folder_from(&f.archive_path, &f.path, f.meta.clone())
             .map_err(|e| failed(format!("{}: {e}", f.archive_path)))?;
     }
     let links = put_links(
@@ -1351,7 +1353,7 @@ fn append_to(
             // listed in the delta again.
             let folders = found.folders.len();
             for f in &found.folders {
-                w.add_folder(&f.archive_path, f.meta.clone())?;
+                w.add_folder_from(&f.archive_path, &f.path, f.meta.clone())?;
             }
             let planned = links_to_add(found, rules, Some(archive));
             if *mirror {

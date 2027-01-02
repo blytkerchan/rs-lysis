@@ -45,6 +45,8 @@ pub struct Restore {
     pub umask: u32,
     /// Which extended attributes come back: `--xattrs`.
     pub xattrs: Xattrs,
+    /// Alternate data streams, on Windows.
+    pub streams: bool,
 }
 
 /// Which extended attributes extract sets back: `--xattrs`.
@@ -98,19 +100,21 @@ impl Default for Restore {
             same_permissions: false,
             umask: 0o022,
             xattrs: Xattrs::User,
+            streams: true,
         }
     }
 }
 
 impl Restore {
     /// The names of what is set back that a `restore-metadata` list gives:
-    /// `times`, `mode` and `win-attributes`.
+    /// `times`, `mode`, `win-attributes` and `streams`.
     #[must_use]
     pub fn names(self) -> Vec<&'static str> {
         [
             (self.times, "times"),
             (self.mode, "mode"),
             (self.win_attributes, "win-attributes"),
+            (self.streams, "streams"),
         ]
         .into_iter()
         .filter_map(|(on, name)| on.then_some(name))
@@ -129,6 +133,7 @@ impl std::str::FromStr for Restore {
             times: false,
             mode: false,
             win_attributes: false,
+            streams: false,
             ..Self::default()
         };
         for word in s.split(',').map(str::trim).filter(|w| *w != "none") {
@@ -136,9 +141,10 @@ impl std::str::FromStr for Restore {
                 "times" => r.times = true,
                 "mode" => r.mode = true,
                 "win-attributes" => r.win_attributes = true,
+                "streams" => r.streams = true,
                 _ => {
                     return Err(format!(
-                        "{word:?} isn't times, mode, win-attributes or none"
+                        "{word:?} isn't times, mode, win-attributes, streams or none"
                     ));
                 }
             }
@@ -251,6 +257,15 @@ pub(crate) struct Tally {
     first_security_error: Option<String>,
     /// Later names of a file made as copies, as no hard link could be.
     links_copied: usize,
+    /// Alternate data streams this system can't hold.
+    streams_skipped: usize,
+    /// Alternate data streams the system refused, and the first reason.
+    streams_unset: usize,
+    first_stream_error: Option<String>,
+    /// Files the system wouldn't give the mark of the web, and the first
+    /// reason.
+    marks_unset: usize,
+    first_mark_error: Option<String>,
 }
 
 impl Tally {
@@ -258,6 +273,29 @@ impl Tally {
     /// first name could be made.
     pub fn link_copied(&mut self) {
         self.links_copied += 1;
+    }
+
+    /// Count an alternate data stream the system refused, keeping the
+    /// first reason.
+    /// Only Windows writes streams.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn stream_unset(&mut self, why: String) {
+        self.streams_unset += 1;
+        self.first_stream_error.get_or_insert(why);
+    }
+
+    /// Count a file the system wouldn't give the mark of the web, keeping
+    /// the first reason.
+    /// Only Windows writes streams.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn mark_unset(&mut self, why: String) {
+        self.marks_unset += 1;
+        self.first_mark_error.get_or_insert(why);
+    }
+
+    /// Count `n` alternate data streams this system can't hold.
+    pub fn streams_skipped(&mut self, n: usize) {
+        self.streams_skipped += n;
     }
 
     /// Count an owner or group that couldn't be set, keeping the first
@@ -331,6 +369,24 @@ impl Tally {
             "overlay attributes",
             "an overlay file system's own attributes are never set back",
         );
+        let streams = (self.streams_skipped > 0).then(|| {
+            let n = self.streams_skipped;
+            if n == 1 {
+                "1 alternate data stream was left off: this system can't hold one".to_owned()
+            } else {
+                format!("{n} alternate data streams were left off: this system can't hold them")
+            }
+        });
+        let refused = self.first_stream_error.as_ref().map(|why| {
+            let n = self.streams_unset;
+            let what = if n == 1 { "stream" } else { "streams" };
+            format!("{n} alternate data {what} couldn't be written: {why}")
+        });
+        let unmarked = self.first_mark_error.as_ref().map(|why| {
+            let n = self.marks_unset;
+            let what = if n == 1 { "file" } else { "files" };
+            format!("the archive's mark of the web couldn't be put on {n} {what}: {why}")
+        });
         let copies = (self.links_copied > 0).then(|| {
             let n = self.links_copied;
             let (links, are) = if n == 1 {
@@ -356,6 +412,9 @@ impl Tally {
             overlay,
             security,
             copies,
+            streams,
+            refused,
+            unmarked,
         ]
         .into_iter()
         .flatten()
@@ -944,6 +1003,29 @@ mod tests {
         assert!(notes[0].starts_with("1 extended attribute that grants privileges was left off"));
         assert!(notes[1].starts_with("1 access list was left off"));
         assert!(notes[2].starts_with("1 overlay attribute was left off"));
+    }
+
+    #[test]
+    fn streams_and_marks_that_cant_be_written_are_counted() {
+        let mut t = Tally::default();
+        t.stream_unset("one".into());
+        t.mark_unset("two".into());
+        assert_eq!(
+            t.notes(),
+            [
+                "1 alternate data stream couldn't be written: one",
+                "the archive's mark of the web couldn't be put on 1 file: two"
+            ]
+        );
+        t.stream_unset("three".into());
+        t.mark_unset("four".into());
+        assert_eq!(
+            t.notes(),
+            [
+                "2 alternate data streams couldn't be written: one",
+                "the archive's mark of the web couldn't be put on 2 files: two"
+            ]
+        );
     }
 
     #[test]
