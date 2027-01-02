@@ -304,13 +304,13 @@ pub fn meta_at(path: &Path, meta: &fs::Metadata) -> FileMeta {
 #[cfg(windows)]
 fn streams_at(path: &Path, meta: &fs::Metadata) -> (Vec<String>, Option<String>) {
     let opened = if meta.is_dir() {
-        lysis_winacl::open_folder_for_streams(path)
+        lysis_winfs::open_folder_for_streams(path)
     } else if meta.is_file() {
-        lysis_winacl::open_attributes(path)
+        lysis_winfs::open_attributes(path)
     } else {
         return (Vec::new(), None);
     };
-    match opened.and_then(|f| lysis_winacl::streams_of(&f)) {
+    match opened.and_then(|f| lysis_winfs::streams_of(&f)) {
         Ok((names, 0)) => (names, None),
         Ok((names, bad)) => (
             names,
@@ -333,7 +333,7 @@ const fn streams_at(_path: &Path, _meta: &fs::Metadata) -> (Vec<String>, Option<
 /// The system's error; `Usage` where there are no streams to read.
 #[cfg(windows)]
 pub(crate) fn open_stream(base: &fs::File, name: &str) -> Result<fs::File> {
-    Ok(lysis_winacl::open_stream(base, name, false)?)
+    Ok(lysis_winfs::open_stream(base, name, false)?)
 }
 
 /// Only Windows has alternate data streams to read.
@@ -353,7 +353,7 @@ pub(crate) fn open_stream(_base: &fs::File, _name: &str) -> Result<fs::File> {
 /// The system's error; `Usage` where there are no streams to read.
 #[cfg(windows)]
 pub(crate) fn open_folder_for_streams(path: &Path) -> Result<fs::File> {
-    Ok(lysis_winacl::open_folder_for_streams(path)?)
+    Ok(lysis_winfs::open_folder_for_streams(path)?)
 }
 
 /// Only Windows has alternate data streams to read.
@@ -1340,7 +1340,7 @@ pub fn mark_of_the_web(archive: &Path) -> Option<Vec<u8>> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
         Err(_) => return internet(),
     };
-    let stream = match lysis_winacl::open_stream(&file, ZONE_IDENTIFIER, false) {
+    let stream = match lysis_winfs::open_stream(&file, ZONE_IDENTIFIER, false) {
         Ok(s) => s,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
         Err(e) if e.raw_os_error().is_some_and(|c| NO_STREAMS.contains(&c)) => return None,
@@ -1487,7 +1487,7 @@ fn put_streams(
 /// The stream `name` of `target`, made or emptied, through its handle.
 #[cfg(windows)]
 fn create_stream(target: &fs::File, name: &str) -> Result<fs::File> {
-    Ok(lysis_winacl::open_stream(target, name, true)?)
+    Ok(lysis_winfs::open_stream(target, name, true)?)
 }
 
 /// A temp file name no other run is likely to pick.
