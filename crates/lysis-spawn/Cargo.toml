@@ -1,6 +1,6 @@
 [package]
 name = "lysis-spawn"
-description = "The plugin host's loop over a child's pipes, one module per platform: poll on Unix, overlapped I/O and WaitForMultipleObjects on Windows (the only unsafe code besides lysis-winacl)."
+description = "The plugin host's loop over a child's pipes, one module per platform: poll on Unix, overlapped I/O and WaitForMultipleObjects on Windows (the only unsafe code besides lysis-winfs)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

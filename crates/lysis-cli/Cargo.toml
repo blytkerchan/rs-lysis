@@ -39,7 +39,7 @@ zeroize = "1.9.2"
 rustix = { workspace = true, features = ["fs"] }
 
 [target.'cfg(windows)'.dependencies]
-lysis-winacl.workspace = true
+lysis-winfs.workspace = true
 
 [dev-dependencies]
 lysis-testkit.workspace = true

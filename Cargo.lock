@@ -1239,7 +1239,7 @@ dependencies = [
  "liblzma",
  "liblzma-sys",
  "lysis-der",
- "lysis-winacl",
+ "lysis-winfs",
  "proptest",
  "rustix",
  "serde_json",
@@ -1266,7 +1266,7 @@ dependencies = [
  "lysis-spawn",
  "lysis-testkit",
  "lysis-trust",
- "lysis-winacl",
+ "lysis-winfs",
  "rpassword",
  "rustix",
  "serde",
@@ -1360,7 +1360,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "lysis-winacl"
+name = "lysis-winfs"
 version = "0.0.0"
 dependencies = [
  "tempfile",

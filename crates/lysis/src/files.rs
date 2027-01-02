@@ -326,7 +326,7 @@ fn link_key(_path: &Path, meta: &fs::Metadata, read: &FileMeta) -> Option<(u64, 
 /// reparse point.
 #[cfg(windows)]
 fn link_key(path: &Path, _meta: &fs::Metadata, _read: &FileMeta) -> Option<(u64, u128)> {
-    lysis_winacl::link_id_of(path)
+    lysis_winfs::link_id_of(path)
         .ok()
         .filter(|(_, names)| *names > 1)
         .map(|(key, _)| key)
@@ -1556,8 +1556,7 @@ mod imp {
                     Ok(_) => {}
                     Err(e) if make && e.kind() == std::io::ErrorKind::NotFound => {
                         fs::create_dir(&at)?;
-                        if let Ok(id) = open_folder(&at, 0).and_then(|f| lysis_winacl::file_id(&f))
-                        {
+                        if let Ok(id) = open_folder(&at, 0).and_then(|f| lysis_winfs::file_id(&f)) {
                             self.made_ids.insert(at.clone(), id);
                         }
                         self.made.push(at.clone());
@@ -1577,7 +1576,7 @@ mod imp {
                 .prefix(&temp_name())
                 .tempfile_in(&at)?;
             let (file, path) = tmp.into_parts();
-            let (id, _) = lysis_winacl::link_id(&file)?;
+            let (id, _) = lysis_winfs::link_id(&file)?;
             self.staged
                 .push(Some((dirs.iter().map(|s| (*s).to_owned()).collect(), path)));
             self.staged_ids.push(id);
@@ -1607,7 +1606,7 @@ mod imp {
             // isn't this one.
             let meta = dir.metadata()?;
             let plain = meta.is_dir() && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0;
-            let same = lysis_winacl::file_id(&dir).is_ok_and(|got| got == id);
+            let same = lysis_winfs::file_id(&dir).is_ok_and(|got| got == id);
             Ok((plain && same).then_some(dir))
         }
 
@@ -1625,7 +1624,7 @@ mod imp {
             }
             // The name linked to must still be this extract's own file, as
             // it was made: not a link or another file swapped in for it.
-            let same = lysis_winacl::link_id_of(&path).is_ok_and(|(got, _)| got == id);
+            let same = lysis_winfs::link_id_of(&path).is_ok_and(|(got, _)| got == id);
             if !same {
                 // The first name may be read-only already.
                 clear_read_only(&path);
