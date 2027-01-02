@@ -1309,8 +1309,11 @@ pub fn mark_of_the_web(archive: &Path) -> Option<Vec<u8>> {
     /// a file system without streams.
     const NO_STREAMS: [i32; 3] = [1, 50, 87];
     let internet = || Some(mark_for(3));
-    let Ok(file) = fs::File::open(archive) else {
-        return internet();
+    let file = match fs::File::open(archive) {
+        Ok(f) => f,
+        // No archive to extract, so no files to mark.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(_) => return internet(),
     };
     let stream = match lysis_winacl::open_stream(&file, ZONE_IDENTIFIER, false) {
         Ok(s) => s,
@@ -2549,6 +2552,8 @@ mod tests {
             assert_eq!(zone_of(odd), None, "{}", String::from_utf8_lossy(odd));
         }
         assert_eq!(mark_of_the_web(Path::new("/nonexistent")), None);
+        let unmarked = tempfile::NamedTempFile::new().expect("temp");
+        assert_eq!(mark_of_the_web(unmarked.path()), None);
         let internet = mark_for(3);
         assert_eq!(&*mark_to_write(&internet, Some(4)), &mark_for(4)[..]);
         assert_eq!(&*mark_to_write(&internet, Some(3)), &internet[..]);
