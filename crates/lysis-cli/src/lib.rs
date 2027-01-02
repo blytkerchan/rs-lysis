@@ -353,6 +353,7 @@ fn dispatch(command: Command, env: &dyn Env, out: &mut dyn Write, err: &mut dyn 
                 renames,
                 skip_links: links == LinksOnExtract::Skip,
                 restore: s.restore(running_as_root(), umask()),
+                copy_hard_links: !s.hard_links.value,
             };
             extract(&s, &dec, &archive, &directory, &opts, out, err)
         }
@@ -1341,6 +1342,7 @@ fn append_to(
                     w.remove(p)?;
                 }
             }
+            w.plan_hard_links(&found.files);
             for f in &found.files {
                 w.add_file(&f.archive_path, &f.path, f.meta.clone())
                     .map_err(|e| lysis::Error::Usage(format!("{}: {e}", f.path.display())))?;
@@ -1538,6 +1540,8 @@ fn list_entries(
         .collect();
     others.sort_unstable();
     let mut others = others.into_iter().peekable();
+    // Each link group's first name, in listing order.
+    let mut firsts: std::collections::BTreeMap<u64, String> = std::collections::BTreeMap::new();
     for entry in r.entries().to_vec() {
         // The lists are sorted: merge them, so the listing is in order.
         while let Some((_, line)) = others.next_if(|(p, _)| *p < entry.path) {
@@ -1546,8 +1550,15 @@ fn list_entries(
         let parts = r.parts(&entry).map_err(failed)?;
         let size: u64 = parts.iter().map(|p| p.decoded_size).sum();
         let size = r.content(&entry).map_or(size, |c| c.original_size);
-        let steps = steps_of(r, &entry, plugins, needs)
-            .map_err(|e| failed(format!("{}: {e}", entry.path)))?;
+        let first = entry
+            .link_group
+            .map(|g| firsts.entry(g).or_insert_with(|| entry.path.clone()))
+            .filter(|first| **first != entry.path);
+        let steps = match first {
+            Some(first) => format!("hard link to {first}"),
+            None => steps_of(r, &entry, plugins, needs)
+                .map_err(|e| failed(format!("{}: {e}", entry.path)))?,
+        };
         writeln!(out, "{}\t{size}\t{steps}", entry.path).map_err(failed)?;
     }
     for (_, line) in others {

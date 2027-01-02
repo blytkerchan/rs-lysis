@@ -430,6 +430,9 @@ fn check_manifest(
         check_path(&f.path)?;
         check_content_digest(&f.content, keyed, "a file entry")?;
         check_meta(&f.path, f.mode, f.meta.as_ref(), limits)?;
+        if f.link_group == Some(0) {
+            return format_err(format!("the link group of {:?} is 0", f.path));
+        }
     }
     if let Some(folders) = &m.folders {
         if folders.is_empty() {
@@ -596,9 +599,59 @@ fn lasting(meta: Option<&EntryMetadata>) -> Option<EntryMetadata> {
 /// Whether a delta can leave out `new` because the base lists `base`.
 fn same_file(base: &FileEntry, new: &FileEntry) -> bool {
     base.content == new.content
+        && base.link_group == new.link_group
         && base.modified == new.modified
         && base.mode == new.mode
         && lasting(base.meta.as_ref()) == lasting(new.meta.as_ref())
+}
+
+/// Every link group among `files`, with its paths, in their order.
+fn groups_of(files: &BTreeMap<String, FileEntry>) -> BTreeMap<u64, Vec<String>> {
+    let mut groups: BTreeMap<u64, Vec<String>> = BTreeMap::new();
+    for f in files.values() {
+        if let Some(g) = f.link_group {
+            groups.entry(g).or_default().push(f.path.clone());
+        }
+    }
+    groups
+}
+
+/// The first link group number after `max`, the largest in use, if any.
+///
+/// # Errors
+/// `Usage` when `max` is the largest number there is.
+pub fn next_group_after(max: Option<u64>) -> Result<u64> {
+    max.map_or(Some(1), |g| g.checked_add(1))
+        .ok_or_else(|| Error::Usage("the archive uses every link group number".into()))
+}
+
+/// Refuse a link group whose files aren't one file: every file of a
+/// group must name the same content, with the same lasting metadata.
+fn check_link_groups(files: &[&FileEntry]) -> Result<()> {
+    let mut first: BTreeMap<u64, &FileEntry> = BTreeMap::new();
+    for &f in files {
+        let Some(g) = f.link_group else { continue };
+        let Some(one) = first.get(&g) else {
+            first.insert(g, f);
+            continue;
+        };
+        if one.content != f.content {
+            return format_err(format!(
+                "a link group joins files with different contents: {:?} and {:?}",
+                one.path, f.path
+            ));
+        }
+        if one.modified != f.modified
+            || one.mode != f.mode
+            || lasting(one.meta.as_ref()) != lasting(f.meta.as_ref())
+        {
+            return format_err(format!(
+                "a link group joins files with different metadata: {:?} and {:?}",
+                one.path, f.path
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Whether a delta can leave out `new` because the base lists `base`.
@@ -1848,6 +1901,7 @@ impl ReaderState {
             ));
         }
         self.chain_table = crate::steps::join_tables(tables, self.max_plugin_steps)?;
+        check_link_groups(&tree.files.values().collect::<Vec<_>>())?;
         // Links are checked once the whole chain is applied: a later delta
         // can rename one, or give another its way.
         let paths = PathTree::new(tree.links.values(), [], []);
@@ -3313,6 +3367,9 @@ impl WriterState {
 
     fn finish(self, out: &mut dyn Write) -> Result<()> {
         self.usable()?;
+        // The writer never leaves what its reader would refuse.
+        check_link_groups(&self.files.values().collect::<Vec<_>>())
+            .map_err(|e| Error::Usage(e.to_string()))?;
         if self.chunking.as_ref().is_some_and(|c| !c.sizes_ok()) {
             return Err(Error::Usage(
                 "chunking sizes must satisfy 1 <= min <= avg <= max".into(),
@@ -3890,6 +3947,28 @@ impl<W: Write + Seek> ContainerWriter<W> {
         self.state.drop_bad_links()
     }
 
+    /// One more than the largest link group number the archive, as this
+    /// writer has it, uses: the first a new group may take.
+    ///
+    /// # Errors
+    /// `Usage` when the archive already uses the largest number there is.
+    pub fn next_link_group(&self) -> Result<u64> {
+        next_group_after(self.state.files.values().filter_map(|f| f.link_group).max())
+    }
+
+    /// The link group of the file at `path`, when it has one.
+    #[must_use]
+    pub fn link_group_of(&self, path: &str) -> Option<u64> {
+        self.state.files.get(path)?.link_group
+    }
+
+    /// Every link group the archive, as this writer has it, holds, with
+    /// the paths in it, sorted.
+    #[must_use]
+    pub fn link_groups(&self) -> BTreeMap<u64, Vec<String>> {
+        groups_of(&self.state.files)
+    }
+
     /// Set the most links a link may go through on the way to its target:
     /// the reader's `max-link-hops` for an append, its default for a new
     /// archive, until set.
@@ -4142,6 +4221,27 @@ mod tests {
     }
 
     /// Store `data` as one stored blob plus a content and a file entry.
+    #[test]
+    fn the_writer_refuses_a_link_group_its_reader_would() {
+        let mut w =
+            ContainerWriter::create(Cursor::new(Vec::new()), &header(HashAlgorithm::Sha2_256))
+                .expect("create");
+        add_stored(&mut w, "a", b"one");
+        add_stored(&mut w, "b", b"two");
+        assert_eq!(w.next_link_group().expect("first"), 1);
+        for p in ["a", "b"] {
+            let mut f = w.state.files[p].clone();
+            f.link_group = Some(4);
+            w.add_file(f).expect("file");
+        }
+        assert_eq!(w.link_group_of("a"), Some(4));
+        assert_eq!(w.link_group_of("c"), None);
+        assert_eq!(w.link_groups()[&4], ["a", "b"]);
+        assert_eq!(w.next_link_group().expect("next"), 5);
+        let e = w.finish().expect_err("refused").to_string();
+        assert!(e.contains("different contents"), "{e}");
+    }
+
     fn add_stored(w: &mut ContainerWriter<Cursor<Vec<u8>>>, path: &str, data: &[u8]) {
         let key = w.digester().digest(data);
         if !w.has_blob(&key) {
@@ -4170,6 +4270,7 @@ mod tests {
             content: key,
             modified: None,
             mode: None,
+            link_group: None,
         })
         .expect("file");
     }
@@ -4446,7 +4547,8 @@ mod tests {
                 path: "x".into(),
                 content: key.clone(),
                 modified: None,
-                mode: None
+                mode: None,
+                link_group: None,
             })
             .is_err()
         );
@@ -5440,6 +5542,7 @@ mod tests {
             content: empty,
             modified: None,
             mode: None,
+            link_group: None,
         })
         .expect("file");
         let bytes = w.finish().expect("finish").into_inner();
@@ -5983,6 +6086,7 @@ mod tests {
             content: key.clone(),
             modified: None,
             mode: None,
+            link_group: None,
         })
         .expect("file");
         let first = w.finish().expect("finish").into_inner();
@@ -6084,6 +6188,7 @@ mod tests {
             content: key.clone(),
             modified: None,
             mode: None,
+            link_group: None,
         };
         assert!(bad(w.add_file(file("h"))).contains("both a file \"h\" and \"h/i\""));
         // A file in a folder leaves its entry.
@@ -6204,6 +6309,7 @@ mod tests {
             content: key.clone(),
             modified: None,
             mode: None,
+            link_group: None,
         };
         assert!(bad(w.add_file(file("d/l/x"))).contains("under the link"));
         assert!(bad(w.add_file(file("d"))).contains("the link \"d/l\" under it"));
@@ -7193,6 +7299,7 @@ mod tests {
             modified: Some(t(1)),
             mode: Some(0o644),
             meta: meta(1, None),
+            link_group: None,
         };
         let later = FileEntry {
             meta: meta(2, None),
@@ -7213,8 +7320,60 @@ mod tests {
                 meta: meta(1, Some(5)),
                 ..file.clone()
             },
+            FileEntry {
+                link_group: Some(1),
+                ..file.clone()
+            },
         ] {
             assert!(!same_file(&file, &other), "{other:?}");
+        }
+        // A link group holds names of one file: the same content, time,
+        // mode and lasting metadata, the access time aside.
+        let named = |path: &str, f: &FileEntry| FileEntry {
+            path: path.into(),
+            link_group: Some(1),
+            ..f.clone()
+        };
+        let one = named("a", &file);
+        let plain = FileEntry {
+            path: "c".into(),
+            ..file.clone()
+        };
+        assert!(check_link_groups(&[&one, &plain, &named("b", &later)]).is_ok());
+        for (other, why) in [
+            (
+                FileEntry {
+                    content: Digest::of(HashAlgorithm::default(), b"b"),
+                    ..file.clone()
+                },
+                "contents",
+            ),
+            (
+                FileEntry {
+                    modified: Some(t(3)),
+                    ..file.clone()
+                },
+                "metadata",
+            ),
+            (
+                FileEntry {
+                    mode: Some(0o600),
+                    ..file.clone()
+                },
+                "metadata",
+            ),
+            (
+                FileEntry {
+                    meta: meta(1, Some(5)),
+                    ..file.clone()
+                },
+                "metadata",
+            ),
+        ] {
+            let e = check_link_groups(&[&one, &named("b", &other)])
+                .expect_err("refused")
+                .to_string();
+            assert!(e.contains(&format!("different {why}")), "{e}");
         }
         let folder = FolderEntry {
             path: "e".into(),

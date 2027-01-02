@@ -568,6 +568,7 @@ fn craft(
         content: key,
         modified: None,
         mode: None,
+        link_group: None,
     })
     .expect("file");
     let bytes = w.finish().expect("finish").into_inner();
@@ -1256,4 +1257,48 @@ async fn main() {
                 && ((dev && sandbox) || !(has("plugins") || has("preflate")))
         })
         .await;
+}
+
+#[given(expr = "{string} is a hard link to {string}")]
+fn hard_link(world: &mut CliWorld, link: String, file: String) {
+    let dir = world.dir();
+    fs::hard_link(dir.join(file), dir.join(link)).expect("link");
+}
+
+/// Add a line to `a`, and give what `b` then holds and what `a` does.
+fn write_through(world: &mut CliWorld, a: &str, b: &str) -> (Vec<u8>, Vec<u8>) {
+    use std::io::Write as _;
+    let dir = world.dir();
+    let mut f = fs::OpenOptions::new()
+        .append(true)
+        .open(dir.join(a))
+        .expect("open");
+    f.write_all(b"\nchanged").expect("write");
+    drop(f);
+    (
+        fs::read(dir.join(b)).expect("b"),
+        fs::read(dir.join(a)).expect("a"),
+    )
+}
+
+#[then(expr = "{string} and {string} are one file")]
+fn one_file(world: &mut CliWorld, a: String, b: String) {
+    let (got, want) = write_through(world, &a, &b);
+    assert!(got == want, "a change to {a} doesn't show in {b}");
+}
+
+#[then(expr = "{string} and {string} are two files with the same bytes")]
+fn two_files(world: &mut CliWorld, a: String, b: String) {
+    same_bytes(world, a.clone(), b.clone());
+    let (got, want) = write_through(world, &a, &b);
+    assert!(got != want, "a change to {a} shows in {b}");
+}
+
+#[then(expr = "the output mentions {string} on a line that mentions {string}")]
+fn output_mentions_on_line(world: &mut CliWorld, a: String, b: String) {
+    let stdout = world.stdout();
+    assert!(
+        stdout.lines().any(|l| l.contains(&a) && l.contains(&b)),
+        "stdout was: {stdout}"
+    );
 }

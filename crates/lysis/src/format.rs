@@ -444,6 +444,10 @@ pub struct FileEntry {
     /// The rest of what a faithful restore needs.
     #[asn1(context_specific = "0", optional = "true")]
     pub meta: Option<EntryMetadata>,
+    /// Files that were one file on disk share this number, from 1 up:
+    /// extract makes the later ones hard links to the first.
+    #[asn1(context_specific = "1", optional = "true")]
+    pub link_group: Option<u64>,
 }
 
 /// A folder with nothing under it, kept so that extract gives back the
@@ -971,6 +975,7 @@ mod tests {
                     }]),
                     win_security: Some(OctetString::new(vec![1, 0, 0, 0x80]).expect("octets")),
                 }),
+                link_group: None,
             }],
             transforms_used: Some(vec![TransformUse {
                 id: ObjectIdentifier::new_unwrap("1.3.6.1.4.1.49974.1.0.1.2.1.2.1"),
