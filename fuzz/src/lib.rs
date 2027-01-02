@@ -1398,6 +1398,103 @@ mod tests {
         }
     }
 
+    fn stream_archive(opts: &lysis::archive::Options) -> Vec<u8> {
+        use lysis::archive::{ArchiveWriter, FileMeta};
+        let mark = b"[ZoneTransfer]\r\nZoneId=3\r\n";
+        let mut w = ArchiveWriter::create(Cursor::new(Vec::new()), opts.clone()).expect("create");
+        w.add_reader_with_streams(
+            "a.txt",
+            &mut &b"one file"[..],
+            &mut [
+                ("notes", &mut &b"beside it"[..]),
+                ("Zone.Identifier", &mut &mark[..]),
+            ],
+            FileMeta::default(),
+        )
+        .expect("add");
+        w.add_reader_with_streams(
+            "d/b.bin",
+            &mut &b"another"[..],
+            &mut [("Zone.Identifier", &mut &mark[..])],
+            FileMeta::default(),
+        )
+        .expect("add");
+        let (out, _) = w.finish().expect("finish");
+        let mut w = ArchiveWriter::append(out, opts.clone()).expect("append");
+        w.add_reader_with_streams(
+            "a.txt",
+            &mut &b"one file"[..],
+            &mut [("notes", &mut &b"changed"[..])],
+            FileMeta::default(),
+        )
+        .expect("append");
+        let (out, _) = w.finish().expect("finish");
+        out.into_inner()
+    }
+
+    fn stream_seeds() -> [(&'static str, Vec<u8>); 2] {
+        let plain = lysis::archive::Options::default();
+        let sealed = lysis::archive::Options {
+            encryption: Some(lysis::crypt::Encryption::new(vec![tiny_spec(b"fuzz")])),
+            ..lysis::archive::Options::default()
+        };
+        [
+            ("archives/streams.lys", stream_archive(&plain)),
+            ("encrypted/streams.lys", stream_archive(&sealed)),
+        ]
+    }
+
+    /// Write the seeds with alternate data streams: `cargo test -p
+    /// lysis-fuzz -- --ignored write_stream_seeds`.
+    #[test]
+    #[ignore = "rewrites the checked-in seeds"]
+    fn write_stream_seeds() {
+        for (name, bytes) in stream_seeds() {
+            let path = format!("{}/seeds/{name}", env!("CARGO_MANIFEST_DIR"));
+            std::fs::write(path, bytes).expect("write seed");
+        }
+    }
+
+    #[test]
+    fn the_stream_seeds_hold_streams() {
+        for (name, _) in stream_seeds() {
+            let path = format!("{}/seeds/{name}", env!("CARGO_MANIFEST_DIR"));
+            let bytes = std::fs::read(path).expect("seed");
+            let dec = if name.starts_with("encrypted") {
+                fuzz_decryption()
+            } else {
+                lysis::crypt::Decryption::default()
+            };
+            let r = ContainerReader::open_decrypting(Cursor::new(&bytes[..]), &fuzz_limits(), &dec)
+                .expect("open");
+            let streams: Vec<_> = r
+                .manifest()
+                .files
+                .iter()
+                .map(|f| {
+                    let names: Vec<_> = f
+                        .meta
+                        .iter()
+                        .flat_map(|m| m.streams.iter().flatten())
+                        .map(|s| s.name.clone())
+                        .collect();
+                    (f.path.clone(), names)
+                })
+                .collect();
+            assert_eq!(
+                streams,
+                [
+                    ("a.txt".to_owned(), vec!["notes".to_owned()]),
+                    ("d/b.bin".to_owned(), vec!["Zone.Identifier".to_owned()])
+                ],
+                "{name}"
+            );
+            open_archive(&bytes);
+            encrypted_archive(&bytes);
+            extract(&bytes);
+        }
+    }
+
     fn hard_link_archive(opts: &lysis::archive::Options) -> Vec<u8> {
         use lysis::archive::{ArchiveWriter, FileMeta};
         let linked = |k| FileMeta {
