@@ -354,6 +354,7 @@ fn dispatch(command: Command, env: &dyn Env, out: &mut dyn Write, err: &mut dyn 
                 skip_links: links == LinksOnExtract::Skip,
                 restore: s.restore(running_as_root(), umask()),
                 copy_hard_links: !s.hard_links.value,
+                mark_of_the_web: mark_of_the_web(&archive),
             };
             extract(&s, &dec, &archive, &directory, &opts, out, err)
         }
@@ -587,7 +588,7 @@ fn write_archive(
     }
     for f in &found.folders {
         writer
-            .add_folder(&f.archive_path, f.meta.clone())
+            .add_folder_from(&f.archive_path, &f.path, f.meta.clone())
             .map_err(|e| failed(format!("{}: {e}", f.archive_path)))?;
     }
     let links = put_links(
@@ -1128,6 +1129,22 @@ fn list(
     Ok(())
 }
 
+/// The archive file's own mark of the web, its `Zone.Identifier` stream,
+/// on Windows: what Windows put on it when it came from the internet.
+#[cfg(windows)]
+fn mark_of_the_web(archive: &Path) -> Option<Vec<u8>> {
+    let mut stream = archive.as_os_str().to_owned();
+    stream.push(":");
+    stream.push(lysis::files::ZONE_IDENTIFIER);
+    std::fs::read(stream).ok()
+}
+
+/// Only Windows marks files from the internet.
+#[cfg(not(windows))]
+const fn mark_of_the_web(_archive: &Path) -> Option<Vec<u8>> {
+    None
+}
+
 fn parse_as(s: &str) -> Result<(String, String), String> {
     match s.split_once('=') {
         Some((old, new)) if !old.is_empty() && !new.is_empty() => {
@@ -1351,7 +1368,7 @@ fn append_to(
             // listed in the delta again.
             let folders = found.folders.len();
             for f in &found.folders {
-                w.add_folder(&f.archive_path, f.meta.clone())?;
+                w.add_folder_from(&f.archive_path, &f.path, f.meta.clone())?;
             }
             let planned = links_to_add(found, rules, Some(archive));
             if *mirror {

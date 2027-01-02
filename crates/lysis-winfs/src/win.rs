@@ -640,13 +640,24 @@ pub fn link_id(file: &File) -> std::io::Result<((u64, u128), u32)> {
 /// # Errors
 /// The system's error when it can't be opened or read.
 pub fn link_id_of(path: &std::path::Path) -> std::io::Result<((u64, u128), u32)> {
+    link_id(&open_attributes(path)?)
+}
+
+/// The file at `path`, opened as a reparse point and never through one,
+/// with the right to read its attributes and no more: enough to list its
+/// streams or read its id.
+///
+/// # Errors
+/// The system's error when it can't be opened.
+pub fn open_attributes(path: &std::path::Path) -> std::io::Result<File> {
     use std::os::windows::fs::OpenOptionsExt;
-    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
-    let file = std::fs::OpenOptions::new()
-        .access_mode(0)
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+    };
+    std::fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(path)?;
-    link_id(&file)
+        .open(path)
 }
 
 /// [`set_security`], or with `exactly` [`set_security_exactly`].
@@ -770,6 +781,209 @@ fn apply_security(
     }
 }
 
+/// The names of the alternate data streams of `file`: its named `$DATA`
+/// streams, without their `:` and `:$DATA`, in the order the file system
+/// gives, and how many it left out because their names aren't valid
+/// UTF-16.
+///
+/// # Errors
+/// The system's error when the list can't be read.
+pub fn streams_of(file: &File) -> std::io::Result<(Vec<String>, usize)> {
+    use windows_sys::Win32::Foundation::{ERROR_HANDLE_EOF, ERROR_MORE_DATA};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_STREAM_INFO, FileStreamInfo, GetFileInformationByHandleEx,
+    };
+    /// Enough for any list NTFS can hold is far past this; a list that
+    /// doesn't fit is refused rather than grown without end.
+    const MOST: usize = 16 << 20;
+    // u64 cells keep the buffer aligned as FILE_STREAM_INFO needs.
+    let mut cells: Vec<u64> = vec![0; 8 << 10];
+    loop {
+        let size = u32::try_from(cells.len() * 8).expect("a buffer below 4 GiB");
+        // SAFETY: the handle `file` owns, a writable buffer and its size.
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                file.as_raw_handle(),
+                FileStreamInfo,
+                cells.as_mut_ptr().cast(),
+                size,
+            )
+        };
+        if ok != 0 {
+            break;
+        }
+        // SAFETY: reads the calling thread's last error.
+        match unsafe { GetLastError() } {
+            ERROR_HANDLE_EOF => return Ok((Vec::new(), 0)),
+            ERROR_MORE_DATA if cells.len() * 8 < MOST => {
+                let grown = cells.len() * 2;
+                cells.resize(grown, 0);
+            }
+            e => {
+                return Err(std::io::Error::from_raw_os_error(
+                    i32::try_from(e).unwrap_or(i32::MAX),
+                ));
+            }
+        }
+    }
+    let bytes: &[u8] =
+        // SAFETY: the same memory, as the octets it is.
+        unsafe { std::slice::from_raw_parts(cells.as_ptr().cast::<u8>(), cells.len() * 8) };
+    let name_at = offset_of!(FILE_STREAM_INFO, StreamName);
+    let mut names = Vec::new();
+    let mut bad = 0;
+    let mut at = 0usize;
+    loop {
+        let field = |off: usize| -> Option<u32> {
+            let b = bytes.get(at + off..at + off + 4)?;
+            Some(u32::from_le_bytes(b.try_into().ok()?))
+        };
+        let (Some(next), Some(len)) = (field(0), field(4)) else {
+            break;
+        };
+        let len = len as usize;
+        let Some(raw) = bytes.get(at + name_at..at + name_at + len) else {
+            break;
+        };
+        let wide: Vec<u16> = raw
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        match String::from_utf16(&wide) {
+            Ok(full) => {
+                // ":name:$DATA"; "::$DATA" is the file's own data.
+                if let Some(name) = full
+                    .strip_prefix(':')
+                    .and_then(|n| n.strip_suffix(":$DATA"))
+                    .filter(|n| !n.is_empty())
+                {
+                    names.push(name.to_owned());
+                }
+            }
+            Err(_) => bad += 1,
+        }
+        if next == 0 {
+            break;
+        }
+        at += next as usize;
+    }
+    Ok((names, bad))
+}
+
+/// The alternate data stream `name` of `file`, opened through the file's
+/// own handle and never by path: to read it, or, with `create`, made or
+/// emptied to write it.
+///
+/// # Errors
+/// The system's error when it can't be opened.
+pub fn open_stream(file: &File, name: &str, create: bool) -> std::io::Result<File> {
+    use std::os::windows::io::FromRawHandle;
+    use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
+    use windows_sys::Wdk::Storage::FileSystem::{
+        FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OVERWRITE_IF, FILE_SYNCHRONOUS_IO_NONALERT,
+        NtCreateFile,
+    };
+    use windows_sys::Win32::Foundation::{
+        OBJ_CASE_INSENSITIVE, RtlNtStatusToDosError, UNICODE_STRING,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, SYNCHRONIZE,
+    };
+    use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
+    if name.is_empty() || name.contains([':', '\\', '/', '\0']) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a stream name",
+        ));
+    }
+    let mut wide: Vec<u16> = std::ffi::OsStr::new(&format!(":{name}:$DATA"))
+        .encode_wide()
+        .collect();
+    let bytes = u16::try_from(wide.len() * 2).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "a stream name too long")
+    })?;
+    let object = UNICODE_STRING {
+        Length: bytes,
+        MaximumLength: bytes,
+        Buffer: wide.as_mut_ptr(),
+    };
+    let attributes = OBJECT_ATTRIBUTES {
+        Length: u32::try_from(std::mem::size_of::<OBJECT_ATTRIBUTES>()).expect("small"),
+        RootDirectory: file.as_raw_handle(),
+        ObjectName: &raw const object,
+        Attributes: OBJ_CASE_INSENSITIVE,
+        SecurityDescriptor: ptr::null(),
+        SecurityQualityOfService: ptr::null(),
+    };
+    let (access, share, disposition) = if create {
+        (
+            FILE_GENERIC_WRITE | FILE_GENERIC_READ,
+            FILE_SHARE_READ,
+            FILE_OVERWRITE_IF,
+        )
+    } else {
+        (
+            FILE_GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            FILE_OPEN,
+        )
+    };
+    let mut handle: HANDLE = ptr::null_mut();
+    // SAFETY: all-zero is a valid value of this plain struct.
+    let mut status: IO_STATUS_BLOCK = unsafe { std::mem::zeroed() };
+    // SAFETY: valid out pointers, an OBJECT_ATTRIBUTES whose name and root
+    // handle outlive the call, and no extended attributes.
+    let rc = unsafe {
+        NtCreateFile(
+            &raw mut handle,
+            access | SYNCHRONIZE,
+            &raw const attributes,
+            &raw mut status,
+            ptr::null(),
+            FILE_ATTRIBUTE_NORMAL,
+            share,
+            disposition,
+            FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
+            ptr::null(),
+            0,
+        )
+    };
+    if rc < 0 {
+        // SAFETY: turns a status into the error it stands for.
+        let e = unsafe { RtlNtStatusToDosError(rc) };
+        return Err(std::io::Error::from_raw_os_error(
+            i32::try_from(e).unwrap_or(i32::MAX),
+        ));
+    }
+    // SAFETY: a handle NtCreateFile just opened, which nothing else owns.
+    Ok(unsafe { File::from_raw_handle(handle) })
+}
+
+/// The folder at `path`, opened to read its alternate data streams,
+/// never through a junction or another reparse point.
+///
+/// # Errors
+/// The system's error, or `InvalidInput` for a reparse point.
+pub fn open_folder_for_streams(path: &Path) -> std::io::Result<File> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    };
+    let dir = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let meta = dir.metadata()?;
+    if !meta.is_dir() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a plain folder",
+        ));
+    }
+    Ok(dir)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -844,5 +1058,48 @@ mod tests {
         let e = check_named_folder(Path::new("C:\\nonexistent\\lysis"), "the plugin folder")
             .expect_err("missing");
         assert!(e.contains("the plugin folder"), "{e}");
+    }
+
+    #[test]
+    fn streams_are_listed_read_and_written_through_the_files_handle() {
+        let d = tempfile::tempdir().expect("dir");
+        let f = d.path().join("a.txt");
+        std::fs::write(&f, "main").expect("write");
+        let file = File::open(&f).expect("open");
+        assert_eq!(streams_of(&file).expect("none").0, Vec::<String>::new());
+        let mut path = f.clone().into_os_string();
+        path.push(":notes");
+        std::fs::write(&path, "beside").expect("a stream");
+        let file = File::open(&f).expect("open");
+        assert_eq!(
+            streams_of(&file).expect("list"),
+            (vec!["notes".to_owned()], 0)
+        );
+        let mut got = String::new();
+        std::io::Read::read_to_string(
+            &mut open_stream(&file, "notes", false).expect("open"),
+            &mut got,
+        )
+        .expect("read");
+        assert_eq!(got, "beside");
+        let out = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&f)
+            .expect("for writing");
+        std::io::Write::write_all(
+            &mut open_stream(&out, "tag", true).expect("create"),
+            b"written",
+        )
+        .expect("write");
+        let mut tag = f.into_os_string();
+        tag.push(":tag");
+        assert_eq!(std::fs::read(&tag).expect("tag"), b"written");
+        for bad in ["", "a:b", "a\\b"] {
+            assert!(open_stream(&file, bad, false).is_err(), "{bad:?}");
+        }
+        assert!(open_stream(&file, "absent", false).is_err());
+        let dir = open_folder_for_streams(d.path()).expect("folder");
+        assert_eq!(streams_of(&dir).expect("none").0, Vec::<String>::new());
+        assert!(open_folder_for_streams(&d.path().join("a.txt")).is_err());
     }
 }

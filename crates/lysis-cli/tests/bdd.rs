@@ -1302,3 +1302,47 @@ fn output_mentions_on_line(world: &mut CliWorld, a: String, b: String) {
         "stdout was: {stdout}"
     );
 }
+
+/// The path of the stream `stream` of `path`, as Windows names it.
+fn stream_path(world: &mut CliWorld, path: &str, stream: &str) -> PathBuf {
+    let mut p = world.dir().join(path).into_os_string();
+    p.push(":");
+    p.push(stream);
+    p.into()
+}
+
+/// A mark of the web for `zone`, as Windows writes one.
+fn mark(zone: u32) -> String {
+    format!("[ZoneTransfer]\r\nZoneId={zone}\r\n")
+}
+
+#[given(expr = "{string} has the stream {string} holding {string}")]
+fn give_stream(world: &mut CliWorld, path: String, stream: String, held: String) {
+    fs::write(stream_path(world, &path, &stream), held).expect("a stream");
+}
+
+#[then(expr = "{string} has the stream {string} holding {string}")]
+fn has_stream(world: &mut CliWorld, path: String, stream: String, want: String) {
+    let got = fs::read_to_string(stream_path(world, &path, &stream)).expect("the stream");
+    assert_eq!(got, want);
+}
+
+#[then(expr = "{string} has no stream {string}")]
+fn has_no_stream(world: &mut CliWorld, path: String, stream: String) {
+    assert!(
+        !stream_path(world, &path, &stream).exists(),
+        "{path} has the stream {stream}"
+    );
+}
+
+#[given(expr = "{string} has the mark of the web of zone {int}")]
+#[when(expr = "{string} has the mark of the web of zone {int}")]
+fn give_mark(world: &mut CliWorld, path: String, zone: u32) {
+    fs::write(stream_path(world, &path, "Zone.Identifier"), mark(zone)).expect("a mark");
+}
+
+#[then(expr = "{string} has the mark of the web of zone {int}")]
+fn has_mark(world: &mut CliWorld, path: String, zone: u32) {
+    let got = fs::read(stream_path(world, &path, "Zone.Identifier")).expect("a mark");
+    assert_eq!(lysis::files::zone_of(&got), Some(zone), "{path}");
+}

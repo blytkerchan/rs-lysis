@@ -514,6 +514,20 @@ pub struct EntryMetadata {
     /// access list.
     #[asn1(context_specific = "7", optional = "true")]
     pub win_security: Option<OctetString>,
+    /// Alternate data streams (NTFS, ReFS), sorted by name and unique
+    /// whatever their case, each naming a content of the manifest.
+    #[asn1(context_specific = "8", optional = "true")]
+    pub streams: Option<Vec<NamedStream>>,
+}
+
+/// One alternate data stream: its name, without the `:` or the `:$DATA`
+/// type, and the content it holds.
+#[derive(Clone, Debug, Eq, PartialEq, Sequence)]
+pub struct NamedStream {
+    /// 1 to 255 characters, no NUL, `:`, `/` or `\\`.
+    pub name: String,
+    /// The digest of its content, which the manifest lists.
+    pub content: Digest,
 }
 
 /// One extended attribute: its name, with its namespace (such as
@@ -974,6 +988,10 @@ mod tests {
                         value: OctetString::new(b"text/plain".to_vec()).expect("octets"),
                     }]),
                     win_security: Some(OctetString::new(vec![1, 0, 0, 0x80]).expect("octets")),
+                    streams: Some(vec![NamedStream {
+                        name: "Zone.Identifier".into(),
+                        content: Digest::of(hash, b"[ZoneTransfer]"),
+                    }]),
                 }),
                 link_group: None,
             }],

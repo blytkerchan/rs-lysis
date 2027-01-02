@@ -231,45 +231,9 @@ pub struct SettingArgs {
     /// Where temp files go.
     #[arg(long, value_name = "DIR")]
     pub temp_dir: Option<PathBuf>,
-    /// Reader limit: largest header record.
-    #[arg(long, value_name = "SIZE", value_parser = parse_size)]
-    pub max_header: Option<u64>,
-    /// Reader limit: largest part of a blob record read before its payload.
-    #[arg(long, value_name = "SIZE", value_parser = parse_size)]
-    pub max_blob_prefix: Option<u64>,
-    /// Reader limit: largest manifest record.
-    #[arg(long, value_name = "SIZE", value_parser = parse_size)]
-    pub max_manifest: Option<u64>,
-    /// Reader limit: most records a walk of the file visits.
-    #[arg(long, value_name = "N", value_parser = parse_count)]
-    pub max_records: Option<u64>,
-    /// Reader limit: largest zstd window per decode, as a power of two.
-    #[arg(long, value_name = "LOG", value_parser = parse_count)]
-    pub max_zstd_window_log: Option<u64>,
-    /// Reader limit: most memory one xz decode may use.
-    #[arg(long, value_name = "SIZE", value_parser = parse_size)]
-    pub max_xz_memory: Option<u64>,
-    /// Reader limit: most entries in the table of plugin steps.
-    #[arg(long, value_name = "N", value_parser = parse_count)]
-    pub max_plugin_steps: Option<u64>,
-    /// Reader limit: most a plugin step is given or gives back at once.
-    #[arg(long, value_name = "SIZE", value_parser = parse_size)]
-    pub max_plugin_stream: Option<u64>,
-    /// Reader limit: largest key epoch record of an encrypted archive.
-    #[arg(long, value_name = "SIZE", value_parser = parse_size)]
-    pub max_key_epoch: Option<u64>,
-    /// Reader limit: most manifests in the chain, one per append.
-    #[arg(long, value_name = "N", value_parser = parse_count)]
-    pub max_manifests: Option<u64>,
-    /// Reader limit: most symbolic links on the way to one link's target.
-    #[arg(long, value_name = "N", value_parser = parse_count)]
-    pub max_link_hops: Option<u64>,
-    /// Reader limit: largest extended attribute or security descriptor.
-    #[arg(long, value_name = "SIZE", value_parser = parse_size)]
-    pub max_xattr_size: Option<u64>,
-    /// Reader limit: most extended attributes on one entry.
-    #[arg(long, value_name = "N", value_parser = parse_count)]
-    pub max_xattrs: Option<u64>,
+    /// The reader limits.
+    #[command(flatten)]
+    pub limit_args: LimitArgs,
     /// Use no plugins, even installed ones.
     #[arg(long)]
     pub no_plugins: bool,
@@ -317,7 +281,61 @@ fn parse_exclude(s: &str) -> Result<Option<Codec>, String> {
     }
 }
 
+/// The reader limit flags, apart from [`SettingArgs`] so clap's code for
+/// each stays small.
+#[derive(Args, Clone, Debug, Default)]
+pub struct LimitArgs {
+    /// Reader limit: largest header record.
+    #[arg(long, value_name = "SIZE", value_parser = parse_size)]
+    pub max_header: Option<u64>,
+    /// Reader limit: largest part of a blob record read before its payload.
+    #[arg(long, value_name = "SIZE", value_parser = parse_size)]
+    pub max_blob_prefix: Option<u64>,
+    /// Reader limit: largest manifest record.
+    #[arg(long, value_name = "SIZE", value_parser = parse_size)]
+    pub max_manifest: Option<u64>,
+    /// Reader limit: most records a walk of the file visits.
+    #[arg(long, value_name = "N", value_parser = parse_count)]
+    pub max_records: Option<u64>,
+    /// Reader limit: largest zstd window per decode, as a power of two.
+    #[arg(long, value_name = "LOG", value_parser = parse_count)]
+    pub max_zstd_window_log: Option<u64>,
+    /// Reader limit: most memory one xz decode may use.
+    #[arg(long, value_name = "SIZE", value_parser = parse_size)]
+    pub max_xz_memory: Option<u64>,
+    /// Reader limit: most entries in the table of plugin steps.
+    #[arg(long, value_name = "N", value_parser = parse_count)]
+    pub max_plugin_steps: Option<u64>,
+    /// Reader limit: most a plugin step is given or gives back at once.
+    #[arg(long, value_name = "SIZE", value_parser = parse_size)]
+    pub max_plugin_stream: Option<u64>,
+    /// Reader limit: largest key epoch record of an encrypted archive.
+    #[arg(long, value_name = "SIZE", value_parser = parse_size)]
+    pub max_key_epoch: Option<u64>,
+    /// Reader limit: most manifests in the chain, one per append.
+    #[arg(long, value_name = "N", value_parser = parse_count)]
+    pub max_manifests: Option<u64>,
+    /// Reader limit: most symbolic links on the way to one link's target.
+    #[arg(long, value_name = "N", value_parser = parse_count)]
+    pub max_link_hops: Option<u64>,
+    /// Reader limit: largest extended attribute or security descriptor.
+    #[arg(long, value_name = "SIZE", value_parser = parse_size)]
+    pub max_xattr_size: Option<u64>,
+    /// Reader limit: most extended attributes on one entry.
+    #[arg(long, value_name = "N", value_parser = parse_count)]
+    pub max_xattrs: Option<u64>,
+    /// Reader limit: most alternate data streams on one entry.
+    #[arg(long, value_name = "N", value_parser = parse_count)]
+    pub max_streams: Option<u64>,
+}
+
 impl SettingArgs {
+    const fn limits(&self) -> [Option<u64>; limits::COUNT] {
+        self.limit_args.limits()
+    }
+}
+
+impl LimitArgs {
     const fn limits(&self) -> [Option<u64>; limits::COUNT] {
         [
             self.max_header,
@@ -333,9 +351,12 @@ impl SettingArgs {
             self.max_link_hops,
             self.max_xattr_size,
             self.max_xattrs,
+            self.max_streams,
         ]
     }
+}
 
+impl SettingArgs {
     fn plugins(&self) -> PluginArgs {
         PluginArgs {
             no_plugins: self.no_plugins,
@@ -534,6 +555,7 @@ struct FileSettings {
     max_link_hops: Option<CountValue>,
     max_xattr_size: Option<SizeValue>,
     max_xattrs: Option<CountValue>,
+    max_streams: Option<CountValue>,
     plugin_dir: Option<PathBuf>,
     plugin_max_memory: Option<SizeValue>,
     plugin_max_memory_ceiling: Option<SizeValue>,
@@ -627,6 +649,7 @@ impl FileSettings {
             self.max_link_hops.as_ref().map(|v| v.0),
             self.max_xattr_size.as_ref().map(|v| v.0),
             self.max_xattrs.as_ref().map(|v| v.0),
+            self.max_streams.as_ref().map(|v| v.0),
         ]
     }
 }
@@ -955,6 +978,7 @@ impl Settings {
                 .max_xattr_size
                 .min(limits::MAX_XATTR_SIZE.default),
             max_xattrs: self.limits().max_xattrs.min(limits::MAX_XATTRS.default),
+            max_streams: self.limits().max_streams.min(limits::MAX_STREAMS.default),
             chunking: self.chunking.options(),
             encryption: None,
             record: self.record_metadata.value,
@@ -1426,12 +1450,15 @@ mod tests {
             xz_dict_max: Some(1 << 20),
             jobs: Some(1),
             temp_dir: Some("/tmp".into()),
-            max_header: Some(1 << 20),
-            max_blob_prefix: Some(2048),
-            max_manifest: Some(2 << 30),
-            max_records: Some(10),
-            max_zstd_window_log: Some(31),
-            max_xz_memory: Some(4 << 30),
+            limit_args: LimitArgs {
+                max_header: Some(1 << 20),
+                max_blob_prefix: Some(2048),
+                max_manifest: Some(2 << 30),
+                max_records: Some(10),
+                max_zstd_window_log: Some(31),
+                max_xz_memory: Some(4 << 30),
+                ..LimitArgs::default()
+            },
             ..SettingArgs::default()
         };
         let s = Settings::resolve(&args, &env).expect("flags");
@@ -1472,7 +1499,10 @@ mod tests {
         let e = Settings::resolve(&SettingArgs::default(), &env).expect_err("floor");
         assert!(e.contains("floor"), "{e}");
         let raised = SettingArgs {
-            max_xz_memory: Some(8 << 30),
+            limit_args: LimitArgs {
+                max_xz_memory: Some(8 << 30),
+                ..LimitArgs::default()
+            },
             no_config: true,
             ..SettingArgs::default()
         };
@@ -1536,7 +1566,10 @@ mod tests {
         let home = tempfile::tempdir().expect("home");
         config(home.path(), "max-manifest: 2GiB\n");
         let args = SettingArgs {
-            max_manifest: Some(2 << 30),
+            limit_args: LimitArgs {
+                max_manifest: Some(2 << 30),
+                ..LimitArgs::default()
+            },
             ..SettingArgs::default()
         };
         let e = Settings::resolve(&args, &env_with_home(home.path())).expect_err("file");

@@ -45,6 +45,8 @@ pub struct Restore {
     pub umask: u32,
     /// Which extended attributes come back: `--xattrs`.
     pub xattrs: Xattrs,
+    /// Alternate data streams, on Windows.
+    pub streams: bool,
 }
 
 /// Which extended attributes extract sets back: `--xattrs`.
@@ -98,19 +100,21 @@ impl Default for Restore {
             same_permissions: false,
             umask: 0o022,
             xattrs: Xattrs::User,
+            streams: true,
         }
     }
 }
 
 impl Restore {
     /// The names of what is set back that a `restore-metadata` list gives:
-    /// `times`, `mode` and `win-attributes`.
+    /// `times`, `mode`, `win-attributes` and `streams`.
     #[must_use]
     pub fn names(self) -> Vec<&'static str> {
         [
             (self.times, "times"),
             (self.mode, "mode"),
             (self.win_attributes, "win-attributes"),
+            (self.streams, "streams"),
         ]
         .into_iter()
         .filter_map(|(on, name)| on.then_some(name))
@@ -129,6 +133,7 @@ impl std::str::FromStr for Restore {
             times: false,
             mode: false,
             win_attributes: false,
+            streams: false,
             ..Self::default()
         };
         for word in s.split(',').map(str::trim).filter(|w| *w != "none") {
@@ -136,9 +141,10 @@ impl std::str::FromStr for Restore {
                 "times" => r.times = true,
                 "mode" => r.mode = true,
                 "win-attributes" => r.win_attributes = true,
+                "streams" => r.streams = true,
                 _ => {
                     return Err(format!(
-                        "{word:?} isn't times, mode, win-attributes or none"
+                        "{word:?} isn't times, mode, win-attributes, streams or none"
                     ));
                 }
             }
@@ -251,6 +257,8 @@ pub(crate) struct Tally {
     first_security_error: Option<String>,
     /// Later names of a file made as copies, as no hard link could be.
     links_copied: usize,
+    /// Alternate data streams this system can't hold.
+    streams_skipped: usize,
 }
 
 impl Tally {
@@ -258,6 +266,11 @@ impl Tally {
     /// first name could be made.
     pub fn link_copied(&mut self) {
         self.links_copied += 1;
+    }
+
+    /// Count `n` alternate data streams this system can't hold.
+    pub fn streams_skipped(&mut self, n: usize) {
+        self.streams_skipped += n;
     }
 
     /// Count an owner or group that couldn't be set, keeping the first
@@ -331,6 +344,14 @@ impl Tally {
             "overlay attributes",
             "an overlay file system's own attributes are never set back",
         );
+        let streams = (self.streams_skipped > 0).then(|| {
+            let n = self.streams_skipped;
+            if n == 1 {
+                "1 alternate data stream was left off: this system can't hold one".to_owned()
+            } else {
+                format!("{n} alternate data streams were left off: this system can't hold them")
+            }
+        });
         let copies = (self.links_copied > 0).then(|| {
             let n = self.links_copied;
             let (links, are) = if n == 1 {
@@ -356,6 +377,7 @@ impl Tally {
             overlay,
             security,
             copies,
+            streams,
         ]
         .into_iter()
         .flatten()
