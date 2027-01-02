@@ -19,6 +19,7 @@ lysis-preflate = { path = "../crates/lysis-preflate" }
 lysis-trust = { path = "../crates/lysis-trust", features = ["dev-roots"] }
 # Test roots for the plugin_manifest target, made from fixed seeds.
 lysis-testkit = { path = "../crates/lysis-testkit" }
+zstd = { version = "0.14.6", default-features = false }
 
 # Not part of the main workspace: the targets need nightly and libFuzzer,
 # and every other build uses stable on Linux and Windows.

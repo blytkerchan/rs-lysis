@@ -347,13 +347,33 @@ fn base() -> &'static (Vec<u8>, u64, u64) {
     })
 }
 
+/// What a manifest record holds for the input: the input itself when it is
+/// already a zstd frame, so the frame's own decoding gets fuzzed, and
+/// otherwise the input's frame, so the seeds' DER still reaches the
+/// manifest's checks.
+fn packed(data: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    const ZSTD_MAGIC: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
+    if data.starts_with(&ZSTD_MAGIC) {
+        std::borrow::Cow::Borrowed(data)
+    } else {
+        std::borrow::Cow::Owned(zstd::bulk::compress(data, 1).expect("zstd"))
+    }
+}
+
+/// `frame` as the OCTET STRING a plain manifest record holds.
+fn in_octets(frame: &[u8]) -> Vec<u8> {
+    lysis::der::asn1::OctetStringRef::new(frame)
+        .and_then(|o| o.to_der())
+        .expect("octets")
+}
+
 /// Use the input as the manifest of a valid archive, with the manifest
 /// digest and the trailer's CRC recomputed, so the manifest's own checks
 /// (order, references, paths, offsets) get fuzzed and not only its digest.
 pub fn sealed_manifest(data: &[u8]) {
     let (bytes, manifest_offset, _) = base();
     let mut archive = bytes[..usize::try_from(*manifest_offset).expect("small")].to_vec();
-    let record = wrap_record(RecordKind::Manifest, data);
+    let record = wrap_record(RecordKind::Manifest, &in_octets(&packed(data)));
     let digest = Digest::of(lysis::HashAlgorithm::Sha2_384, &record);
     archive.extend(&record);
     archive.extend(Trailer::record(*manifest_offset, digest).expect("trailer"));
@@ -433,7 +453,10 @@ fn chain_archive(data: &[u8]) -> Option<Vec<u8>> {
                 m.previous_digest = Some(previous.clone()?);
                 m.to_der().ok()
             });
-        let record = wrap_record(RecordKind::Manifest, fixed.as_deref().unwrap_or(value));
+        let record = wrap_record(
+            RecordKind::Manifest,
+            &in_octets(&packed(fixed.as_deref().unwrap_or(value))),
+        );
         let digest = Digest::of(hash, &record);
         archive.extend(&record);
         archive.extend(Trailer::record(offset, digest.clone()).expect("trailer"));
@@ -710,7 +733,7 @@ fn keyed_archive(data: &[u8]) -> Vec<u8> {
     let mut w =
         lysis::crypt::SealWriter::new(&mut ct, b.aead, &b.key, &b.aad, b.sealed.segment_size)
             .expect("writer");
-    std::io::Write::write_all(&mut w, data).expect("seal");
+    std::io::Write::write_all(&mut w, &packed(data)).expect("seal");
     w.finish().expect("finish");
     let sealed = Sealed {
         ciphertext: lysis::der::asn1::OctetString::new(ct).expect("ciphertext"),
@@ -1283,7 +1306,9 @@ mod tests {
                 .flatten()
                 .map(|f| f.path.as_str())
                 .collect();
-            assert_eq!(folders, ["a.txt", "h"], "{name}");
+            // "e" keeps its entry once a file goes in it: every folder
+            // is an entry.
+            assert_eq!(folders, ["a.txt", "e", "h"], "{name}");
             open_archive(&bytes);
             encrypted_archive(&bytes);
             extract(&bytes);

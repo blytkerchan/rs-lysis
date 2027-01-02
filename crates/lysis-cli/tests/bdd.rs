@@ -13,8 +13,8 @@ use der::asn1::{GeneralizedTime, OctetString};
 use lysis::HashAlgorithm;
 use lysis::container::{ContainerReader, ContainerWriter};
 use lysis::format::{
-    ArchiveHeader, Codec, CodecInfo, Content, Digest, FileEntry, Manifest, PrepStep, RecordKind,
-    StepId, Trailer, TransformUse, VERSION_V1, encode_record,
+    ArchiveHeader, Codec, CodecInfo, Content, Digest, FileEntry, Manifest, PrepStep, StepId,
+    Trailer, TransformUse, VERSION_V1,
 };
 
 #[derive(Debug, Default, World)]
@@ -582,7 +582,7 @@ fn craft(
     }]);
     m.contents[0].prep = prep;
     m.contents[0].prepped_size = prepped;
-    let rec = encode_record(RecordKind::Manifest, &m).expect("manifest");
+    let rec = lysis::container::manifest_record(&m).expect("manifest");
     let mut out = bytes[..usize::try_from(offset).expect("small")].to_vec();
     out.extend(&rec);
     out.extend(Trailer::record(offset, Digest::of(hash, &rec)).expect("trailer"));
