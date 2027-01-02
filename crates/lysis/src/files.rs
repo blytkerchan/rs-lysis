@@ -1300,7 +1300,8 @@ pub(crate) fn is_mark_name(name: &str) -> bool {
 
 /// The mark of the web `src` holds, as a plain mark of its zone with no
 /// download addresses: `mark-addresses: drop`. A mark whose zone can't be
-/// read, or past 64 KiB, gives the internet's, so the file stays marked.
+/// read, or past 64 KiB, gives the restricted zone's, as Windows might
+/// read it as any zone and none is stricter.
 ///
 /// # Errors
 ///
@@ -1312,8 +1313,13 @@ pub(crate) fn plain_mark(src: &mut dyn std::io::Read) -> Result<Vec<u8>> {
     let zone = Some(bytes)
         .filter(|b| b.len() as u64 <= MOST_MARK)
         .and_then(|b| zone_of(&b));
-    Ok(mark_for(zone.unwrap_or(3)))
+    Ok(mark_for(zone.unwrap_or(UNREAD_ZONE)))
 }
+
+/// The zone a file's own mark gets when `mark-addresses: drop` can't read
+/// its zone: restricted, the strictest, so dropping addresses never lowers
+/// a mark Windows might read as any zone.
+const UNREAD_ZONE: u32 = 4;
 
 /// A mark of the web for `zone`, as Windows writes one.
 fn mark_for(zone: u32) -> Vec<u8> {
@@ -1370,6 +1376,9 @@ enum StreamOut<'a> {
     /// A mark of the web: the archive's own, or one made for a stricter
     /// zone recorded for the file.
     Mark(std::borrow::Cow<'a, [u8]>),
+    /// A recorded mark, made again as a plain mark of its zone:
+    /// `mark-addresses: drop`.
+    Plain(Vec<u8>),
 }
 
 /// Write the streams `meta` records into `target`, and for a file (`mark`
@@ -1402,17 +1411,16 @@ fn write_streams(
                 Some(s) => recorded_zone(reader, s)?,
                 None => None,
             };
-            let made = mark_to_write(archive, zone);
             out.push(StreamOut::Mark(if opts.drop_mark_addresses {
-                plain_mark(&mut &*made)?.into()
+                let floor = zone_of(archive).unwrap_or(3);
+                mark_for(zone.map_or(floor, |z| z.max(floor))).into()
             } else {
-                made
+                mark_to_write(archive, zone)
             }));
         }
         (None, Some(s)) if opts.drop_mark_addresses => {
-            let mut bytes = Vec::new();
-            reader.extract_content(&s.content, &mut bytes)?;
-            out.push(StreamOut::Mark(plain_mark(&mut &bytes[..])?.into()));
+            let zone = recorded_zone(reader, s)?.unwrap_or(UNREAD_ZONE);
+            out.push(StreamOut::Plain(mark_for(zone)));
         }
         (None, Some(s)) => out.push(StreamOut::Recorded(s)),
         (None, None) => {}
@@ -1454,12 +1462,13 @@ fn put_streams(
                 }
             }
             StreamOut::Mark(bytes) => {
-                let written = create_stream(target, ZONE_IDENTIFIER).and_then(|mut w| {
-                    w.write_all(&bytes)?;
-                    Ok(w.sync_all()?)
-                });
-                if let Err(e) = written {
+                if let Err(e) = put_mark(target, &bytes) {
                     tally.mark_unset(e.to_string());
+                }
+            }
+            StreamOut::Plain(bytes) => {
+                if let Err(e) = put_mark(target, &bytes) {
+                    tally.stream_unset(e.to_string());
                 }
             }
         }
@@ -1478,10 +1487,18 @@ fn put_streams(
 ) -> Result<()> {
     tally.streams_skipped(
         out.iter()
-            .filter(|o| matches!(o, StreamOut::Recorded(_)))
+            .filter(|o| matches!(o, StreamOut::Recorded(_) | StreamOut::Plain(_)))
             .count(),
     );
     Ok(())
+}
+
+/// Write `bytes` as `target`'s mark of the web, under its own name.
+#[cfg(windows)]
+fn put_mark(target: &fs::File, bytes: &[u8]) -> Result<()> {
+    let mut w = create_stream(target, ZONE_IDENTIFIER)?;
+    w.write_all(bytes)?;
+    Ok(w.sync_all()?)
 }
 
 /// The stream `name` of `target`, made or emptied, through its handle.
@@ -2669,14 +2686,16 @@ mod tests {
             drop_mark_addresses: true,
             ..ExtractOptions::default()
         };
-        for mark in [None, Some(mark_for(3))] {
-            assert_eq!(
-                extract(&dropping(mark)),
-                ["1 alternate data stream was left off: this system can't hold one"]
-            );
-        }
+        assert_eq!(
+            extract(&dropping(None)),
+            ["3 alternate data streams were left off: this system can't hold them"]
+        );
+        assert_eq!(
+            extract(&dropping(Some(mark_for(3)))),
+            ["1 alternate data stream was left off: this system can't hold one"]
+        );
         let big = vec![b' '; usize::try_from(MOST_MARK + 1).expect("size")];
-        assert_eq!(plain_mark(&mut &big[..]).expect("read"), mark_for(3));
+        assert_eq!(plain_mark(&mut &big[..]).expect("read"), mark_for(4));
         assert_eq!(
             plain_mark(&mut &b"[ZoneTransfer]\r\nZoneId=4\r\nHostUrl=x\r\n"[..]).expect("read"),
             mark_for(4)

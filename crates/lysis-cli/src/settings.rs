@@ -1444,6 +1444,48 @@ mod tests {
     }
 
     #[test]
+    fn mark_addresses_come_from_the_file_and_the_flags() {
+        let home = tempfile::tempdir().expect("home");
+        config(home.path(), "mark-addresses: drop\n");
+        let env = env_with_home(home.path());
+        let s = Settings::resolve(&SettingArgs::default(), &env).expect("file");
+        assert!(!s.mark_addresses.value);
+        assert!(s.options().drop_mark_addresses);
+        assert!(
+            s.lines()
+                .iter()
+                .any(|l| l.starts_with("mark-addresses: drop (")),
+            "{:?}",
+            s.lines()
+        );
+        let keep = SettingArgs {
+            mark_addresses: Some(true),
+            ..SettingArgs::default()
+        };
+        let s = Settings::resolve(&keep, &env).expect("flag");
+        assert!(s.mark_addresses.value);
+        assert!(
+            s.lines()
+                .contains(&"mark-addresses: keep (command line)".to_owned())
+        );
+        let drop = SettingArgs {
+            no_config: true,
+            drop_mark_addresses: true,
+            ..SettingArgs::default()
+        };
+        assert!(
+            !Settings::resolve(&drop, &env)
+                .expect("drop")
+                .mark_addresses
+                .value
+        );
+        assert_eq!(parse_mark_addresses(" keep "), Ok(true));
+        assert!(parse_mark_addresses("maybe").is_err());
+        config(home.path(), "mark-addresses: maybe\n");
+        assert!(Settings::resolve(&SettingArgs::default(), &env).is_err());
+    }
+
+    #[test]
     fn the_file_overrides_defaults_and_flags_override_the_file() {
         let home = tempfile::tempdir().expect("home");
         let f = config(

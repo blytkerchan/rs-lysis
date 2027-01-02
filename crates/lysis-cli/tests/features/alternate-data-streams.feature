@@ -110,3 +110,19 @@ Feature: Alternate data streams on the command line
     And I run lysis with "extract --no-config --drop-mark-addresses out.lys -C restored"
     Then it succeeds
     And "restored/in/a.txt" has the plain mark of the web of zone 3
+
+  Scenario: Dropping addresses never lowers the archive's mark
+    Given "in/a.txt" has the mark of the web of zone 1 from "https://example.com/a.zip"
+    When I run lysis with "create --no-config -o out.lys in"
+    And "out.lys" has the mark of the web of zone 4 from "https://example.com/out.lys"
+    And I run lysis with "extract --no-config --drop-mark-addresses out.lys -C restored"
+    Then it succeeds
+    And "restored/in/a.txt" has the plain mark of the web of zone 4
+
+  Scenario: Dropping addresses keeps a recorded mark that is stricter than the archive's
+    Given "in/a.txt" has the mark of the web of zone 4 from "https://example.com/a.zip"
+    When I run lysis with "create --no-config -o out.lys in"
+    And "out.lys" has the mark of the web of zone 3 from "https://example.com/out.lys"
+    And I run lysis with "extract --no-config --drop-mark-addresses out.lys -C restored"
+    Then it succeeds
+    And "restored/in/a.txt" has the plain mark of the web of zone 4

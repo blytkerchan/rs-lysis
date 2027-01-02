@@ -83,8 +83,8 @@ Feature: Alternate data streams in the archive
     Windows' mark of the web can name the page and the file a download came
     from (ReferrerUrl and HostUrl). With mark-addresses set to drop, a mark
     is stored as a plain mark of the same zone, with no addresses; a mark
-    whose zone can't be read is stored as the internet's, so the file stays
-    marked.
+    whose zone can't be read is stored as the restricted zone's, the
+    strictest, since Windows might read it as any zone.
 
     Scenario: A mark of the web keeps its addresses by default
       Given a new archive with the default options
@@ -98,11 +98,11 @@ Feature: Alternate data streams in the archive
       And I finish the new archive
       Then the stream "Zone.Identifier" of "a.txt" holds the plain mark for zone 4
 
-    Scenario: Dropping mark addresses stores a mark whose zone can't be read as the internet's
+    Scenario: Dropping mark addresses stores a mark whose zone can't be read as the restricted zone's
       Given a new archive that drops mark addresses
       When I add "a.txt" holding "main", with the stream "zone.identifier" holding "HostUrl=https://example.com/a.zip"
       And I finish the new archive
-      Then the stream "zone.identifier" of "a.txt" holds the plain mark for zone 3
+      Then the stream "zone.identifier" of "a.txt" holds the plain mark for zone 4
 
     Scenario: Dropping mark addresses leaves other streams as they are
       Given a new archive that drops mark addresses
