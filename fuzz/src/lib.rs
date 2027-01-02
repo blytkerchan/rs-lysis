@@ -1398,6 +1398,78 @@ mod tests {
         }
     }
 
+    fn hard_link_archive(opts: &lysis::archive::Options) -> Vec<u8> {
+        use lysis::archive::{ArchiveWriter, FileMeta};
+        let linked = |k| FileMeta {
+            hard_link: Some(k),
+            ..FileMeta::default()
+        };
+        let mut w = ArchiveWriter::create(Cursor::new(Vec::new()), opts.clone()).expect("create");
+        for (path, key) in [("a.txt", 1), ("d/b.txt", 1), ("c.bin", 2), ("d/e.bin", 2)] {
+            let data: &[u8] = if key == 1 { b"one file" } else { b"another" };
+            w.add_reader(path, &mut &data[..], linked(key))
+                .expect("add");
+        }
+        let (out, _) = w.finish().expect("finish");
+        let mut w = ArchiveWriter::append(out, opts.clone()).expect("append");
+        w.rename("d/b.txt", "f.txt").expect("rename");
+        w.remove("c.bin").expect("remove");
+        let (out, _) = w.finish().expect("finish");
+        out.into_inner()
+    }
+
+    fn hard_link_seeds() -> [(&'static str, Vec<u8>); 2] {
+        let plain = lysis::archive::Options::default();
+        let sealed = lysis::archive::Options {
+            encryption: Some(lysis::crypt::Encryption::new(vec![tiny_spec(b"fuzz")])),
+            ..lysis::archive::Options::default()
+        };
+        [
+            ("archives/hard-links.lys", hard_link_archive(&plain)),
+            ("encrypted/hard-links.lys", hard_link_archive(&sealed)),
+        ]
+    }
+
+    /// Write the seeds with hard links: `cargo test -p lysis-fuzz --
+    /// --ignored write_hard_link_seeds`.
+    #[test]
+    #[ignore = "rewrites the checked-in seeds"]
+    fn write_hard_link_seeds() {
+        for (name, bytes) in hard_link_seeds() {
+            let path = format!("{}/seeds/{name}", env!("CARGO_MANIFEST_DIR"));
+            std::fs::write(path, bytes).expect("write seed");
+        }
+    }
+
+    #[test]
+    fn the_hard_link_seeds_hold_link_groups() {
+        for (name, _) in hard_link_seeds() {
+            let path = format!("{}/seeds/{name}", env!("CARGO_MANIFEST_DIR"));
+            let bytes = std::fs::read(path).expect("seed");
+            let dec = if name.starts_with("encrypted") {
+                fuzz_decryption()
+            } else {
+                lysis::crypt::Decryption::default()
+            };
+            let r = ContainerReader::open_decrypting(Cursor::new(&bytes[..]), &fuzz_limits(), &dec)
+                .expect("open");
+            let groups: Vec<_> = r
+                .manifest()
+                .files
+                .iter()
+                .map(|f| (f.path.as_str(), f.link_group))
+                .collect();
+            assert_eq!(
+                groups,
+                [("a.txt", Some(1)), ("d/e.bin", Some(2)), ("f.txt", Some(1))],
+                "{name}"
+            );
+            open_archive(&bytes);
+            encrypted_archive(&bytes);
+            extract(&bytes);
+        }
+    }
+
     /// SYSTEM as owner and group, and an access list that allows it.
     const SECURITY_DESCRIPTOR: [u8; 72] = [
         1, 0, 4, 0x80, 20, 0, 0, 0, 32, 0, 0, 0, 0, 0, 0, 0, 44, 0, 0, 0, // header

@@ -109,6 +109,7 @@ fn entries(hash: HashAlgorithm, path: &str, spec: &FileSpec) -> (Content, FileEn
         }),
         mode: spec.mode,
         meta: None,
+        link_group: None,
     };
     (content, file)
 }
