@@ -81,3 +81,32 @@ Feature: Alternate data streams on the command line
     Then it succeeds
     And "restored/in/a.txt" has the mark of the web of zone 1
     And "restored/in/sub/b.bin" has no stream "Zone.Identifier"
+
+  Scenario: A recorded mark keeps its download address by default
+    Given "in/a.txt" has the mark of the web of zone 3 from "https://example.com/a.zip"
+    When I run lysis with "create --no-config -o out.lys in"
+    And I run lysis with "extract --no-config out.lys -C restored"
+    Then it succeeds
+    And "restored/in/a.txt" has the mark of the web of zone 3 from "https://example.com/a.zip"
+
+  Scenario: --drop-mark-addresses on create records a plain mark
+    Given "in/a.txt" has the mark of the web of zone 3 from "https://example.com/a.zip"
+    When I run lysis with "create --no-config --drop-mark-addresses -o out.lys in"
+    And I run lysis with "extract --no-config out.lys -C restored"
+    Then it succeeds
+    And "restored/in/a.txt" has the plain mark of the web of zone 3
+
+  Scenario: mark-addresses drop in the config file drops the archive's addresses on extract
+    Given a config file holding "mark-addresses: drop"
+    When I run lysis with "create --no-config -o out.lys in"
+    And "out.lys" has the mark of the web of zone 3 from "https://example.com/out.lys"
+    And I run lysis with "extract out.lys -C restored"
+    Then it succeeds
+    And "restored/in/a.txt" has the plain mark of the web of zone 3
+
+  Scenario: --drop-mark-addresses on extract drops a recorded mark's address
+    Given "in/a.txt" has the mark of the web of zone 3 from "https://example.com/a.zip"
+    When I run lysis with "create --no-config -o out.lys in"
+    And I run lysis with "extract --no-config --drop-mark-addresses out.lys -C restored"
+    Then it succeeds
+    And "restored/in/a.txt" has the plain mark of the web of zone 3

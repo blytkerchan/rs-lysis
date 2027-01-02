@@ -1341,6 +1341,34 @@ fn give_mark(world: &mut CliWorld, path: String, zone: u32) {
     fs::write(stream_path(world, &path, "Zone.Identifier"), mark(zone)).expect("a mark");
 }
 
+/// A mark of the web for `zone` that names the file it came from, as
+/// Windows writes one for a download.
+fn mark_from(zone: u32, url: &str) -> String {
+    format!("[ZoneTransfer]\r\nZoneId={zone}\r\nHostUrl={url}\r\n")
+}
+
+#[given(expr = "{string} has the mark of the web of zone {int} from {string}")]
+#[when(expr = "{string} has the mark of the web of zone {int} from {string}")]
+fn give_mark_from(world: &mut CliWorld, path: String, zone: u32, url: String) {
+    fs::write(
+        stream_path(world, &path, "Zone.Identifier"),
+        mark_from(zone, &url),
+    )
+    .expect("a mark");
+}
+
+#[then(expr = "{string} has the mark of the web of zone {int} from {string}")]
+fn has_mark_from(world: &mut CliWorld, path: String, zone: u32, url: String) {
+    let got = fs::read_to_string(stream_path(world, &path, "Zone.Identifier")).expect("a mark");
+    assert_eq!(got, mark_from(zone, &url), "{path}");
+}
+
+#[then(expr = "{string} has the plain mark of the web of zone {int}")]
+fn has_plain_mark(world: &mut CliWorld, path: String, zone: u32) {
+    let got = fs::read_to_string(stream_path(world, &path, "Zone.Identifier")).expect("a mark");
+    assert_eq!(got, mark(zone), "{path}");
+}
+
 #[then(expr = "{string} has the mark of the web of zone {int}")]
 fn has_mark(world: &mut CliWorld, path: String, zone: u32) {
     let got = fs::read(stream_path(world, &path, "Zone.Identifier")).expect("a mark");

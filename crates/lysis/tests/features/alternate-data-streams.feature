@@ -77,3 +77,35 @@ Feature: Alternate data streams in the archive
     And I append "a.txt" holding "main", with the stream "notes" holding "changed"
     Then the newest manifest lists "a.txt"
     And the stream "notes" of "a.txt" holds "changed"
+
+  Rule: A mark of the web keeps its download addresses unless mark-addresses is drop
+
+    Windows' mark of the web can name the page and the file a download came
+    from (ReferrerUrl and HostUrl). With mark-addresses set to drop, a mark
+    is stored as a plain mark of the same zone, with no addresses; a mark
+    whose zone can't be read is stored as the internet's, so the file stays
+    marked.
+
+    Scenario: A mark of the web keeps its addresses by default
+      Given a new archive with the default options
+      When I add "a.txt" holding "main", with a mark of the web for zone 3 from "https://example.com/a.zip"
+      And I finish the new archive
+      Then the stream "Zone.Identifier" of "a.txt" holds the mark for zone 3 from "https://example.com/a.zip"
+
+    Scenario: Dropping mark addresses stores a plain mark of the same zone
+      Given a new archive that drops mark addresses
+      When I add "a.txt" holding "main", with a mark of the web for zone 4 from "https://example.com/a.zip"
+      And I finish the new archive
+      Then the stream "Zone.Identifier" of "a.txt" holds the plain mark for zone 4
+
+    Scenario: Dropping mark addresses stores a mark whose zone can't be read as the internet's
+      Given a new archive that drops mark addresses
+      When I add "a.txt" holding "main", with the stream "zone.identifier" holding "HostUrl=https://example.com/a.zip"
+      And I finish the new archive
+      Then the stream "zone.identifier" of "a.txt" holds the plain mark for zone 3
+
+    Scenario: Dropping mark addresses leaves other streams as they are
+      Given a new archive that drops mark addresses
+      When I add "a.txt" holding "main", with the stream "notes" holding "HostUrl=https://example.com/a.zip"
+      And I finish the new archive
+      Then the stream "notes" of "a.txt" holds "HostUrl=https://example.com/a.zip"

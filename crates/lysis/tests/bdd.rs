@@ -5284,6 +5284,55 @@ fn append_stream_step(
     finish_new(world);
 }
 
+/// A mark of the web for `zone` that names the file it came from.
+fn mark_from(zone: u32, url: &str) -> String {
+    format!("[ZoneTransfer]\r\nZoneId={zone}\r\nHostUrl={url}\r\n")
+}
+
+#[when(
+    expr = "I add {string} holding {string}, with a mark of the web for zone {int} from {string}"
+)]
+fn add_marked(world: &mut LibWorld, path: String, data: String, zone: u32, url: String) {
+    add_with_stream(
+        world,
+        &path,
+        &data,
+        "Zone.Identifier",
+        &mark_from(zone, &url),
+    );
+}
+
+#[given("a new archive that drops mark addresses")]
+fn new_dropping_addresses(world: &mut LibWorld) {
+    let opts = Options {
+        drop_mark_addresses: true,
+        ..Options::default()
+    };
+    world.archive_writer =
+        Some(ArchiveWriter::create(Cursor::new(Vec::new()), opts).expect("create"));
+}
+
+#[then(expr = "the stream {string} of {string} holds the mark for zone {int} from {string}")]
+fn stream_holds_mark_from(
+    world: &mut LibWorld,
+    stream: String,
+    path: String,
+    zone: u32,
+    url: String,
+) {
+    stream_holds(world, stream, path, mark_from(zone, &url));
+}
+
+#[then(expr = "the stream {string} of {string} holds the plain mark for zone {int}")]
+fn stream_holds_plain_mark(world: &mut LibWorld, stream: String, path: String, zone: u32) {
+    stream_holds(
+        world,
+        stream,
+        path,
+        format!("[ZoneTransfer]\r\nZoneId={zone}\r\n"),
+    );
+}
+
 #[given("a new archive that records no streams")]
 fn new_without_streams(world: &mut LibWorld) {
     let opts = Options {
