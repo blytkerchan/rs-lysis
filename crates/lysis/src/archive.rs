@@ -79,6 +79,9 @@ pub struct Options {
     /// Whether files that collect found to be one file on disk are
     /// recorded as one link group: `hard-links`, on by default.
     pub hard_links: bool,
+    /// Record a mark of the web as a plain mark of its zone, with no
+    /// download addresses: `mark-addresses: drop`. Off by default.
+    pub drop_mark_addresses: bool,
 }
 
 impl Default for Options {
@@ -99,6 +102,7 @@ impl Default for Options {
             encryption: None,
             record: Record::default(),
             hard_links: true,
+            drop_mark_addresses: false,
         }
     }
 }
@@ -844,6 +848,17 @@ impl<W: Read + Write + Seek> Sink for ContainerWriter<W> {
     }
 }
 
+/// A temporary file, in `dir` or the system's, holding `bytes`.
+fn spool_bytes(dir: Option<&Path>, bytes: &[u8]) -> Result<tempfile::NamedTempFile> {
+    let mut f = match dir {
+        Some(d) => tempfile::NamedTempFile::new_in(d)?,
+        None => tempfile::NamedTempFile::new()?,
+    };
+    f.write_all(bytes)?;
+    f.flush()?;
+    Ok(f)
+}
+
 /// [`ArchiveWriter::add_file`], for any sink.
 fn add_file_at(
     core: &mut WriterCore,
@@ -1529,6 +1544,23 @@ impl WriterCore {
                         .left_out(format!("the stream {name:?} of {path:?}: {e}"));
                     continue;
                 }
+            };
+            // With mark-addresses drop, a mark is stored as a plain mark of
+            // its zone, spooled so each candidate can read it.
+            let plain = if self.opts.drop_mark_addresses && crate::files::is_mark_name(name) {
+                Some(spool_bytes(
+                    self.opts.temp_dir.as_deref(),
+                    &crate::files::plain_mark(&mut src)?,
+                )?)
+            } else {
+                None
+            };
+            let plain_open = plain
+                .as_ref()
+                .map(|f| move || -> Result<File> { Ok(f.reopen()?) });
+            let (open, mut src): (&Opener<'_>, File) = match &plain_open {
+                Some(o) => (o, o()?),
+                None => (open, src),
             };
             let (digest, size) = hash_reader(&self.digester, &mut src)?;
             self.store(sink, &shown, &digest, size, open)?;

@@ -355,6 +355,7 @@ fn dispatch(command: Command, env: &dyn Env, out: &mut dyn Write, err: &mut dyn 
                 restore: s.restore(running_as_root(), umask()),
                 copy_hard_links: !s.hard_links.value,
                 mark_of_the_web: lysis::files::mark_of_the_web(&archive),
+                drop_mark_addresses: !s.mark_addresses.value,
             };
             extract(&s, &dec, &archive, &directory, &opts, out, err)
         }

@@ -179,6 +179,14 @@ pub struct SettingArgs {
     /// copies on extract, whatever the config file says.
     #[arg(long)]
     pub no_hard_links: bool,
+    /// Keep the download addresses a mark of the web names (`keep`, the
+    /// default), or record and put on marks as plain marks of their zones
+    /// (`drop`), on create, append and extract.
+    #[arg(long, value_name = "keep|drop", value_parser = parse_mark_addresses)]
+    pub mark_addresses: Option<bool>,
+    /// The same as `--mark-addresses drop`.
+    #[arg(long, conflicts_with = "mark_addresses")]
+    pub drop_mark_addresses: bool,
     /// Set back the set-id and sticky bits too, the set-id bits only for
     /// an entry that ends up owned by its recorded owner or group.
     #[arg(long, conflicts_with = "no_preserve_setid")]
@@ -410,6 +418,7 @@ file_value!(PresetValue, XzPreset, parse_preset);
 file_value!(HashValue, HashAlgorithm, parse_hash);
 file_value!(InsideLinksValue, bool, parse_inside_links);
 file_value!(OutsideLinksValue, OutsideLinks, parse_outside_links);
+file_value!(MarkAddressesValue, bool, parse_mark_addresses);
 file_value!(OwnerByValue, OwnerBy, parse_owner_by);
 file_value!(XattrsValue, Xattrs, parse_xattrs);
 
@@ -469,6 +478,16 @@ fn parse_inside_links(s: &str) -> Result<bool, String> {
         "store" => Ok(true),
         "skip" => Ok(false),
         _ => Err(format!("{s:?} isn't store or skip")),
+    }
+}
+
+/// `keep` keeps a mark of the web's download addresses, `drop` leaves them
+/// out.
+fn parse_mark_addresses(s: &str) -> Result<bool, String> {
+    match s.trim() {
+        "keep" => Ok(true),
+        "drop" => Ok(false),
+        _ => Err(format!("{s:?} isn't keep or drop")),
     }
 }
 
@@ -535,6 +554,7 @@ struct FileSettings {
     restore_metadata: Option<NameList>,
     preserve_setid: Option<bool>,
     hard_links: Option<bool>,
+    mark_addresses: Option<MarkAddressesValue>,
     same_permissions: Option<bool>,
     same_owner: Option<bool>,
     owner_by: Option<OwnerByValue>,
@@ -750,6 +770,9 @@ pub struct Settings {
     /// `hard-links`: whether names of one file are recorded, and made, as
     /// hard links.
     pub hard_links: Setting<bool>,
+    /// `mark-addresses`: whether a mark of the web keeps the download
+    /// addresses it names.
+    pub mark_addresses: Setting<bool>,
     /// `same-permissions`: whether `extract` sets the permission bits
     /// exactly, without the umask; `None` means when run as root.
     pub same_permissions: Setting<Option<bool>>,
@@ -795,6 +818,7 @@ impl Default for Settings {
             restore_metadata: Setting::default(Restore::default()),
             preserve_setid: Setting::default(false),
             hard_links: Setting::default(true),
+            mark_addresses: Setting::default(true),
             same_permissions: Setting::default(None),
             same_owner: Setting::default(None),
             owner_by: Setting::default(OwnerBy::Name),
@@ -878,6 +902,7 @@ impl Settings {
             .set(restore.transpose().map_err(bad("restore-metadata"))?, &src);
         self.preserve_setid.set(f.preserve_setid, &src);
         self.hard_links.set(f.hard_links, &src);
+        self.mark_addresses.set(f.mark_addresses.map(|v| v.0), &src);
         self.same_permissions
             .set(f.same_permissions.map(Some), &src);
         self.same_owner.set(f.same_owner.map(Some), &src);
@@ -918,6 +943,8 @@ impl Settings {
             .set(on_off(a.preserve_setid, a.no_preserve_setid), &src);
         self.hard_links
             .set(on_off(a.hard_links, a.no_hard_links), &src);
+        let drop = a.drop_mark_addresses.then_some(false);
+        self.mark_addresses.set(a.mark_addresses.or(drop), &src);
         self.same_permissions.set(
             on_off(a.same_permissions, a.no_same_permissions).map(Some),
             &src,
@@ -983,6 +1010,7 @@ impl Settings {
             encryption: None,
             record: self.record_metadata.value,
             hard_links: self.hard_links.value,
+            drop_mark_addresses: !self.mark_addresses.value,
         }
     }
 
@@ -1082,6 +1110,16 @@ impl Settings {
                 "hard-links",
                 self.hard_links.value.to_string(),
                 &self.hard_links.source,
+            ),
+            line(
+                "mark-addresses",
+                (if self.mark_addresses.value {
+                    "keep"
+                } else {
+                    "drop"
+                })
+                .into(),
+                &self.mark_addresses.source,
             ),
             line(
                 "preserve-setid",
