@@ -501,7 +501,7 @@ mod imp {
         if !real.is_dir() {
             return Err(format!("{}: it isn't a folder", dir.display()));
         }
-        lysis_winacl::check_named_folder(&real, "the plugin folder")?;
+        lysis_winfs::check_named_folder(&real, "the plugin folder")?;
         let entries = |d: &Path| {
             std::fs::read_dir(d)
                 .and_then(|r| r.collect::<std::io::Result<Vec<_>>>())
@@ -515,14 +515,14 @@ mod imp {
             if !meta.is_dir() {
                 continue;
             }
-            lysis_winacl::check_named_folder(&e.path(), "a plugin's folder")?;
+            lysis_winfs::check_named_folder(&e.path(), "a plugin's folder")?;
             for f in entries(&e.path())? {
                 let path = f.path();
                 let is_file = path.symlink_metadata().is_ok_and(|m| m.is_file());
                 if is_file {
                     let file =
                         File::open(&path).map_err(|err| format!("{}: {err}", path.display()))?;
-                    lysis_winacl::check_file(&file, &path)?;
+                    lysis_winfs::check_file(&file, &path)?;
                 }
             }
         }
@@ -540,17 +540,17 @@ mod imp {
         if !meta.is_file() {
             return Err(format!("{shown}: it isn't a regular file"));
         }
-        lysis_winacl::check_file(&file, path)?;
+        lysis_winfs::check_file(&file, path)?;
         let real = path.canonicalize().map_err(|e| format!("{shown}: {e}"))?;
         if let Some(dir) = real.parent() {
-            lysis_winacl::check_folder(dir, path)?;
+            lysis_winfs::check_folder(dir, path)?;
         }
         Ok(Some(file))
     }
 
     pub fn open_secret(path: &Path) -> Result<File, String> {
         let file = open_checked(path, true)?.expect("a named file is found or refused");
-        lysis_winacl::check_secret_file(&file, path)?;
+        lysis_winfs::check_secret_file(&file, path)?;
         Ok(file)
     }
 }

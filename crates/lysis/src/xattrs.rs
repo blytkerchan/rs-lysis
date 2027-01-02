@@ -4,7 +4,7 @@
 //! On Unix, through `rustix`'s `*listxattr`, `*getxattr` and `fsetxattr`:
 //! a file system without extended attributes simply has none. POSIX ACLs
 //! are two of them (`system.posix_acl_access`, `system.posix_acl_default`).
-//! On Windows, through `lysis-winacl`: the owner, group and access list.
+//! On Windows, through `lysis-winfs`: the owner, group and access list.
 
 use std::fs;
 use std::path::Path;
@@ -214,11 +214,11 @@ mod imp {
         if link {
             return Extras::default();
         }
-        descriptor(lysis_winacl::security_descriptor_at(path))
+        descriptor(lysis_winfs::security_descriptor_at(path))
     }
 
     pub fn of(file: &fs::File) -> Extras {
-        descriptor(lysis_winacl::security_descriptor_of(file))
+        descriptor(lysis_winfs::security_descriptor_of(file))
     }
 
     /// The descriptor `read` gave. One with no owner, group or access

@@ -592,9 +592,9 @@ fn set_win_security(
     exactly: bool,
 ) -> std::io::Result<Option<std::io::Error>> {
     if exactly {
-        lysis_winacl::set_security_exactly(file, sd)
+        lysis_winfs::set_security_exactly(file, sd)
     } else {
-        lysis_winacl::set_security(file, sd)
+        lysis_winfs::set_security(file, sd)
     }
 }
 
@@ -695,7 +695,7 @@ const fn set_mode(_file: &fs::File, _mode: u32) -> std::io::Result<()> {
 
 #[cfg(windows)]
 fn set_win_attributes(file: &fs::File, attributes: u32) -> std::io::Result<()> {
-    lysis_winacl::set_attributes(file, crate::files::WIN_ATTRIBUTES, attributes)
+    lysis_winfs::set_attributes(file, crate::files::WIN_ATTRIBUTES, attributes)
 }
 
 #[cfg(not(windows))]

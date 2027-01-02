@@ -508,7 +508,7 @@ dependencies = [
  "liblzma",
  "liblzma-sys",
  "lysis-der",
- "lysis-winacl",
+ "lysis-winfs",
  "rustix",
  "sha2",
  "sha3",
@@ -605,7 +605,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "lysis-winacl"
+name = "lysis-winfs"
 version = "0.0.0"
 dependencies = [
  "windows-sys 0.101.0",

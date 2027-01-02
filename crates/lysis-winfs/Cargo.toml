@@ -1,6 +1,6 @@
 [package]
-name = "lysis-winacl"
-description = "Windows access-list check for lysis-cli's config file, Windows file attributes and security descriptors for extract, and a plain-Rust check of a security descriptor. The workspace's only Win32 unsafe code."
+name = "lysis-winfs"
+description = "The Windows file-system calls: the access-list check for lysis-cli's config file, file attributes, security descriptors, file ids and alternate data streams, and a plain-Rust check of a security descriptor. The workspace's only Win32 file-system unsafe code."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

@@ -1,3 +1,5 @@
+//! The workspace's Windows file-system calls, and nothing else.
+//!
 //! The Windows half of the config file check in `lysis-cli`: the file's
 //! access list may grant write access only to the current user, SYSTEM and
 //! Administrators ("Configurable values" in `docs/design.md`). And the
