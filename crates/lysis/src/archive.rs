@@ -844,6 +844,107 @@ impl<W: Read + Write + Seek> Sink for ContainerWriter<W> {
     }
 }
 
+/// [`ArchiveWriter::add_file`], for any sink.
+fn add_file_at(
+    core: &mut WriterCore,
+    sink: &mut dyn Sink,
+    path: &str,
+    source: &Path,
+    meta: FileMeta,
+) -> Result<()> {
+    let identity = meta.identity;
+    let open = || open_checked(source, identity);
+    if meta.streams.is_empty() || !core.opts.record.streams {
+        return core.add(sink, path, &open, meta, &[]);
+    }
+    // Each stream is opened through the file's own handle, never by
+    // path, so a file swapped in can't give another file's streams.
+    let base = open()?;
+    let names = meta.streams.clone();
+    let openers: Vec<Box<Opener<'_>>> = names
+        .iter()
+        .map(|n| Box::new(|| crate::files::open_stream(&base, n)) as Box<Opener<'_>>)
+        .collect();
+    let streams: Vec<(String, &Opener<'_>)> = names
+        .iter()
+        .cloned()
+        .zip(openers.iter().map(|o| &**o))
+        .collect();
+    core.add(sink, path, &open, meta, &streams)
+}
+
+/// The entry for the folder at `path`, read from `source`, with its
+/// streams stored through `sink`.
+fn folder_from(
+    core: &mut WriterCore,
+    sink: &mut dyn Sink,
+    path: &str,
+    source: &Path,
+    meta: FileMeta,
+) -> Result<FolderEntry> {
+    let meta = core.opts.record.keep(meta);
+    let names = meta.streams.clone();
+    let mut entry = folder_entry(path, &meta, &core.opts, &mut core.report)?;
+    if names.is_empty() {
+        return Ok(entry);
+    }
+    match crate::files::open_folder_for_streams(source) {
+        Err(e) => {
+            // Gone or swapped since collect listed them: left out.
+            core.report
+                .left_out(format!("the alternate data streams of {path:?}: {e}"));
+        }
+        Ok(base) => {
+            let openers: Vec<Box<Opener<'_>>> = names
+                .iter()
+                .map(|n| Box::new(|| crate::files::open_stream(&base, n)) as Box<Opener<'_>>)
+                .collect();
+            let streams: Vec<(String, &Opener<'_>)> = names
+                .iter()
+                .cloned()
+                .zip(openers.iter().map(|o| &**o))
+                .collect();
+            entry.meta = core.with_streams(sink, path, entry.meta, &streams)?;
+        }
+    }
+    Ok(entry)
+}
+
+/// [`ArchiveWriter::add_reader_with_streams`], for any sink.
+fn add_reader_streams(
+    core: &mut WriterCore,
+    sink: &mut dyn Sink,
+    path: &str,
+    reader: &mut dyn Read,
+    streams: &mut [(&str, &mut dyn Read)],
+    meta: FileMeta,
+) -> Result<()> {
+    let spool = |r: &mut dyn Read| -> Result<tempfile::NamedTempFile> {
+        let mut f = match &core.opts.temp_dir {
+            Some(d) => tempfile::NamedTempFile::new_in(d)?,
+            None => tempfile::NamedTempFile::new()?,
+        };
+        io::copy(r, &mut f)?;
+        f.flush()?;
+        Ok(f)
+    };
+    let main = spool(reader)?;
+    let spooled = streams
+        .iter_mut()
+        .map(|(n, r)| Ok(((*n).to_owned(), spool(&mut **r)?)))
+        .collect::<Result<Vec<_>>>()?;
+    let openers: Vec<Box<Opener<'_>>> = spooled
+        .iter()
+        .map(|(_, f)| Box::new(|| Ok(f.reopen()?)) as Box<Opener<'_>>)
+        .collect();
+    let list: Vec<(String, &Opener<'_>)> = spooled
+        .iter()
+        .map(|(n, _)| n.clone())
+        .zip(openers.iter().map(|o| &**o))
+        .collect();
+    core.add(sink, path, &|| Ok(main.reopen()?), meta, &list)
+}
+
 /// For each hard link key among `files`, every path of it, sorted.
 fn link_names(files: &[crate::files::SourceFile]) -> BTreeMap<u64, Vec<String>> {
     let mut names: BTreeMap<u64, Vec<String>> = BTreeMap::new();
@@ -1083,25 +1184,7 @@ impl<F: Read + Write + Seek> ArchiveWriter<F> {
     /// If the path is unsafe, the file can't be read or changes while it is
     /// read, or writing fails.
     pub fn add_file(&mut self, path: &str, source: &Path, meta: FileMeta) -> Result<()> {
-        let identity = meta.identity;
-        let open = || open_checked(source, identity);
-        if meta.streams.is_empty() || !self.core.opts.record.streams {
-            return self.core.add(&mut self.inner, path, &open, meta, &[]);
-        }
-        // Each stream is opened through the file's own handle, never by
-        // path, so a file swapped in can't give another file's streams.
-        let base = open()?;
-        let names = meta.streams.clone();
-        let openers: Vec<Box<Opener<'_>>> = names
-            .iter()
-            .map(|n| Box::new(|| crate::files::open_stream(&base, n)) as Box<Opener<'_>>)
-            .collect();
-        let streams: Vec<(String, &Opener<'_>)> = names
-            .iter()
-            .cloned()
-            .zip(openers.iter().map(|o| &**o))
-            .collect();
-        self.core.add(&mut self.inner, path, &open, meta, &streams)
+        add_file_at(&mut self.core, &mut self.inner, path, source, meta)
     }
 
     /// Add a folder at `path`, read from `source` on disk, with its
@@ -1110,24 +1193,7 @@ impl<F: Read + Write + Seek> ArchiveWriter<F> {
     /// # Errors
     /// As [`Self::add_folder`], or when a stream can't be read.
     pub fn add_folder_from(&mut self, path: &str, source: &Path, meta: FileMeta) -> Result<()> {
-        let meta = self.core.opts.record.keep(meta);
-        let names = meta.streams.clone();
-        let mut entry = folder_entry(path, &meta, &self.core.opts, &mut self.core.report)?;
-        if !names.is_empty() {
-            let base = crate::files::open_folder_for_streams(source)?;
-            let openers: Vec<Box<Opener<'_>>> = names
-                .iter()
-                .map(|n| Box::new(|| crate::files::open_stream(&base, n)) as Box<Opener<'_>>)
-                .collect();
-            let streams: Vec<(String, &Opener<'_>)> = names
-                .iter()
-                .cloned()
-                .zip(openers.iter().map(|o| &**o))
-                .collect();
-            entry.meta = self
-                .core
-                .with_streams(&mut self.inner, path, entry.meta, &streams)?;
-        }
+        let entry = folder_from(&mut self.core, &mut self.inner, path, source, meta)?;
         self.inner.add_folder_if_needed(entry)
     }
 
@@ -1167,31 +1233,7 @@ impl<F: Read + Write + Seek> ArchiveWriter<F> {
         streams: &mut [(&str, &mut dyn Read)],
         meta: FileMeta,
     ) -> Result<()> {
-        let spool = |r: &mut dyn Read| -> Result<tempfile::NamedTempFile> {
-            let mut f = match &self.core.opts.temp_dir {
-                Some(d) => tempfile::NamedTempFile::new_in(d)?,
-                None => tempfile::NamedTempFile::new()?,
-            };
-            io::copy(r, &mut f)?;
-            f.flush()?;
-            Ok(f)
-        };
-        let main = spool(reader)?;
-        let spooled = streams
-            .iter_mut()
-            .map(|(n, r)| Ok(((*n).to_owned(), spool(&mut **r)?)))
-            .collect::<Result<Vec<_>>>()?;
-        let openers: Vec<Box<Opener<'_>>> = spooled
-            .iter()
-            .map(|(_, f)| Box::new(|| Ok(f.reopen()?)) as Box<Opener<'_>>)
-            .collect();
-        let list: Vec<(String, &Opener<'_>)> = spooled
-            .iter()
-            .map(|(n, _)| n.clone())
-            .zip(openers.iter().map(|o| &**o))
-            .collect();
-        self.core
-            .add(&mut self.inner, path, &|| Ok(main.reopen()?), meta, &list)
+        add_reader_streams(&mut self.core, &mut self.inner, path, reader, streams, meta)
     }
 
     /// Take the file at `path` out of the archive: an append's delta lists
@@ -2992,6 +3034,13 @@ impl<R: Read + Seek> ArchiveReader<R> {
         )
     }
 
+    /// The size of the content `digest` as the manifest gives it, if it
+    /// lists it.
+    #[must_use]
+    pub fn content_size(&self, digest: &Digest) -> Option<u64> {
+        content_of(self.inner.manifest(), digest).map(|c| c.original_size)
+    }
+
     /// Decode the content `digest`, such as an alternate data stream's,
     /// into `out`, checked as a file's is, and give its size.
     ///
@@ -3201,6 +3250,49 @@ mod tests {
         // Sorted: "B", "a:b", "b", "c", "d"; "a:b" is refused, "b" is "B",
         // and "d" is past max-streams.
         assert_eq!(names, ["B", "c"]);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn streams_that_cant_be_read_here_are_left_out() {
+        let dir = tempfile::tempdir().expect("dir");
+        let file = dir.path().join("a");
+        std::fs::write(&file, "main").expect("write");
+        let meta = FileMeta {
+            streams: vec!["s".into()],
+            ..FileMeta::default()
+        };
+        let mut w =
+            ArchiveWriter::create(Cursor::new(Vec::new()), Options::default()).expect("create");
+        w.add_file("a", &file, meta.clone()).expect("file");
+        w.add_folder_from("d", dir.path(), meta.clone())
+            .expect("folder");
+        assert_eq!(w.core.report.left_out.0, 2);
+        // Streams collect couldn't list are counted too.
+        let unread = FileMeta {
+            streams_unread: Some("refused".into()),
+            ..FileMeta::default()
+        };
+        w.add_file("b", &file, unread).expect("unread");
+        assert_eq!(w.core.report.left_out.0, 3);
+        let (out, _) = w.finish().expect("finish");
+        let r = crate::container::ContainerReader::open(out).expect("open");
+        assert_eq!(r.manifest().files[0].meta, None);
+        // Streams not asked for are never opened, so nothing is left out.
+        let opts = Options {
+            record: Record {
+                streams: false,
+                ..Record::default()
+            },
+            ..Options::default()
+        };
+        let mut w = ArchiveWriter::create(Cursor::new(Vec::new()), opts).expect("create");
+        let meta = FileMeta {
+            streams: vec!["s".into()],
+            ..FileMeta::default()
+        };
+        w.add_file("a", &file, meta).expect("file");
+        assert_eq!(w.core.report.left_out.0, 0);
     }
 
     #[test]

@@ -524,7 +524,7 @@ pub struct EntryMetadata {
 /// type, and the content it holds.
 #[derive(Clone, Debug, Eq, PartialEq, Sequence)]
 pub struct NamedStream {
-    /// 1 to 255 characters, no NUL, `:`, `/` or `\\`.
+    /// 1 to 255 UTF-16 units, no control character, `:`, `/` or `\\`.
     pub name: String,
     /// The digest of its content, which the manifest lists.
     pub content: Digest,

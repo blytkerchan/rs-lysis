@@ -559,8 +559,11 @@ pub struct ExtractOptions {
     /// first, as the archive records them: `--no-hard-links`.
     pub copy_hard_links: bool,
     /// The archive's own mark of the web, its `Zone.Identifier` stream,
-    /// when it has one: every file extracted gets it, on Windows, unless
-    /// the file's own recorded mark is as strict or stricter.
+    /// when it has one, as [`mark_of_the_web`] reads it from the archive
+    /// file: every file extracted on Windows gets it, or a mark of a
+    /// stricter zone the file's recorded mark names. `None` puts no mark
+    /// on, so a program extracting an archive from the internet reads it
+    /// there.
     pub mark_of_the_web: Option<Vec<u8>>,
 }
 
@@ -593,6 +596,7 @@ trait Extract {
         digest: &crate::format::Digest,
         out: &mut dyn Write,
     ) -> Result<u64>;
+    fn content_size(&self, digest: &crate::format::Digest) -> Option<u64>;
 }
 
 impl<R: std::io::Read + std::io::Seek> Extract for ArchiveReader<R> {
@@ -617,6 +621,9 @@ impl<R: std::io::Read + std::io::Seek> Extract for ArchiveReader<R> {
         out: &mut dyn Write,
     ) -> Result<u64> {
         Self::extract_content(self, digest, out)
+    }
+    fn content_size(&self, digest: &crate::format::Digest) -> Option<u64> {
+        Self::content_size(self, digest)
     }
 }
 
@@ -1225,39 +1232,124 @@ fn finish_folders(
 /// The name Windows gives the mark of the web.
 pub const ZONE_IDENTIFIER: &str = "Zone.Identifier";
 
-/// The largest recorded mark of the web read to compare its zone; a
-/// larger one is taken as unreadable.
+/// The largest mark of the web read to compare its zone; a larger one
+/// counts as one that names no zone.
 const MOST_MARK: u64 = 64 * 1024;
 
-/// The zone a mark of the web names, from its `ZoneId=` line: 0 for this
-/// computer up to 4 for restricted sites, with a larger number kept as
-/// given. None when it names none.
+/// The zone a mark of the web names, read so strictly that Windows can
+/// only read the same: ASCII, one `[ZoneTransfer]` section, one `ZoneId`
+/// line in it and none anywhere else, and a value of 0 (this computer) to
+/// 4 (restricted sites) in digits. None for anything else, which then
+/// counts as naming no zone.
 #[must_use]
 pub fn zone_of(mark: &[u8]) -> Option<u32> {
-    String::from_utf8_lossy(mark).lines().find_map(|line| {
-        let (key, value) = line.split_once('=')?;
-        key.trim()
-            .eq_ignore_ascii_case("ZoneId")
-            .then(|| value.trim().parse().ok())
-            .flatten()
-    })
+    if !mark.is_ascii() || mark.contains(&0) {
+        return None;
+    }
+    let text = std::str::from_utf8(mark).ok()?;
+    let mut sections = 0;
+    let mut zone = None;
+    let mut ids = 0;
+    for line in text.lines().map(str::trim) {
+        if line.starts_with('[') {
+            sections += 1;
+            if !line.eq_ignore_ascii_case("[ZoneTransfer]") {
+                return None;
+            }
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        if key.trim().eq_ignore_ascii_case("ZoneId") {
+            ids += 1;
+            let value = value.trim();
+            let digits = !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit());
+            zone = digits.then(|| value.parse::<u32>().ok()).flatten();
+            // A ZoneId before the section isn't one Windows reads.
+            if sections == 0 {
+                return None;
+            }
+        }
+    }
+    (sections == 1 && ids == 1)
+        .then_some(zone)
+        .flatten()
+        .filter(|z| *z <= 4)
+}
+
+/// The mark a file extracted from an archive marked `archive` gets, when
+/// its own recorded mark names the zone `own`: the archive's, unless `own`
+/// is stricter, then one made for `own`, never the recorded bytes. An
+/// archive mark that names no zone counts as the internet's (3).
+fn mark_to_write(archive: &[u8], own: Option<u32>) -> std::borrow::Cow<'_, [u8]> {
+    let floor = zone_of(archive).unwrap_or(3);
+    match own {
+        Some(z) if z > floor => mark_for(z).into(),
+        _ => archive.into(),
+    }
+}
+
+/// A mark of the web for `zone`, as Windows writes one.
+fn mark_for(zone: u32) -> Vec<u8> {
+    format!("[ZoneTransfer]\r\nZoneId={zone}\r\n").into_bytes()
+}
+
+/// The mark of the web on the archive file at `archive`, its
+/// `Zone.Identifier` stream, on Windows: what Windows put on it when it
+/// came from the internet, for [`ExtractOptions::mark_of_the_web`]. An
+/// archive with no mark, or on a file system without streams, gives none;
+/// a mark that can't be read, or is past 64 KiB, gives the internet's, so
+/// an error never leaves files unmarked.
+#[cfg(windows)]
+#[must_use]
+pub fn mark_of_the_web(archive: &Path) -> Option<Vec<u8>> {
+    use std::io::Read;
+    /// ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED, ERROR_INVALID_PARAMETER:
+    /// a file system without streams.
+    const NO_STREAMS: [i32; 3] = [1, 50, 87];
+    let internet = || Some(mark_for(3));
+    let Ok(file) = fs::File::open(archive) else {
+        return internet();
+    };
+    let stream = match lysis_winacl::open_stream(&file, ZONE_IDENTIFIER, false) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) if e.raw_os_error().is_some_and(|c| NO_STREAMS.contains(&c)) => return None,
+        Err(_) => return internet(),
+    };
+    let mut bytes = Vec::new();
+    match stream.take(MOST_MARK + 1).read_to_end(&mut bytes) {
+        Ok(_) if bytes.len() as u64 <= MOST_MARK => Some(bytes),
+        _ => internet(),
+    }
+}
+
+/// Only Windows marks files from the internet.
+#[cfg(not(windows))]
+#[must_use]
+pub const fn mark_of_the_web(_archive: &Path) -> Option<Vec<u8>> {
+    None
 }
 
 /// What goes in an extracted entry's streams: the recorded ones, when
-/// `restore` asks for them, and for a file (`mark` is `Some`) the
-/// archive's mark of the web in place of a recorded one less strict. The
-/// archive's mark with no zone counts as the internet's (3).
+/// `restore` asks for them, and for a file the mark of the web. Only
+/// Windows writes what they hold; elsewhere they are only counted.
+#[cfg_attr(not(windows), allow(dead_code))]
 enum StreamOut<'a> {
     /// A recorded stream, as its content.
     Recorded(&'a crate::format::NamedStream),
-    /// The archive's own mark of the web.
-    Mark(&'a [u8]),
+    /// A mark of the web: the archive's own, or one made for a stricter
+    /// zone recorded for the file.
+    Mark(std::borrow::Cow<'a, [u8]>),
 }
 
-/// Write the streams `meta` records into `target`, with the archive's
-/// mark for a file (`mark`, `Some` for a file, holding the mark if the
-/// archive has one), where the system holds streams; elsewhere count the
-/// recorded ones.
+/// Write the streams `meta` records into `target`, and for a file (`mark`
+/// is `Some`) the archive's mark of the web if it has one, where the system
+/// holds streams; elsewhere count the recorded ones. A file whose recorded
+/// mark names a stricter zone than the archive's gets a mark of that zone,
+/// made here, so no recorded bytes take the archive's mark's place. A
+/// stream that can't be written is counted in a note, as the mark is.
 fn write_streams(
     reader: &mut dyn Extract,
     target: &fs::File,
@@ -1272,95 +1364,86 @@ fn write_streams(
         &[]
     };
     let archive_mark = mark.flatten();
-    let mut out: Vec<StreamOut<'_>> = Vec::new();
-    for s in recorded {
-        if archive_mark.is_some() && s.name.eq_ignore_ascii_case(ZONE_IDENTIFIER) {
-            continue;
-        }
-        out.push(StreamOut::Recorded(s));
-    }
+    let is_mark = |s: &crate::format::NamedStream| s.name.eq_ignore_ascii_case(ZONE_IDENTIFIER);
+    let mut out: Vec<StreamOut<'_>> = recorded
+        .iter()
+        .filter(|s| archive_mark.is_none() || !is_mark(s))
+        .map(StreamOut::Recorded)
+        .collect();
     if let Some(archive) = archive_mark {
-        let own = recorded
-            .iter()
-            .find(|s| s.name.eq_ignore_ascii_case(ZONE_IDENTIFIER));
-        let kept = match own {
-            Some(s) => {
-                let mut capped = Capped::default();
-                reader.extract_content(&s.content, &mut capped)?;
-                let floor = zone_of(archive).unwrap_or(3);
-                (!capped.over)
-                    .then(|| zone_of(&capped.kept))
-                    .flatten()
-                    .is_some_and(|z| z >= floor)
-                    .then_some(s)
+        let own = match recorded.iter().find(|s| is_mark(s)) {
+            Some(s)
+                if reader
+                    .content_size(&s.content)
+                    .is_some_and(|n| n <= MOST_MARK) =>
+            {
+                let mut bytes = Vec::new();
+                reader.extract_content(&s.content, &mut bytes)?;
+                zone_of(&bytes)
             }
-            None => None,
+            _ => None,
         };
-        out.push(kept.map_or(StreamOut::Mark(archive), StreamOut::Recorded));
+        // Last, so no recorded stream of a name Windows takes for the mark
+        // can overwrite it.
+        out.push(StreamOut::Mark(mark_to_write(archive, own)));
     }
-    if out.is_empty() {
-        return Ok(());
-    }
-    if !can_hold_streams() {
-        tally.streams_skipped(
-            out.iter()
-                .filter(|o| matches!(o, StreamOut::Recorded(_)))
-                .count(),
-        );
-        return Ok(());
-    }
+    put_streams(reader, target, out, tally)
+}
+
+/// Write `out` into `target`'s streams, each error counted in `tally`.
+#[cfg(windows)]
+fn put_streams(
+    reader: &mut dyn Extract,
+    target: &fs::File,
+    out: Vec<StreamOut<'_>>,
+    tally: &mut crate::restore::Tally,
+) -> Result<()> {
     for o in out {
         match o {
             StreamOut::Recorded(s) => {
-                let mut w = create_stream(target, &s.name)?;
-                reader.extract_content(&s.content, &mut w)?;
+                let written = create_stream(target, &s.name).and_then(|mut w| {
+                    reader.extract_content(&s.content, &mut w)?;
+                    Ok(w.sync_all()?)
+                });
+                if let Err(e) = written {
+                    tally.stream_unset(e.to_string());
+                }
             }
             StreamOut::Mark(bytes) => {
-                create_stream(target, ZONE_IDENTIFIER)?.write_all(bytes)?;
+                let written = create_stream(target, ZONE_IDENTIFIER).and_then(|mut w| {
+                    w.write_all(&bytes)?;
+                    Ok(w.sync_all()?)
+                });
+                if let Err(e) = written {
+                    tally.mark_unset(e.to_string());
+                }
             }
         }
     }
     Ok(())
 }
 
-/// A sink that keeps the first [`MOST_MARK`] octets written to it, and
-/// says whether more came.
-#[derive(Default)]
-struct Capped {
-    kept: Vec<u8>,
-    over: bool,
-}
-
-impl Write for Capped {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        let room = usize::try_from(MOST_MARK).unwrap_or(usize::MAX) - self.kept.len();
-        let take = buf.len().min(room);
-        self.kept.extend_from_slice(&buf[..take]);
-        self.over |= take < buf.len();
-        Ok(buf.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-/// Whether this system's files hold alternate data streams.
-const fn can_hold_streams() -> bool {
-    cfg!(windows)
+/// This system's files hold no streams: count the recorded ones.
+#[cfg(not(windows))]
+#[allow(clippy::unnecessary_wraps)]
+fn put_streams(
+    _reader: &mut dyn Extract,
+    _target: &fs::File,
+    out: Vec<StreamOut<'_>>,
+    tally: &mut crate::restore::Tally,
+) -> Result<()> {
+    tally.streams_skipped(
+        out.iter()
+            .filter(|o| matches!(o, StreamOut::Recorded(_)))
+            .count(),
+    );
+    Ok(())
 }
 
 /// The stream `name` of `target`, made or emptied, through its handle.
 #[cfg(windows)]
 fn create_stream(target: &fs::File, name: &str) -> Result<fs::File> {
     Ok(lysis_winacl::open_stream(target, name, true)?)
-}
-
-/// Only Windows writes streams; [`can_hold_streams`] keeps this unused.
-#[cfg(not(windows))]
-fn create_stream(_target: &fs::File, _name: &str) -> Result<fs::File> {
-    Err(Error::Usage(
-        "alternate data streams can be written only on Windows".into(),
-    ))
 }
 
 /// A temp file name no other run is likely to pick.
@@ -2442,14 +2525,38 @@ mod tests {
     #[test]
     fn a_mark_of_the_web_names_its_zone() {
         assert_eq!(zone_of(b"[ZoneTransfer]\r\nZoneId=3\r\n"), Some(3));
-        assert_eq!(zone_of(b"[ZoneTransfer]\nzoneid = 4\nHostUrl=x"), Some(4));
-        assert_eq!(zone_of(b"[ZoneTransfer]\nZoneId=three"), None);
-        assert_eq!(zone_of(b"nothing"), None);
-        let mut c = Capped::default();
-        c.write_all(&vec![b'x'; 70 * 1024]).expect("write");
-        c.flush().expect("flush");
-        assert!(c.over);
-        assert_eq!(c.kept.len() as u64, MOST_MARK);
+        assert_eq!(zone_of(b"[zonetransfer]\nzoneid = 04\nHostUrl=x"), Some(4));
+        assert_eq!(zone_of(&mark_for(2)), Some(2));
+        // Anything Windows could read as another zone names none.
+        for odd in [
+            &b"[ZoneTransfer]\nZoneId=three"[..],
+            b"nothing",
+            b"ZoneId=4\n[ZoneTransfer]\nZoneId=4",
+            b"[Other]\nZoneId=4\n[ZoneTransfer]\nZoneId=0",
+            b"[Other]\nZoneId=4",
+            b"[ZoneTransfer]\nZoneId=0abc\nZoneId=4",
+            b"[ZoneTransfer]\nZoneId=4\nZoneId=4",
+            b"[ZoneTransfer]\nZoneId=-1",
+            b"[ZoneTransfer]\nZoneId=+4",
+            b"[ZoneTransfer]\nZoneId=5",
+            b"[ZoneTransfer]\nZoneId=4294967295",
+            b"[ZoneTransfer]\nZoneId=",
+            b"[ZoneTransfer]\nZoneId=3\n[ZoneTransfer]",
+            b"[ZoneTransfer]\nZoneId=3\x00",
+            "[ZoneTransfer]\nZoneId=3\u{e9}".as_bytes(),
+            b"\xff\xfe[\x00Z\x00\nZoneId=4",
+        ] {
+            assert_eq!(zone_of(odd), None, "{}", String::from_utf8_lossy(odd));
+        }
+        assert_eq!(mark_of_the_web(Path::new("/nonexistent")), None);
+        let internet = mark_for(3);
+        assert_eq!(&*mark_to_write(&internet, Some(4)), &mark_for(4)[..]);
+        assert_eq!(&*mark_to_write(&internet, Some(3)), &internet[..]);
+        assert_eq!(&*mark_to_write(&internet, Some(1)), &internet[..]);
+        assert_eq!(&*mark_to_write(&internet, None), &internet[..]);
+        // An archive mark with no zone counts as the internet's.
+        assert_eq!(&*mark_to_write(b"odd", Some(3)), b"odd");
+        assert_eq!(&*mark_to_write(b"odd", Some(4)), &mark_for(4)[..]);
     }
 
     #[cfg(not(windows))]
@@ -2468,6 +2575,15 @@ mod tests {
         .expect("add");
         w.add_reader("b.txt", &mut &b"plain"[..], FileMeta::default())
             .expect("add");
+        // A recorded mark too big to be one is read as naming no zone.
+        let big = vec![b' '; usize::try_from(MOST_MARK + 1).expect("size")];
+        w.add_reader_with_streams(
+            "c.txt",
+            &mut &b"main"[..],
+            &mut [(ZONE_IDENTIFIER, &mut &big[..])],
+            FileMeta::default(),
+        )
+        .expect("add");
         let bytes = w.finish().expect("finish").0.into_inner();
         let extract = |opts: &ExtractOptions| {
             let out = tempfile::tempdir().expect("out");
@@ -2478,26 +2594,20 @@ mod tests {
         };
         assert_eq!(
             extract(&ExtractOptions::default()),
-            ["2 alternate data streams were left off: this system can't hold them"]
+            ["3 alternate data streams were left off: this system can't hold them"]
         );
-        // The archive's mark takes a recorded one's place only when it is
-        // stricter; here the recorded one is, and stays counted.
+        // With a mark on the archive, the recorded mark never goes on as it
+        // is: only the other stream is counted.
         let marked = |zone: &str| ExtractOptions {
             mark_of_the_web: Some(format!("[ZoneTransfer]\nZoneId={zone}").into_bytes()),
             ..ExtractOptions::default()
         };
-        assert_eq!(
-            extract(&marked("3")),
-            ["2 alternate data streams were left off: this system can't hold them"]
-        );
-        assert_eq!(
-            extract(&marked("none")),
-            ["2 alternate data streams were left off: this system can't hold them"]
-        );
-        assert_eq!(
-            extract(&marked("5")),
-            ["1 alternate data stream was left off: this system can't hold one"]
-        );
+        for zone in ["3", "none", "5"] {
+            assert_eq!(
+                extract(&marked(zone)),
+                ["1 alternate data stream was left off: this system can't hold one"]
+            );
+        }
         let none = ExtractOptions {
             restore: crate::restore::Restore {
                 streams: false,
@@ -2508,7 +2618,6 @@ mod tests {
         assert_eq!(extract(&none), Vec::<String>::new());
         assert!(open_stream(&fs::File::open("/").expect("root"), "s").is_err());
         assert!(open_folder_for_streams(Path::new("/")).is_err());
-        assert!(create_stream(&fs::File::open("/").expect("root"), "s").is_err());
     }
 
     #[test]

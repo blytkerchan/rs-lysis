@@ -789,7 +789,10 @@ fn apply_security(
 /// # Errors
 /// The system's error when the list can't be read.
 pub fn streams_of(file: &File) -> std::io::Result<(Vec<String>, usize)> {
-    use windows_sys::Win32::Foundation::{ERROR_HANDLE_EOF, ERROR_MORE_DATA};
+    use windows_sys::Win32::Foundation::{
+        ERROR_HANDLE_EOF, ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_MORE_DATA,
+        ERROR_NOT_SUPPORTED,
+    };
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_STREAM_INFO, FileStreamInfo, GetFileInformationByHandleEx,
     };
@@ -814,7 +817,12 @@ pub fn streams_of(file: &File) -> std::io::Result<(Vec<String>, usize)> {
         }
         // SAFETY: reads the calling thread's last error.
         match unsafe { GetLastError() } {
-            ERROR_HANDLE_EOF => return Ok((Vec::new(), 0)),
+            // No streams, or a file system without them (FAT, exFAT, some
+            // shares): none to list.
+            ERROR_HANDLE_EOF
+            | ERROR_INVALID_FUNCTION
+            | ERROR_NOT_SUPPORTED
+            | ERROR_INVALID_PARAMETER => return Ok((Vec::new(), 0)),
             ERROR_MORE_DATA if cells.len() * 8 < MOST => {
                 let grown = cells.len() * 2;
                 cells.resize(grown, 0);
@@ -862,10 +870,11 @@ pub fn streams_of(file: &File) -> std::io::Result<(Vec<String>, usize)> {
             }
             Err(_) => bad += 1,
         }
-        if next == 0 {
-            break;
+        // Each entry starts past the last, inside the buffer.
+        match at.checked_add(next as usize) {
+            Some(n) if next != 0 && n < bytes.len() => at = n,
+            _ => break,
         }
-        at += next as usize;
     }
     Ok((names, bad))
 }
@@ -880,8 +889,8 @@ pub fn open_stream(file: &File, name: &str, create: bool) -> std::io::Result<Fil
     use std::os::windows::io::FromRawHandle;
     use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
     use windows_sys::Wdk::Storage::FileSystem::{
-        FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OVERWRITE_IF, FILE_SYNCHRONOUS_IO_NONALERT,
-        NtCreateFile,
+        FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_REPARSE_POINT, FILE_OVERWRITE_IF,
+        FILE_SYNCHRONOUS_IO_NONALERT, NtCreateFile,
     };
     use windows_sys::Win32::Foundation::{
         OBJ_CASE_INSENSITIVE, RtlNtStatusToDosError, UNICODE_STRING,
@@ -944,7 +953,7 @@ pub fn open_stream(file: &File, name: &str, create: bool) -> std::io::Result<Fil
             FILE_ATTRIBUTE_NORMAL,
             share,
             disposition,
-            FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
+            FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_REPARSE_POINT,
             ptr::null(),
             0,
         )
@@ -969,9 +978,11 @@ pub fn open_folder_for_streams(path: &Path) -> std::io::Result<File> {
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_READ_ATTRIBUTES,
     };
+    // Listing streams and opening one through the handle need no more.
     let dir = std::fs::OpenOptions::new()
-        .read(true)
+        .access_mode(FILE_READ_ATTRIBUTES)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)?;
     let meta = dir.metadata()?;

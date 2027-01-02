@@ -354,7 +354,7 @@ fn dispatch(command: Command, env: &dyn Env, out: &mut dyn Write, err: &mut dyn 
                 skip_links: links == LinksOnExtract::Skip,
                 restore: s.restore(running_as_root(), umask()),
                 copy_hard_links: !s.hard_links.value,
-                mark_of_the_web: mark_of_the_web(&archive),
+                mark_of_the_web: lysis::files::mark_of_the_web(&archive),
             };
             extract(&s, &dec, &archive, &directory, &opts, out, err)
         }
@@ -1127,22 +1127,6 @@ fn list(
         .map_err(failed)?;
     }
     Ok(())
-}
-
-/// The archive file's own mark of the web, its `Zone.Identifier` stream,
-/// on Windows: what Windows put on it when it came from the internet.
-#[cfg(windows)]
-fn mark_of_the_web(archive: &Path) -> Option<Vec<u8>> {
-    let mut stream = archive.as_os_str().to_owned();
-    stream.push(":");
-    stream.push(lysis::files::ZONE_IDENTIFIER);
-    std::fs::read(stream).ok()
-}
-
-/// Only Windows marks files from the internet.
-#[cfg(not(windows))]
-const fn mark_of_the_web(_archive: &Path) -> Option<Vec<u8>> {
-    None
 }
 
 fn parse_as(s: &str) -> Result<(String, String), String> {

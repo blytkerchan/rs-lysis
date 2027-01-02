@@ -790,26 +790,26 @@ fn check_streams(
         }
     }
     // Names the same but for case need not be next to each other.
-    let mut folded: Vec<String> = list.iter().map(|s| s.name.to_lowercase()).collect();
-    folded.sort();
-    if folded.windows(2).any(|w| w[0] == w[1]) {
+    let mut names: Vec<Vec<u16>> = list.iter().map(|s| folded(&s.name)).collect();
+    names.sort();
+    if names.windows(2).any(|w| w[0] == w[1]) {
         return format_err(format!("{path:?} names the same stream twice"));
     }
     Ok(())
 }
 
-/// The longest alternate data stream name, in characters, as NTFS's.
+/// The longest alternate data stream name, in UTF-16 units, as NTFS's.
 pub const MAX_STREAM_NAME: usize = 255;
 
 /// What is wrong with an alternate data stream's name, in words: empty,
-/// longer than [`MAX_STREAM_NAME`] characters, or holding a NUL, a colon,
+/// longer than [`MAX_STREAM_NAME`] UTF-16 units, or holding a NUL, a colon,
 /// a slash, a backslash or another control character.
 pub(crate) fn stream_name_problem(name: &str) -> Option<String> {
     if name.is_empty() {
         Some("its stream name is empty".into())
-    } else if name.chars().count() > MAX_STREAM_NAME {
+    } else if name.encode_utf16().count() > MAX_STREAM_NAME {
         Some(format!(
-            "its stream name is longer than {MAX_STREAM_NAME} characters"
+            "its stream name is longer than NTFS's {MAX_STREAM_NAME} UTF-16 units"
         ))
     } else if name
         .chars()
@@ -826,7 +826,31 @@ pub(crate) fn stream_name_problem(name: &str) -> Option<String> {
 /// Whether two stream names name the same stream, as NTFS compares them:
 /// whatever their case.
 pub(crate) fn same_stream(a: &str, b: &str) -> bool {
-    a.to_lowercase() == b.to_lowercase()
+    folded(a) == folded(b)
+}
+
+/// `name` as NTFS compares it: each UTF-16 unit in its simple upper case
+/// where that is one unit too, as NTFS's upcase table maps it, and any
+/// other unit as it is.
+fn folded(name: &str) -> Vec<u16> {
+    name.encode_utf16()
+        .map(|unit| {
+            // A surrogate is no char, and stays as it is.
+            char::from_u32(unit.into())
+                .and_then(simple_upper)
+                .and_then(|u| u16::try_from(u32::from(u)).ok())
+                .unwrap_or(unit)
+        })
+        .collect()
+}
+
+/// `c`'s upper case, when that is one char.
+fn simple_upper(c: char) -> Option<char> {
+    let mut up = c.to_uppercase();
+    match (up.next(), up.next()) {
+        (Some(u), None) => Some(u),
+        _ => None,
+    }
 }
 
 /// Refuse an entry's extended attributes when a writer couldn't have
@@ -4345,6 +4369,18 @@ mod tests {
 
     /// Store `data` as one stored blob plus a content and a file entry.
     #[test]
+    fn stream_names_compare_as_ntfs_compares_them() {
+        assert!(same_stream("Notes", "NOTES"));
+        assert!(same_stream("\u{e9}t\u{e9}", "\u{c9}T\u{c9}"));
+        // One unit to one unit only, as NTFS's upcase table maps them.
+        assert!(!same_stream("\u{212a}", "k"));
+        assert!(!same_stream("\u{df}", "\u{1e9e}"));
+        assert!(!same_stream("\u{1f600}", "\u{1f601}"));
+        assert!(stream_name_problem(&"\u{1f600}".repeat(128)).is_some());
+        assert!(stream_name_problem(&"\u{e9}".repeat(255)).is_none());
+    }
+
+    #[test]
     fn the_writer_refuses_a_link_group_its_reader_would() {
         let mut w =
             ContainerWriter::create(Cursor::new(Vec::new()), &header(HashAlgorithm::Sha2_256))
@@ -4363,6 +4399,34 @@ mod tests {
         assert_eq!(w.next_link_group().expect("next"), 5);
         let e = w.finish().expect_err("refused").to_string();
         assert!(e.contains("different contents"), "{e}");
+    }
+
+    #[test]
+    fn streams_a_writer_couldnt_have_written_are_refused() {
+        let mut w =
+            ContainerWriter::create(Cursor::new(Vec::new()), &header(HashAlgorithm::Sha2_256))
+                .expect("create");
+        add_stored(&mut w, "a", b"one");
+        let missing = w.digester().digest(b"two");
+        let s = |name: &str| crate::format::NamedStream {
+            name: name.into(),
+            content: missing.clone(),
+        };
+        let limits = MetaLimits::of(&crate::limits::ReaderLimits::default());
+        assert!(check_streams("a", &[], limits).is_err());
+        assert!(check_streams("a", &[s("A"), s("B")], limits).is_ok());
+        // In order as bytes, yet "A" and "a" are one stream to NTFS.
+        let e = check_streams("a", &[s("A"), s("B"), s("a")], limits)
+            .expect_err("same stream")
+            .to_string();
+        assert!(e.contains("twice"), "{e}");
+        let mut f = w.state.files["a"].clone();
+        f.meta = Some(EntryMetadata {
+            streams: Some(vec![s("s")]),
+            ..EntryMetadata::default()
+        });
+        let e = w.add_file(f).expect_err("no content").to_string();
+        assert!(e.contains("no content for the stream"), "{e}");
     }
 
     fn add_stored(w: &mut ContainerWriter<Cursor<Vec<u8>>>, path: &str, data: &[u8]) {
